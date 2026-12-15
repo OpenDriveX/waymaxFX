@@ -1,0 +1,958 @@
+/*
+ * Copyright 2026 waymaxFX Contributors.
+ *
+ * Licensed under the Waymax License Agreement for Non-commercial Use
+ * (the "License"); you may not use this file except in compliance
+ * with the License. You may obtain a copy of the License at
+ *
+ *     https://github.com/waymo-research/waymax/blob/main/LICENSE
+ *
+ * Optional GIL-releasing C99 accelerator for tf.train.Example parsing directly
+ * into preallocated contiguous or 2D-strided NumPy batch buffers.
+ */
+
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Dtype codes matching waymax.dataloader.proto_wire */
+#define DT_FLOAT32 0
+#define DT_INT64   1
+#define DT_INT32   2
+#define DT_BOOL    3
+#define DT_FLOAT64 4
+
+#define ERR_CORRUPT           -1
+#define ERR_COUNT_MISMATCH    -3
+#define ERR_UNSUPPORTED_BYTES -10
+
+#define SCHEMA_CAPSULE_NAME "waymax._proto_wire_c.Schema"
+
+static inline Py_ssize_t dtype_itemsize(int dt) {
+  switch (dt) {
+    case DT_FLOAT32: return 4;
+    case DT_INT64:   return 8;
+    case DT_INT32:   return 4;
+    case DT_BOOL:    return 1;
+    case DT_FLOAT64: return 8;
+    default:         return 0;
+  }
+}
+
+static inline int64_t u64_to_i64(uint64_t u) {
+  int64_t s;
+  memcpy(&s, &u, sizeof(s));
+  return s;
+}
+
+static inline int32_t u64_to_i32(uint64_t u) {
+  uint32_t u32 = (uint32_t)u;
+  int32_t s;
+  memcpy(&s, &u32, sizeof(s));
+  return s;
+}
+
+static inline int read_varint(const uint8_t *buf, Py_ssize_t end,
+                              Py_ssize_t *pos, uint64_t *out) {
+  Py_ssize_t p = *pos;
+  if (p >= end) return ERR_CORRUPT;
+  uint8_t b = buf[p++];
+  if (b < 0x80) {
+    *out = (uint64_t)b;
+    *pos = p;
+    return 0;
+  }
+  uint64_t res = (uint64_t)(b & 0x7F);
+  int shift = 7;
+  while (p < end && shift < 64) {
+    b = buf[p++];
+    res |= ((uint64_t)(b & 0x7F)) << shift;
+    if (b < 0x80) {
+      *out = res;
+      *pos = p;
+      return 0;
+    }
+    shift += 7;
+  }
+  return ERR_CORRUPT;
+}
+
+static inline int skip_field(const uint8_t *buf, Py_ssize_t end,
+                             Py_ssize_t *pos, uint64_t wire_type) {
+  uint64_t v;
+  switch (wire_type) {
+    case 0:
+      return read_varint(buf, end, pos, &v);
+    case 1:
+      if (end - *pos < 8) return ERR_CORRUPT;
+      *pos += 8;
+      return 0;
+    case 2:
+      if (read_varint(buf, end, pos, &v) < 0) return ERR_CORRUPT;
+      if (v > (uint64_t)(end - *pos)) return ERR_CORRUPT;
+      *pos += (Py_ssize_t)v;
+      return 0;
+    case 5:
+      if (end - *pos < 4) return ERR_CORRUPT;
+      *pos += 4;
+      return 0;
+    default:
+      return ERR_CORRUPT;
+  }
+}
+
+static inline void store_int_at(void *dst, int dtype_code, Py_ssize_t idx, uint64_t raw) {
+  switch (dtype_code) {
+    case DT_INT32:
+      ((int32_t *)dst)[idx] = u64_to_i32(raw);
+      break;
+    case DT_INT64:
+      ((int64_t *)dst)[idx] = u64_to_i64(raw);
+      break;
+    case DT_BOOL:
+      ((uint8_t *)dst)[idx] = (raw != 0) ? 1 : 0;
+      break;
+    case DT_FLOAT32:
+      ((float *)dst)[idx] = (float)u64_to_i64(raw);
+      break;
+    case DT_FLOAT64:
+      ((double *)dst)[idx] = (double)u64_to_i64(raw);
+      break;
+    default:
+      break;
+  }
+}
+
+static inline void store_float_at(void *dst, int dtype_code, Py_ssize_t idx, float fv) {
+  switch (dtype_code) {
+    case DT_FLOAT32:
+      ((float *)dst)[idx] = fv;
+      break;
+    case DT_FLOAT64:
+      ((double *)dst)[idx] = (double)fv;
+      break;
+    case DT_INT64:
+      ((int64_t *)dst)[idx] = (int64_t)fv;
+      break;
+    case DT_INT32:
+      ((int32_t *)dst)[idx] = (int32_t)fv;
+      break;
+    case DT_BOOL:
+      ((uint8_t *)dst)[idx] = (fv != 0.0f) ? 1 : 0;
+      break;
+    default:
+      break;
+  }
+}
+
+/* Decode exactly `count` packed varints from buf[*pos_io..end) into `dst`. */
+static inline int decode_n_packed_int64(const uint8_t *buf, Py_ssize_t *pos_io,
+                                        Py_ssize_t end, void *dst,
+                                        int dtype_code, Py_ssize_t count) {
+  Py_ssize_t p = *pos_io;
+
+  if (dtype_code == DT_BOOL) {
+    uint8_t *out = (uint8_t *)dst;
+    for (Py_ssize_t i = 0; i < count; i++) {
+      if (p >= end) return ERR_COUNT_MISMATCH;
+      uint8_t b = buf[p++];
+      if (b < 0x80) {
+        out[i] = (b != 0) ? 1 : 0;
+      } else if (b == 0xFF && end - p >= 9) {
+        uint64_t w;
+        memcpy(&w, buf + p, 8);
+        if (w == 0xFFFFFFFFFFFFFFFFULL && buf[p + 8] == 0x01) {
+          out[i] = 1;
+          p += 9;
+          continue;
+        }
+        uint64_t res = (uint64_t)(b & 0x7F);
+        int shift = 7;
+        while (p < end && shift < 64) {
+          b = buf[p++];
+          res |= ((uint64_t)(b & 0x7F)) << shift;
+          if (b < 0x80) break;
+          shift += 7;
+        }
+        if (b >= 0x80) return ERR_CORRUPT;
+        out[i] = (res != 0) ? 1 : 0;
+      } else {
+        uint64_t res = (uint64_t)(b & 0x7F);
+        int shift = 7;
+        while (p < end && shift < 64) {
+          b = buf[p++];
+          res |= ((uint64_t)(b & 0x7F)) << shift;
+          if (b < 0x80) break;
+          shift += 7;
+        }
+        if (b >= 0x80) return ERR_CORRUPT;
+        out[i] = (res != 0) ? 1 : 0;
+      }
+    }
+    *pos_io = p;
+    return 0;
+  }
+
+  if (dtype_code == DT_INT32) {
+    int32_t *out = (int32_t *)dst;
+    for (Py_ssize_t i = 0; i < count; i++) {
+      if (p >= end) return ERR_COUNT_MISMATCH;
+      uint8_t b = buf[p++];
+      if (b < 0x80) {
+        out[i] = (int32_t)b;
+      } else if (p < end && buf[p] < 0x80) {
+        out[i] = (int32_t)((uint32_t)(b & 0x7F) | ((uint32_t)buf[p++] << 7));
+      } else if (b == 0xFF && end - p >= 9) {
+        uint64_t w;
+        memcpy(&w, buf + p, 8);
+        if (w == 0xFFFFFFFFFFFFFFFFULL && buf[p + 8] == 0x01) {
+          out[i] = -1;
+          p += 9;
+          continue;
+        }
+        uint64_t res = (uint64_t)(b & 0x7F);
+        int shift = 7;
+        while (p < end && shift < 64) {
+          b = buf[p++];
+          res |= ((uint64_t)(b & 0x7F)) << shift;
+          if (b < 0x80) break;
+          shift += 7;
+        }
+        if (b >= 0x80) return ERR_CORRUPT;
+        out[i] = u64_to_i32(res);
+      } else {
+        uint64_t res = (uint64_t)(b & 0x7F);
+        int shift = 7;
+        while (p < end && shift < 64) {
+          b = buf[p++];
+          res |= ((uint64_t)(b & 0x7F)) << shift;
+          if (b < 0x80) break;
+          shift += 7;
+        }
+        if (b >= 0x80) return ERR_CORRUPT;
+        out[i] = u64_to_i32(res);
+      }
+    }
+    *pos_io = p;
+    return 0;
+  }
+
+  if (dtype_code == DT_INT64) {
+    int64_t *out = (int64_t *)dst;
+    for (Py_ssize_t i = 0; i < count; i++) {
+      if (p >= end) return ERR_COUNT_MISMATCH;
+      uint8_t b = buf[p++];
+      if (b < 0x80) {
+        out[i] = (int64_t)b;
+      } else if (p < end && buf[p] < 0x80) {
+        out[i] = (int64_t)((uint64_t)(b & 0x7F) | ((uint64_t)buf[p++] << 7));
+      } else if (b == 0xFF && end - p >= 9) {
+        uint64_t w;
+        memcpy(&w, buf + p, 8);
+        if (w == 0xFFFFFFFFFFFFFFFFULL && buf[p + 8] == 0x01) {
+          out[i] = -1;
+          p += 9;
+          continue;
+        }
+        uint64_t res = (uint64_t)(b & 0x7F);
+        int shift = 7;
+        while (p < end && shift < 64) {
+          b = buf[p++];
+          res |= ((uint64_t)(b & 0x7F)) << shift;
+          if (b < 0x80) break;
+          shift += 7;
+        }
+        if (b >= 0x80) return ERR_CORRUPT;
+        out[i] = u64_to_i64(res);
+      } else {
+        uint64_t res = (uint64_t)(b & 0x7F);
+        int shift = 7;
+        while (p < end && shift < 64) {
+          b = buf[p++];
+          res |= ((uint64_t)(b & 0x7F)) << shift;
+          if (b < 0x80) break;
+          shift += 7;
+        }
+        if (b >= 0x80) return ERR_CORRUPT;
+        out[i] = u64_to_i64(res);
+      }
+    }
+    *pos_io = p;
+    return 0;
+  }
+
+  for (Py_ssize_t i = 0; i < count; i++) {
+    uint64_t v = 0;
+    if (p >= end) return ERR_COUNT_MISMATCH;
+    if (read_varint(buf, end, &p, &v) < 0) return ERR_CORRUPT;
+    store_int_at(dst, dtype_code, i, v);
+  }
+  *pos_io = p;
+  return 0;
+}
+
+static inline int verify_remaining_varints(const uint8_t *buf, Py_ssize_t p,
+                                           Py_ssize_t end,
+                                           Py_ssize_t expected_rem) {
+  if (expected_rem == 0) {
+    return (p == end) ? 0 : ERR_COUNT_MISMATCH;
+  }
+  if (p >= end) return ERR_COUNT_MISMATCH;
+  if (buf[end - 1] >= 0x80) return ERR_CORRUPT;
+  Py_ssize_t rem = 0;
+  int vlen = 0;
+  for (; p < end; p++) {
+    vlen++;
+    if (buf[p] < 0x80) {
+      rem++;
+      vlen = 0;
+    } else if (vlen >= 10) {
+      return ERR_CORRUPT;
+    }
+  }
+  return (rem == expected_rem) ? 0 : ERR_COUNT_MISMATCH;
+}
+
+static inline uint64_t fnv1a(const uint8_t *s, Py_ssize_t n) {
+  uint64_t h = 14695981039346656037ULL;
+  for (Py_ssize_t i = 0; i < n; i++) {
+    h ^= (uint64_t)s[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+typedef struct {
+  const char *key;
+  Py_ssize_t key_len;
+  uint64_t hash;
+  Py_ssize_t out_idx;
+  int dtype_code;
+  Py_ssize_t item_sz;
+  Py_ssize_t src_rows;
+  Py_ssize_t copy_rows;
+  Py_ssize_t row_len;
+  Py_ssize_t row_stride;
+  Py_ssize_t col_offset;
+  Py_ssize_t base_elem_offset;
+} SchemaSlot;
+
+typedef struct {
+  Py_ssize_t n_slots;
+  Py_ssize_t n_outputs;
+  Py_ssize_t htab_mask;
+  SchemaSlot *slots;
+  int32_t *htab;
+  char *key_pool;
+} CompiledSchema;
+
+static void schema_capsule_destructor(PyObject *capsule) {
+  CompiledSchema *sc = (CompiledSchema *)PyCapsule_GetPointer(
+      capsule, SCHEMA_CAPSULE_NAME);
+  if (sc != NULL) {
+    free(sc->slots);
+    free(sc->htab);
+    free(sc->key_pool);
+    free(sc);
+  }
+}
+
+/*
+ * compile_schema(slot_specs, n_outputs) -> PyCapsule
+ *
+ * Each element of slot_specs is a 9-tuple:
+ *   (key_bytes, out_idx, dtype_code, src_rows, copy_rows,
+ *    row_len, row_stride, col_offset, base_elem_offset)
+ */
+static PyObject *py_compile_schema(PyObject *self, PyObject *args) {
+  PyObject *specs_obj;
+  Py_ssize_t n_outputs;
+  if (!PyArg_ParseTuple(args, "On", &specs_obj, &n_outputs)) {
+    return NULL;
+  }
+  PyObject *specs = PySequence_Fast(specs_obj, "slot_specs must be a sequence");
+  if (!specs) return NULL;
+  Py_ssize_t n_slots = PySequence_Fast_GET_SIZE(specs);
+  if (n_slots < 0 || n_outputs <= 0) {
+    Py_DECREF(specs);
+    PyErr_SetString(PyExc_ValueError, "invalid n_slots or n_outputs");
+    return NULL;
+  }
+
+  Py_ssize_t total_key_bytes = 0;
+  for (Py_ssize_t i = 0; i < n_slots; i++) {
+    PyObject *item = PySequence_Fast_GET_ITEM(specs, i);
+    if (!PyTuple_Check(item) || PyTuple_GET_SIZE(item) != 9) {
+      Py_DECREF(specs);
+      PyErr_SetString(PyExc_TypeError, "each slot spec must be a 9-tuple");
+      return NULL;
+    }
+    PyObject *kobj = PyTuple_GET_ITEM(item, 0);
+    if (!PyBytes_Check(kobj)) {
+      Py_DECREF(specs);
+      PyErr_SetString(PyExc_TypeError, "slot key must be bytes");
+      return NULL;
+    }
+    total_key_bytes += PyBytes_GET_SIZE(kobj);
+  }
+
+  Py_ssize_t htab_size = 16;
+  while (htab_size < n_slots * 2) htab_size <<= 1;
+
+  CompiledSchema *sc = (CompiledSchema *)calloc(1, sizeof(CompiledSchema));
+  if (!sc) {
+    Py_DECREF(specs);
+    return PyErr_NoMemory();
+  }
+  sc->n_slots = n_slots;
+  sc->n_outputs = n_outputs;
+  sc->htab_mask = htab_size - 1;
+  sc->slots = (SchemaSlot *)calloc((size_t)(n_slots > 0 ? n_slots : 1), sizeof(SchemaSlot));
+  sc->htab = (int32_t *)malloc((size_t)htab_size * sizeof(int32_t));
+  sc->key_pool = (char *)malloc((size_t)(total_key_bytes > 0 ? total_key_bytes : 1));
+  if (!sc->slots || !sc->htab || !sc->key_pool) {
+    free(sc->slots);
+    free(sc->htab);
+    free(sc->key_pool);
+    free(sc);
+    Py_DECREF(specs);
+    return PyErr_NoMemory();
+  }
+  for (Py_ssize_t i = 0; i < htab_size; i++) sc->htab[i] = -1;
+
+  char *kp = sc->key_pool;
+  for (Py_ssize_t i = 0; i < n_slots; i++) {
+    PyObject *item = PySequence_Fast_GET_ITEM(specs, i);
+    PyObject *kobj = PyTuple_GET_ITEM(item, 0);
+    Py_ssize_t klen = PyBytes_GET_SIZE(kobj);
+    memcpy(kp, PyBytes_AS_STRING(kobj), (size_t)klen);
+
+    Py_ssize_t out_idx = PyLong_AsSsize_t(PyTuple_GET_ITEM(item, 1));
+    int dt = (int)PyLong_AsLong(PyTuple_GET_ITEM(item, 2));
+    Py_ssize_t src_rows = PyLong_AsSsize_t(PyTuple_GET_ITEM(item, 3));
+    Py_ssize_t copy_rows = PyLong_AsSsize_t(PyTuple_GET_ITEM(item, 4));
+    Py_ssize_t row_len = PyLong_AsSsize_t(PyTuple_GET_ITEM(item, 5));
+    Py_ssize_t row_stride = PyLong_AsSsize_t(PyTuple_GET_ITEM(item, 6));
+    Py_ssize_t col_offset = PyLong_AsSsize_t(PyTuple_GET_ITEM(item, 7));
+    Py_ssize_t base_elem_offset = PyLong_AsSsize_t(PyTuple_GET_ITEM(item, 8));
+    if (PyErr_Occurred()) goto fail;
+
+    Py_ssize_t item_sz = dtype_itemsize(dt);
+    if (item_sz == 0 || out_idx < 0 || out_idx >= n_outputs ||
+        src_rows < 0 || copy_rows < 0 || copy_rows > src_rows ||
+        row_len < 0 || row_stride < row_len || col_offset < 0 ||
+        col_offset + row_len > row_stride || base_elem_offset < 0) {
+      PyErr_SetString(PyExc_ValueError, "invalid slot geometry or dtype");
+      goto fail;
+    }
+
+    uint64_t h = fnv1a((const uint8_t *)kp, klen);
+    SchemaSlot *sl = &sc->slots[i];
+    sl->key = kp;
+    sl->key_len = klen;
+    sl->hash = h;
+    sl->out_idx = out_idx;
+    sl->dtype_code = dt;
+    sl->item_sz = item_sz;
+    sl->src_rows = src_rows;
+    sl->copy_rows = copy_rows;
+    sl->row_len = row_len;
+    sl->row_stride = row_stride;
+    sl->col_offset = col_offset;
+    sl->base_elem_offset = base_elem_offset;
+    kp += klen;
+
+    Py_ssize_t hi = (Py_ssize_t)(h & (uint64_t)sc->htab_mask);
+    while (sc->htab[hi] != -1) {
+      SchemaSlot *prev = &sc->slots[sc->htab[hi]];
+      if (prev->hash == h && prev->key_len == klen &&
+          memcmp(prev->key, sl->key, (size_t)klen) == 0) {
+        PyErr_SetString(PyExc_ValueError, "duplicate key in schema");
+        goto fail;
+      }
+      hi = (hi + 1) & sc->htab_mask;
+    }
+    sc->htab[hi] = (int32_t)i;
+  }
+
+  Py_DECREF(specs);
+  PyObject *cap = PyCapsule_New(sc, SCHEMA_CAPSULE_NAME, schema_capsule_destructor);
+  if (!cap) {
+    free(sc->slots);
+    free(sc->htab);
+    free(sc->key_pool);
+    free(sc);
+    return NULL;
+  }
+  return cap;
+
+fail:
+  free(sc->slots);
+  free(sc->htab);
+  free(sc->key_pool);
+  free(sc);
+  Py_DECREF(specs);
+  return NULL;
+}
+
+static inline int parse_single_record(
+    const CompiledSchema *sc,
+    const uint8_t *raw,
+    Py_ssize_t n_raw,
+    uint8_t * const *out_ptrs,
+    uint8_t *found_flags) {
+  Py_ssize_t pos = 0;
+  Py_ssize_t remaining = sc->n_slots;
+
+  while (pos < n_raw && remaining > 0) {
+    uint64_t tag;
+    if (read_varint(raw, n_raw, &pos, &tag) < 0) return ERR_CORRUPT;
+    uint64_t fnum = tag >> 3;
+    uint64_t wtype = tag & 7;
+    if (fnum == 1 && wtype == 2) {
+      uint64_t flen;
+      if (read_varint(raw, n_raw, &pos, &flen) < 0) return ERR_CORRUPT;
+      if (flen > (uint64_t)(n_raw - pos)) return ERR_CORRUPT;
+      Py_ssize_t f_end = pos + (Py_ssize_t)flen;
+
+      while (pos < f_end && remaining > 0) {
+        uint64_t etag;
+        if (read_varint(raw, f_end, &pos, &etag) < 0) return ERR_CORRUPT;
+        uint64_t ewire = etag & 7;
+        if ((etag >> 3) != 1 || ewire != 2) {
+          if (skip_field(raw, f_end, &pos, ewire) < 0) return ERR_CORRUPT;
+          continue;
+        }
+        uint64_t elen;
+        if (read_varint(raw, f_end, &pos, &elen) < 0) return ERR_CORRUPT;
+        if (elen > (uint64_t)(f_end - pos)) return ERR_CORRUPT;
+        Py_ssize_t e_end = pos + (Py_ssize_t)elen;
+
+        const uint8_t *kptr = NULL;
+        Py_ssize_t klen = 0;
+        Py_ssize_t val_start = 0, val_end = 0;
+        while (pos < e_end) {
+          uint64_t mtag;
+          if (read_varint(raw, e_end, &pos, &mtag) < 0) return ERR_CORRUPT;
+          uint64_t mfield = mtag >> 3;
+          uint64_t mwire = mtag & 7;
+          if (mwire != 2) {
+            if (skip_field(raw, e_end, &pos, mwire) < 0) return ERR_CORRUPT;
+            continue;
+          }
+          uint64_t mlen;
+          if (read_varint(raw, e_end, &pos, &mlen) < 0) return ERR_CORRUPT;
+          if (mlen > (uint64_t)(e_end - pos)) return ERR_CORRUPT;
+          if (mfield == 1) {
+            kptr = raw + pos;
+            klen = (Py_ssize_t)mlen;
+          } else if (mfield == 2) {
+            val_start = pos;
+            val_end = pos + (Py_ssize_t)mlen;
+          }
+          pos += (Py_ssize_t)mlen;
+        }
+
+        if (kptr == NULL) continue;
+
+        uint64_t h = fnv1a(kptr, klen);
+        Py_ssize_t hi = (Py_ssize_t)(h & (uint64_t)sc->htab_mask);
+        int32_t slot_i = -1;
+        while (sc->htab[hi] != -1) {
+          int32_t cand = sc->htab[hi];
+          const SchemaSlot *cs = &sc->slots[cand];
+          if (cs->hash == h && cs->key_len == klen &&
+              memcmp(cs->key, kptr, (size_t)klen) == 0) {
+            slot_i = cand;
+            break;
+          }
+          hi = (hi + 1) & sc->htab_mask;
+        }
+        if (slot_i < 0) continue;
+
+        const SchemaSlot *sl = &sc->slots[slot_i];
+        uint8_t *dst_base = out_ptrs[sl->out_idx] + sl->base_elem_offset * sl->item_sz;
+        Py_ssize_t total_expected = sl->src_rows * sl->row_len;
+        int is_contig = (sl->row_stride == sl->row_len && sl->col_offset == 0);
+        int parsed_ok = 0;
+
+        Py_ssize_t vpos = val_start;
+        while (vpos < val_end) {
+          uint64_t vtag;
+          if (read_varint(raw, val_end, &vpos, &vtag) < 0) return ERR_CORRUPT;
+          uint64_t vfield = vtag >> 3;
+          uint64_t vwire = vtag & 7;
+          if (vwire != 2) {
+            if (skip_field(raw, val_end, &vpos, vwire) < 0) return ERR_CORRUPT;
+            continue;
+          }
+          uint64_t vlen;
+          if (read_varint(raw, val_end, &vpos, &vlen) < 0) return ERR_CORRUPT;
+          if (vlen > (uint64_t)(val_end - vpos)) return ERR_CORRUPT;
+          Py_ssize_t vend = vpos + (Py_ssize_t)vlen;
+
+          if (vfield == 2) {  /* FloatList */
+            Py_ssize_t lpos = vpos;
+            if (lpos == vend) {
+              if (total_expected != 0) return ERR_COUNT_MISMATCH;
+              parsed_ok = 1;
+            } else {
+              uint64_t ltag;
+              if (read_varint(raw, vend, &lpos, &ltag) < 0) return ERR_CORRUPT;
+              uint64_t lwire = ltag & 7;
+              if (lwire == 2) {  /* packed float32 */
+                uint64_t plen;
+                if (read_varint(raw, vend, &lpos, &plen) < 0) return ERR_CORRUPT;
+                if (plen > (uint64_t)(vend - lpos)) return ERR_CORRUPT;
+                if (plen != (uint64_t)total_expected * 4ULL) return ERR_COUNT_MISMATCH;
+                if (is_contig) {
+                  Py_ssize_t n_copy = sl->copy_rows * sl->row_len;
+                  if (sl->dtype_code == DT_FLOAT32) {
+                    if (n_copy > 0) memcpy(dst_base, raw + lpos, (size_t)n_copy * 4);
+                  } else {
+                    for (Py_ssize_t i = 0; i < n_copy; i++) {
+                      float fv;
+                      memcpy(&fv, raw + lpos + i * 4, 4);
+                      store_float_at(dst_base, sl->dtype_code, i, fv);
+                    }
+                  }
+                } else {
+                  Py_ssize_t rlen = sl->row_len;
+                  Py_ssize_t rbytes = rlen * 4;
+                  for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                    const uint8_t *srow = raw + lpos + r * rbytes;
+                    uint8_t *drow = dst_base + (r * sl->row_stride + sl->col_offset) * sl->item_sz;
+                    if (sl->dtype_code == DT_FLOAT32) {
+                      if (rbytes > 0) memcpy(drow, srow, (size_t)rbytes);
+                    } else {
+                      for (Py_ssize_t c = 0; c < rlen; c++) {
+                        float fv;
+                        memcpy(&fv, srow + c * 4, 4);
+                        store_float_at(drow, sl->dtype_code, c, fv);
+                      }
+                    }
+                  }
+                }
+                parsed_ok = 1;
+              } else if (lwire == 5) {  /* unpacked float32 */
+                lpos = vpos;
+                Py_ssize_t idx = 0;
+                while (lpos < vend) {
+                  uint64_t dummy;
+                  if (read_varint(raw, vend, &lpos, &dummy) < 0 || vend - lpos < 4) {
+                    return ERR_CORRUPT;
+                  }
+                  if (idx >= total_expected) return ERR_COUNT_MISMATCH;
+                  float fv;
+                  memcpy(&fv, raw + lpos, 4);
+                  lpos += 4;
+                  if (is_contig) {
+                    if (idx < sl->copy_rows * sl->row_len) {
+                      store_float_at(dst_base, sl->dtype_code, idx, fv);
+                    }
+                  } else if (sl->row_len > 0) {
+                    Py_ssize_t r = idx / sl->row_len;
+                    Py_ssize_t c = idx % sl->row_len;
+                    if (r < sl->copy_rows) {
+                      store_float_at(dst_base, sl->dtype_code,
+                                     r * sl->row_stride + sl->col_offset + c, fv);
+                    }
+                  }
+                  idx++;
+                }
+                if (idx != total_expected) return ERR_COUNT_MISMATCH;
+                parsed_ok = 1;
+              }
+            }
+          } else if (vfield == 3) {  /* Int64List */
+            Py_ssize_t lpos = vpos;
+            if (lpos == vend) {
+              if (total_expected != 0) return ERR_COUNT_MISMATCH;
+              parsed_ok = 1;
+            } else {
+              uint64_t ltag;
+              if (read_varint(raw, vend, &lpos, &ltag) < 0) return ERR_CORRUPT;
+              uint64_t lwire = ltag & 7;
+              if (lwire == 2) {  /* packed varint int64 */
+                uint64_t plen;
+                if (read_varint(raw, vend, &lpos, &plen) < 0) return ERR_CORRUPT;
+                if (plen > (uint64_t)(vend - lpos)) return ERR_CORRUPT;
+                Py_ssize_t pend = lpos + (Py_ssize_t)plen;
+                if (is_contig) {
+                  Py_ssize_t n_copy = sl->copy_rows * sl->row_len;
+                  int rc = decode_n_packed_int64(
+                      raw, &lpos, pend, dst_base, sl->dtype_code, n_copy);
+                  if (rc < 0) return rc;
+                  rc = verify_remaining_varints(
+                      raw, lpos, pend, total_expected - n_copy);
+                  if (rc < 0) return rc;
+                } else {
+                  Py_ssize_t rlen = sl->row_len;
+                  for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                    uint8_t *drow = dst_base + (r * sl->row_stride + sl->col_offset) * sl->item_sz;
+                    int rc = decode_n_packed_int64(
+                        raw, &lpos, pend, drow, sl->dtype_code, rlen);
+                    if (rc < 0) return rc;
+                  }
+                  int rc = verify_remaining_varints(
+                      raw, lpos, pend, (sl->src_rows - sl->copy_rows) * rlen);
+                  if (rc < 0) return rc;
+                }
+                parsed_ok = 1;
+              } else if (lwire == 0) {  /* unpacked varint int64 */
+                lpos = vpos;
+                Py_ssize_t idx = 0;
+                while (lpos < vend) {
+                  uint64_t dummy, val;
+                  if (read_varint(raw, vend, &lpos, &dummy) < 0) return ERR_CORRUPT;
+                  if (read_varint(raw, vend, &lpos, &val) < 0) return ERR_CORRUPT;
+                  if (idx >= total_expected) return ERR_COUNT_MISMATCH;
+                  if (is_contig) {
+                    if (idx < sl->copy_rows * sl->row_len) {
+                      store_int_at(dst_base, sl->dtype_code, idx, val);
+                    }
+                  } else if (sl->row_len > 0) {
+                    Py_ssize_t r = idx / sl->row_len;
+                    Py_ssize_t c = idx % sl->row_len;
+                    if (r < sl->copy_rows) {
+                      store_int_at(dst_base, sl->dtype_code,
+                                   r * sl->row_stride + sl->col_offset + c, val);
+                    }
+                  }
+                  idx++;
+                }
+                if (idx != total_expected) return ERR_COUNT_MISMATCH;
+                parsed_ok = 1;
+              }
+            }
+          } else if (vfield == 1) {  /* BytesList -> signal fallback */
+            return ERR_UNSUPPORTED_BYTES;
+          }
+          vpos = vend;
+        }
+
+        if (parsed_ok) {
+          if (!found_flags[slot_i]) {
+            found_flags[slot_i] = 1;
+            remaining--;
+          }
+        }
+      }
+    } else {
+      if (skip_field(raw, n_raw, &pos, wtype) < 0) return ERR_CORRUPT;
+    }
+  }
+  return 0;
+}
+
+/*
+ * parse_records_into(schema_capsule, records_seq, dsts_seq, start_idx, batch_size)
+ * -> None if all slots found in all records, else list of (rec_offset, slot_idx)
+ *    for missing slots.
+ *
+ * When batch_size == 0, expects len(records_seq) == 1, start_idx == 0, and
+ * writes into unbatched destination buffers.
+ */
+static PyObject *py_parse_records_into(PyObject *self, PyObject *args) {
+  PyObject *cap_obj, *recs_obj, *dsts_obj;
+  Py_ssize_t start_idx, batch_size;
+  if (!PyArg_ParseTuple(args, "OOOnn", &cap_obj, &recs_obj, &dsts_obj,
+                        &start_idx, &batch_size)) {
+    return NULL;
+  }
+
+  CompiledSchema *sc = (CompiledSchema *)PyCapsule_GetPointer(
+      cap_obj, SCHEMA_CAPSULE_NAME);
+  if (!sc) return NULL;
+
+  PyObject *recs = PySequence_Fast(recs_obj, "records must be a sequence");
+  if (!recs) return NULL;
+  PyObject *dsts = PySequence_Fast(dsts_obj, "dsts must be a sequence");
+  if (!dsts) {
+    Py_DECREF(recs);
+    return NULL;
+  }
+
+  Py_ssize_t k_recs = PySequence_Fast_GET_SIZE(recs);
+  Py_ssize_t n_dsts = PySequence_Fast_GET_SIZE(dsts);
+  if (n_dsts != sc->n_outputs) {
+    Py_DECREF(recs);
+    Py_DECREF(dsts);
+    PyErr_SetString(PyExc_ValueError, "dsts length does not match schema n_outputs");
+    return NULL;
+  }
+  if (batch_size == 0) {
+    if (k_recs != 1 || start_idx != 0) {
+      Py_DECREF(recs);
+      Py_DECREF(dsts);
+      PyErr_SetString(PyExc_ValueError, "unbatched mode requires k_recs=1, start_idx=0");
+      return NULL;
+    }
+  } else if (batch_size < 0 || start_idx < 0 || k_recs < 0 || start_idx + k_recs > batch_size) {
+    Py_DECREF(recs);
+    Py_DECREF(dsts);
+    PyErr_SetString(PyExc_ValueError, "invalid start_idx/k_recs/batch_size");
+    return NULL;
+  }
+  if (k_recs == 0) {
+    Py_DECREF(recs);
+    Py_DECREF(dsts);
+    Py_RETURN_NONE;
+  }
+
+  /* Stack storage for typical sizes, heap fallback for very large schemas/batches. */
+  Py_buffer dst_bufs_stack[128];
+  Py_ssize_t dst_strides_stack[128];
+  uint8_t *out_ptrs_stack[128];
+  Py_buffer rec_bufs_stack[64];
+  uint8_t found_stack[4096];
+
+  Py_buffer *dst_bufs = (n_dsts <= 128) ? dst_bufs_stack
+      : (Py_buffer *)malloc((size_t)n_dsts * sizeof(Py_buffer));
+  Py_ssize_t *dst_strides = (n_dsts <= 128) ? dst_strides_stack
+      : (Py_ssize_t *)malloc((size_t)n_dsts * sizeof(Py_ssize_t));
+  uint8_t **out_ptrs = (n_dsts <= 128) ? out_ptrs_stack
+      : (uint8_t **)malloc((size_t)n_dsts * sizeof(uint8_t *));
+  Py_buffer *rec_bufs = (k_recs <= 64) ? rec_bufs_stack
+      : (Py_buffer *)malloc((size_t)k_recs * sizeof(Py_buffer));
+  Py_ssize_t total_flags = k_recs * sc->n_slots;
+  uint8_t *found_all = (total_flags <= 4096) ? found_stack
+      : (uint8_t *)malloc((size_t)(total_flags > 0 ? total_flags : 1));
+
+  Py_ssize_t n_dst_acq = 0;
+  Py_ssize_t n_rec_acq = 0;
+  PyObject *ret = NULL;
+
+  if (!dst_bufs || !dst_strides || !out_ptrs || !rec_bufs || !found_all) {
+    PyErr_NoMemory();
+    goto cleanup;
+  }
+  if (total_flags > 0) memset(found_all, 0, (size_t)total_flags);
+
+  for (Py_ssize_t o = 0; o < n_dsts; o++) {
+    PyObject *dobj = PySequence_Fast_GET_ITEM(dsts, o);
+    if (PyObject_GetBuffer(dobj, &dst_bufs[o], PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0) {
+      goto cleanup;
+    }
+    n_dst_acq++;
+    if (batch_size == 0) {
+      dst_strides[o] = 0;
+    } else {
+      if (dst_bufs[o].len % batch_size != 0) {
+        PyErr_SetString(PyExc_ValueError, "destination buffer size not divisible by batch_size");
+        goto cleanup;
+      }
+      dst_strides[o] = dst_bufs[o].len / batch_size;
+    }
+  }
+
+  /* Verify every slot's max write offset fits inside each record's slice. */
+  for (Py_ssize_t s = 0; s < sc->n_slots; s++) {
+    const SchemaSlot *sl = &sc->slots[s];
+    if (sl->copy_rows > 0 && sl->row_len > 0) {
+      Py_ssize_t end_elem = sl->base_elem_offset +
+          (sl->copy_rows - 1) * sl->row_stride + sl->col_offset + sl->row_len;
+      Py_ssize_t cap_bytes = (batch_size == 0) ? dst_bufs[sl->out_idx].len
+                                               : dst_strides[sl->out_idx];
+      if (end_elem * sl->item_sz > cap_bytes) {
+        PyErr_SetString(PyExc_ValueError, "destination buffer too small for schema slot");
+        goto cleanup;
+      }
+    }
+  }
+
+  for (Py_ssize_t k = 0; k < k_recs; k++) {
+    PyObject *robj = PySequence_Fast_GET_ITEM(recs, k);
+    if (PyObject_GetBuffer(robj, &rec_bufs[k], PyBUF_SIMPLE) < 0) {
+      goto cleanup;
+    }
+    n_rec_acq++;
+  }
+
+  int err_code = 0;
+  Py_BEGIN_ALLOW_THREADS
+  for (Py_ssize_t k = 0; k < k_recs; k++) {
+    Py_ssize_t b_idx = start_idx + k;
+    for (Py_ssize_t o = 0; o < n_dsts; o++) {
+      out_ptrs[o] = (uint8_t *)dst_bufs[o].buf + b_idx * dst_strides[o];
+    }
+    err_code = parse_single_record(
+        sc,
+        (const uint8_t *)rec_bufs[k].buf,
+        rec_bufs[k].len,
+        out_ptrs,
+        found_all + k * sc->n_slots);
+    if (err_code < 0) break;
+  }
+  Py_END_ALLOW_THREADS
+
+  if (err_code == ERR_UNSUPPORTED_BYTES) {
+    PyErr_SetString(PyExc_NotImplementedError, "BytesList requires Python parser");
+    goto cleanup;
+  }
+  if (err_code < 0) {
+    PyErr_Format(PyExc_ValueError, "C parse_records_into failed with code %d", err_code);
+    goto cleanup;
+  }
+
+  Py_ssize_t n_missing = 0;
+  for (Py_ssize_t i = 0; i < total_flags; i++) {
+    if (!found_all[i]) n_missing++;
+  }
+  if (n_missing == 0) {
+    Py_INCREF(Py_None);
+    ret = Py_None;
+  } else {
+    ret = PyList_New(n_missing);
+    if (ret) {
+      Py_ssize_t mi = 0;
+      for (Py_ssize_t k = 0; k < k_recs; k++) {
+        uint8_t *fk = found_all + k * sc->n_slots;
+        for (Py_ssize_t s = 0; s < sc->n_slots; s++) {
+          if (!fk[s]) {
+            PyObject *pair = Py_BuildValue("(nn)", k, s);
+            if (!pair) {
+              Py_CLEAR(ret);
+              goto cleanup;
+            }
+            PyList_SET_ITEM(ret, mi++, pair);
+          }
+        }
+      }
+    }
+  }
+
+cleanup:
+  for (Py_ssize_t k = 0; k < n_rec_acq; k++) PyBuffer_Release(&rec_bufs[k]);
+  for (Py_ssize_t o = 0; o < n_dst_acq; o++) PyBuffer_Release(&dst_bufs[o]);
+  if (dst_bufs && dst_bufs != dst_bufs_stack) free(dst_bufs);
+  if (dst_strides && dst_strides != dst_strides_stack) free(dst_strides);
+  if (out_ptrs && out_ptrs != out_ptrs_stack) free(out_ptrs);
+  if (rec_bufs && rec_bufs != rec_bufs_stack) free(rec_bufs);
+  if (found_all && found_all != found_stack) free(found_all);
+  Py_DECREF(recs);
+  Py_DECREF(dsts);
+  return ret;
+}
+
+static PyMethodDef ProtoWireMethods[] = {
+  {"compile_schema", py_compile_schema, METH_VARARGS,
+   "Compile a reusable protobuf Example schema for parse_records_into."},
+  {"parse_records_into", py_parse_records_into, METH_VARARGS,
+   "GIL-free C99 tf.train.Example parser directly into writable NumPy buffers."},
+  {NULL, NULL, 0, NULL}
+};
+
+static struct PyModuleDef protowiremodule = {
+  PyModuleDef_HEAD_INIT,
+  "_proto_wire_c",
+  "Optional GIL-releasing C99 accelerator for waymax.dataloader.proto_wire.",
+  -1,
+  ProtoWireMethods
+};
+
+PyMODINIT_FUNC PyInit__proto_wire_c(void) {
+  return PyModule_Create(&protowiremodule);
+}

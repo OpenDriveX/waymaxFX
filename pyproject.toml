@@ -1,0 +1,91 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "waymaxFX"
+version = "0.1.0"
+description = "Modernized, dual-mode, multi-GPU Pareto-optimal Waymo autonomous driving simulator (drop-in waymax API)"
+readme = "README.md"
+license = "LicenseRef-Waymax-Non-Commercial"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+authors = [
+    { name = "Wenlian Liu" },
+]
+keywords = [
+    "autonomous-driving",
+    "waymax",
+    "womd",
+    "jax",
+    "simulation",
+    "motion-planning",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=2.0",
+    "jax>=0.12.1",
+    "scipy>=1.14",
+    "dm-env>=2.0",
+    "frozendict>=2.4",
+    "matplotlib>=3.9",
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+cuda13 = ["jax[cuda13]>=0.12.1", "nvidia-cuda-runtime<13.3"]
+dev = ["pytest>=8.0", "ruff>=0.8"]
+
+[project.urls]
+Homepage = "https://github.com/OpenDriveX/waymaxFX"
+Repository = "https://github.com/OpenDriveX/waymaxFX"
+Issues = "https://github.com/OpenDriveX/waymaxFX/issues"
+Upstream = "https://github.com/waymo-research/waymax"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["waymax*"]
+
+[tool.setuptools.package-data]
+waymax = ["dataloader/testdata/*"]
+
+[tool.pytest.ini_options]
+python_files = ["*_test.py", "test_*.py"]
+testpaths = ["tests"]
+addopts = ["--import-mode=importlib"]
+
+[tool.uv]
+constraint-dependencies = ["nvidia-cuda-runtime<13.3"]
+
+[tool.cibuildwheel]
+build-frontend = "build[uv]"
+build = "cp312-* cp313-*"
+skip = "*-musllinux_* *-win32 *-macosx_x86_64"
+build-verbosity = 1
+environment = { JAX_PLATFORMS = "cpu" }
+test-requires = ["pytest>=8.0"]
+test-command = "pytest -q {project}/tests/dataloader/womd_dataloader_test.py {project}/tests/test_dual_mode.py"
+
+[tool.cibuildwheel.linux]
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
+
+[tool.cibuildwheel.macos]
+environment = { MACOSX_DEPLOYMENT_TARGET = "13.3", JAX_PLATFORMS = "cpu" }
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests", "benchmarks"]
+extend-exclude = ["docs/notebooks"]

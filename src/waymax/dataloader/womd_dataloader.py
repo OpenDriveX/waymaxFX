@@ -1,0 +1,484 @@
+# Copyright 2023 The Waymax Authors.
+# Modifications Copyright 2026 waymaxFX Contributors.
+#
+# Licensed under the Waymax License Agreement for Non-commercial Use
+# Use (the "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#     https://github.com/waymo-research/waymax/blob/main/LICENSE
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Waymax data loading functions (zero-TensorFlow)."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import functools
+import math
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+import numpy as np
+
+from waymax import config as _config
+from waymax.dataloader import (
+    dataloader_utils,
+    proto_wire,
+    tfrecord,
+    womd_factories,
+    womd_utils,
+)
+from waymax.datatypes import simulator_state
+
+AUTOTUNE = dataloader_utils.AUTOTUNE
+
+
+_UNUSED_SIM_STATE_SUFFIXES = (
+    '/speed',
+    '/vel_yaw',
+    'traffic_light_state/past/timestamp_micros',
+    'traffic_light_state/current/timestamp_micros',
+    'traffic_light_state/future/timestamp_micros',
+)
+_BOOL_SIM_STATE_KEYS = frozenset({
+    'roadgraph_samples/valid',
+    'path_samples/valid',
+    'path_samples/on_route',
+    'state/past/valid',
+    'state/current/valid',
+    'state/future/valid',
+    'traffic_light_state/past/valid',
+    'traffic_light_state/current/valid',
+    'traffic_light_state/future/valid',
+})
+_SIM_STATE_TIME_FIELDS = (
+    'bbox_yaw',
+    'height',
+    'length',
+    'timestamp_micros',
+    'valid',
+    'velocity_x',
+    'velocity_y',
+    'width',
+    'x',
+    'y',
+    'z',
+)
+_SIM_TL_TIME_FIELDS = ('state', 'valid', 'id', 'x', 'y', 'z')
+_PI_F32 = np.float32(np.pi)
+_TWO_PI_F32 = np.float32(2.0 * np.pi)
+
+
+@functools.lru_cache(maxsize=64)
+def _compiled_womd_features(
+    include_sdc_paths: bool,
+    max_num_rg_points: int,
+    num_paths: int | None,
+    num_points_per_path: int | None,
+):
+  womd_features = womd_utils.get_features_description(
+      include_sdc_paths=include_sdc_paths,
+      max_num_rg_points=max_num_rg_points,
+      num_paths=num_paths,
+      num_points_per_path=num_points_per_path,
+  )
+  return womd_features, tfrecord.compile_feature_lookup(womd_features)
+
+
+def preprocess_serialized_womd_data(
+    serialized: bytes | memoryview, config: _config.DatasetConfig
+) -> dict[str, np.ndarray]:
+  """Parses serialized tf.train.Example bytes into a NumPy array dict."""
+  womd_features, compiled = _compiled_womd_features(
+      include_sdc_paths=config.include_sdc_paths,
+      max_num_rg_points=config.max_num_rg_points,
+      num_paths=config.num_paths,
+      num_points_per_path=config.num_points_per_path,
+  )
+
+  deserialized = tfrecord.parse_example(
+      serialized, womd_features, compiled_features=compiled
+  )
+  return preprocess_womd_example(
+      deserialized,
+      aggregate_timesteps=config.aggregate_timesteps,
+      max_num_objects=config.max_num_objects,
+  )
+
+
+preprocess_serialized_womd_data._accepts_memoryview = True  # type: ignore[attr-defined]
+
+
+def _make_sim_state_preprocess_fn(config: _config.DatasetConfig):
+  """Builds a compact zero-copy-compatible parser for ``simulator_state_generator``.
+
+  Skips features unused by ``simulator_state_from_womd_dict`` and pre-casts
+  boolean/int32 fields before batch stacking to reduce host copies and H2D
+  bandwidth while producing bit-exact ``SimulatorState`` outputs.
+  """
+  full_features = womd_utils.get_features_description(
+      include_sdc_paths=config.include_sdc_paths,
+      max_num_rg_points=config.max_num_rg_points,
+      num_paths=config.num_paths,
+      num_points_per_path=config.num_points_per_path,
+  )
+  compact_features: dict[str, tfrecord.FixedLenFeature] = {}
+  for k, spec in full_features.items():
+    if any(k.endswith(suffix) for suffix in _UNUSED_SIM_STATE_SUFFIXES):
+      continue
+    if k in _BOOL_SIM_STATE_KEYS:
+      dt = np.bool_
+    elif spec.dtype == np.int64:
+      dt = np.int32
+    else:
+      dt = spec.dtype
+    compact_features[k] = tfrecord.FixedLenFeature(
+        spec.shape, dt, default_value=spec.default_value
+    )
+  compiled = tfrecord.compile_feature_lookup(compact_features)
+  static_keys = tuple(
+      k
+      for k in compact_features
+      if not k.startswith((
+          'state/past/',
+          'state/current/',
+          'state/future/',
+          'traffic_light_state/past/',
+          'traffic_light_state/current/',
+          'traffic_light_state/future/',
+      ))
+  )
+  max_num_objects = config.max_num_objects
+
+  if proto_wire.HAS_C_ACCELERATOR:
+    out_names: list[str] = []
+    out_shapes: list[tuple[int, ...]] = []
+    out_dtypes: list[np.dtype] = []
+    slot_specs: list[tuple[bytes, int, int, int, int, int, int, int, int]] = []
+    # Metadata per slot for rare missing-key default filling:
+    # (key_str, out_idx, default_value, kind, slice_a, slice_b)
+    slot_meta: list[tuple[str, int, Any, str, int, int]] = []
+    yaw_out_idx = -1
+
+    for k in static_keys:
+      spec = compact_features[k]
+      out_idx = len(out_names)
+      dt = np.dtype(spec.dtype)
+      code = proto_wire._DTYPE_TO_C_CODE[dt]
+      if max_num_objects is not None and k.startswith('state/') and spec.shape:
+        src_rows = spec.shape[0]
+        copy_rows = min(src_rows, max_num_objects)
+        row_len = math.prod(spec.shape[1:]) if len(spec.shape) > 1 else 1
+        out_shape = (copy_rows, *spec.shape[1:])
+      else:
+        n_el = math.prod(spec.shape) if spec.shape else 1
+        src_rows = 1 if n_el > 0 else 0
+        copy_rows = src_rows
+        row_len = n_el
+        out_shape = tuple(spec.shape)
+      out_names.append(k)
+      out_shapes.append(out_shape)
+      out_dtypes.append(dt)
+      slot_specs.append((
+          k.encode('utf-8'),
+          out_idx,
+          code,
+          src_rows,
+          copy_rows,
+          row_len,
+          row_len,
+          0,
+          0,
+      ))
+      slot_meta.append((k, out_idx, spec.default_value, 'full', 0, 0))
+
+    for sf in _SIM_STATE_TIME_FIELDS:
+      sp = compact_features[f'state/past/{sf}']
+      sc = compact_features[f'state/current/{sf}']
+      sfu = compact_features[f'state/future/{sf}']
+      src_rows = sp.shape[0]
+      copy_rows = (
+          min(src_rows, max_num_objects)
+          if max_num_objects is not None
+          else src_rows
+      )
+      t_past, t_curr, t_fut = sp.shape[1], sc.shape[1], sfu.shape[1]
+      t_all = t_past + t_curr + t_fut
+      dt = np.dtype(sp.dtype)
+      code = proto_wire._DTYPE_TO_C_CODE[dt]
+      out_idx = len(out_names)
+      if sf == 'bbox_yaw':
+        yaw_out_idx = out_idx
+      out_names.append(f'state/all/{sf}')
+      out_shapes.append((copy_rows, t_all))
+      out_dtypes.append(dt)
+      for seg_name, seg_spec, seg_len, col_off in (
+          (f'state/past/{sf}', sp, t_past, 0),
+          (f'state/current/{sf}', sc, t_curr, t_past),
+          (f'state/future/{sf}', sfu, t_fut, t_past + t_curr),
+      ):
+        slot_specs.append((
+            seg_name.encode('utf-8'),
+            out_idx,
+            code,
+            src_rows,
+            copy_rows,
+            seg_len,
+            t_all,
+            col_off,
+            0,
+        ))
+        slot_meta.append((
+            seg_name,
+            out_idx,
+            seg_spec.default_value,
+            'state_col',
+            col_off,
+            col_off + seg_len,
+        ))
+
+    for tf in _SIM_TL_TIME_FIELDS:
+      tp = compact_features[f'traffic_light_state/past/{tf}']
+      tc = compact_features[f'traffic_light_state/current/{tf}']
+      tfu = compact_features[f'traffic_light_state/future/{tf}']
+      t_past, n_tls = tp.shape[0], tp.shape[1]
+      t_curr, t_fut = tc.shape[0], tfu.shape[0]
+      t_all = t_past + t_curr + t_fut
+      dt = np.dtype(tp.dtype)
+      code = proto_wire._DTYPE_TO_C_CODE[dt]
+      out_idx = len(out_names)
+      out_names.append(f'traffic_light_state/all/{tf}')
+      out_shapes.append((t_all, n_tls))
+      out_dtypes.append(dt)
+      for seg_name, seg_spec, t_off, t_len in (
+          (f'traffic_light_state/past/{tf}', tp, 0, t_past),
+          (f'traffic_light_state/current/{tf}', tc, t_past, t_curr),
+          (f'traffic_light_state/future/{tf}', tfu, t_past + t_curr, t_fut),
+      ):
+        n_el = t_len * n_tls
+        slot_specs.append((
+            seg_name.encode('utf-8'),
+            out_idx,
+            code,
+            1 if n_el > 0 else 0,
+            1 if n_el > 0 else 0,
+            n_el,
+            n_el,
+            0,
+            t_off * n_tls,
+        ))
+        slot_meta.append((
+            seg_name,
+            out_idx,
+            seg_spec.default_value,
+            'tl_row',
+            t_off,
+            t_off + t_len,
+        ))
+
+    c_schema = proto_wire.compile_c_schema(slot_specs, len(out_names))
+    out_names_t = tuple(out_names)
+    out_shapes_t = tuple(out_shapes)
+    out_dtypes_t = tuple(out_dtypes)
+    slot_meta_t = tuple(slot_meta)
+
+    def _fill_missing(
+        dsts: list[np.ndarray],
+        missing: list[tuple[int, int]],
+        start_idx: int,
+        batched: bool,
+    ) -> None:
+      for rec_off, slot_idx in missing:
+        key_str, o_idx, dv, kind, a, b = slot_meta_t[slot_idx]
+        if dv is None:
+          raise ValueError(
+              f'Feature {key_str!r} missing from serialized Example and has no '
+              'default_value.'
+          )
+        arr = dsts[o_idx][start_idx + rec_off] if batched else dsts[o_idx]
+        if kind == 'full':
+          arr[...] = dv
+        elif kind == 'state_col':
+          arr[:, a:b] = dv
+        else:
+          arr[a:b, :] = dv
+
+    def _wrap_yaw_inplace(yaw: np.ndarray) -> None:
+      np.add(yaw, _PI_F32, out=yaw)
+      np.remainder(yaw, _TWO_PI_F32, out=yaw)
+      np.subtract(yaw, _PI_F32, out=yaw)
+
+    def _batch_filler(
+        records: Sequence[bytes | memoryview],
+        pool: ThreadPoolExecutor | None = None,
+        num_workers: int = 1,
+    ) -> dict[str, np.ndarray]:
+      bs = len(records)
+      dsts = [
+          np.empty((bs, *sh), dtype=dt)
+          for sh, dt in zip(out_shapes_t, out_dtypes_t, strict=True)
+      ]
+      if pool is not None and num_workers > 1 and bs >= 2:
+        n_chunks = min(num_workers, bs)
+        base, rem = divmod(bs, n_chunks)
+        futures: list[tuple[int, Any]] = []
+        chunk_results: list[tuple[int, list[tuple[int, int]] | None]] = []
+        all_done = False
+        try:
+          idx = 0
+          for ci in range(n_chunks):
+            sz = base + (1 if ci < rem else 0)
+            futures.append((
+                idx,
+                pool.submit(
+                    proto_wire.parse_records_into,
+                    c_schema,
+                    records[idx : idx + sz],
+                    dsts,
+                    idx,
+                    bs,
+                ),
+            ))
+            idx += sz
+          for start_idx, fut in futures:
+            chunk_results.append((start_idx, fut.result()))
+          all_done = True
+        finally:
+          if not all_done and futures:
+            for _, fut in futures:
+              fut.cancel()
+            concurrent.futures.wait([fut for _, fut in futures])
+        for start_idx, missing in chunk_results:
+          if missing is not None:
+            _fill_missing(dsts, missing, start_idx, batched=True)
+      else:
+        missing = proto_wire.parse_records_into(c_schema, records, dsts, 0, bs)
+        if missing is not None:
+          _fill_missing(dsts, missing, 0, batched=True)
+      _wrap_yaw_inplace(dsts[yaw_out_idx])
+      return dict(zip(out_names_t, dsts, strict=True))
+
+    def _parse_and_aggregate_c(
+        serialized: bytes | memoryview,
+    ) -> dict[str, np.ndarray]:
+      dsts = [
+          np.empty(sh, dtype=dt)
+          for sh, dt in zip(out_shapes_t, out_dtypes_t, strict=True)
+      ]
+      missing = proto_wire.parse_records_into(
+          c_schema, (serialized,), dsts, 0, 0
+      )
+      if missing is not None:
+        _fill_missing(dsts, missing, 0, batched=False)
+      _wrap_yaw_inplace(dsts[yaw_out_idx])
+      return dict(zip(out_names_t, dsts, strict=True))
+
+    _parse_and_aggregate_c._accepts_memoryview = True  # type: ignore[attr-defined]
+    _parse_and_aggregate_c._batch_filler = _batch_filler  # type: ignore[attr-defined]
+    return _parse_and_aggregate_c
+
+  def _parse_and_aggregate(
+      serialized: bytes | memoryview,
+  ) -> dict[str, np.ndarray]:
+    parsed = tfrecord.parse_example(
+        serialized, compact_features, compiled_features=compiled
+    )
+    out: dict[str, np.ndarray] = {}
+    for k in static_keys:
+      v = parsed[k]
+      if max_num_objects is not None and k.startswith('state/'):
+        v = v[:max_num_objects]
+      out[k] = v
+    for sf in _SIM_STATE_TIME_FIELDS:
+      arr = np.concatenate(
+          (
+              parsed[f'state/past/{sf}'],
+              parsed[f'state/current/{sf}'],
+              parsed[f'state/future/{sf}'],
+          ),
+          axis=-1,
+      )
+      if max_num_objects is not None:
+        arr = arr[:max_num_objects]
+      out[f'state/all/{sf}'] = arr
+    yaw = out['state/all/bbox_yaw']
+    np.add(yaw, _PI_F32, out=yaw)
+    np.remainder(yaw, _TWO_PI_F32, out=yaw)
+    np.subtract(yaw, _PI_F32, out=yaw)
+    for tf in _SIM_TL_TIME_FIELDS:
+      out[f'traffic_light_state/all/{tf}'] = np.concatenate(
+          (
+              parsed[f'traffic_light_state/past/{tf}'],
+              parsed[f'traffic_light_state/current/{tf}'],
+              parsed[f'traffic_light_state/future/{tf}'],
+          ),
+          axis=-2,
+      )
+    return out
+
+  _parse_and_aggregate._accepts_memoryview = True  # type: ignore[attr-defined]
+  return _parse_and_aggregate
+
+
+def preprocess_womd_example(
+    example: dict[str, np.ndarray],
+    aggregate_timesteps: bool,
+    max_num_objects: int | None = None,
+) -> dict[str, np.ndarray]:
+  """Preprocesses dict of NumPy arrays keyed by str."""
+  if aggregate_timesteps:
+    processed = womd_utils.aggregate_time_tensors(example)
+    pi = np.float32(np.pi)
+    two_pi = np.float32(2.0 * np.pi)
+    yaws = np.asarray(processed['state/all/bbox_yaw'], dtype=np.float32)
+    processed['state/all/bbox_yaw'] = (yaws + pi) % two_pi - pi
+  else:
+    processed = example
+
+  if max_num_objects is not None:
+    return {
+        k: v[:max_num_objects] if k.startswith('state/') else v
+        for k, v in processed.items()
+    }
+  else:
+    return processed
+
+
+def _sim_state_with_paths(example):
+  return womd_factories.simulator_state_from_womd_dict(
+      example, include_sdc_paths=True
+  )
+
+
+def _sim_state_without_paths(example):
+  return womd_factories.simulator_state_from_womd_dict(
+      example, include_sdc_paths=False
+  )
+
+
+def simulator_state_generator(
+    config: _config.DatasetConfig,
+) -> Iterator[simulator_state.SimulatorState]:
+  """Wrapper for SimulatorState iterator."""
+  if config.aggregate_timesteps:
+    parse_and_preprocess = _make_sim_state_preprocess_fn(config)
+  else:
+    parse_and_preprocess = functools.partial(
+        preprocess_serialized_womd_data, config=config
+    )
+    parse_and_preprocess._accepts_memoryview = True  # type: ignore[attr-defined]
+  womd_dict_to_sim_state_func = (
+      _sim_state_with_paths
+      if config.include_sdc_paths
+      else _sim_state_without_paths
+  )
+
+  return dataloader_utils.get_data_generator(
+      config, parse_and_preprocess, womd_dict_to_sim_state_func
+  )

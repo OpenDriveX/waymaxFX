@@ -1,0 +1,445 @@
+# Copyright 2023 The Waymax Authors.
+#
+# Licensed under the Waymax License Agreement for Non-commercial Use
+# Use (the "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#     https://github.com/waymo-research/waymax/blob/main/LICENSE
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for womd_dataloader."""
+
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+import jax
+import numpy as np
+
+from waymax import config as _config
+from waymax.dataloader import proto_wire, tfrecord, womd_dataloader, womd_factories
+from waymax.utils import test_utils
+
+
+class WomdDataloaderTest(test_utils.TestCase):
+
+  def test_example_state_is_consistent_with_real_data(self):
+    config = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        max_num_objects=32,
+        data_format=_config.DataFormat.TFRECORD,
+    )
+    dummy_state = test_utils.make_zeros_state(config=config)
+    data_iter = womd_dataloader.simulator_state_generator(config=config)
+    real_state = next(data_iter)
+    flags = jax.tree_util.tree_map(
+        lambda x, y: (x.shape == y.shape) & (x.dtype == y.dtype),
+        dummy_state,
+        real_state,
+    )
+    self.assertTrue(jax.tree_util.tree_all(flags))
+
+  @test_utils.parameters(True, False)
+  def test_simulator_state_generator_runs_end2end(self, distributed):
+    config = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        max_num_objects=32,
+        distributed=distributed,
+        data_format=_config.DataFormat.TFRECORD,
+    )
+    data_iter = womd_dataloader.simulator_state_generator(config=config)
+    example = next(data_iter)
+    if distributed:
+      exp_shape = (jax.local_device_count(),) + (32, 91, 2)
+      example_value = example.log_trajectory.xy[0, 0, :3, 0]
+    else:
+      exp_shape = (32, 91, 2)
+      example_value = example.log_trajectory.xy[0, :3, 0]
+    self.assertEqual(example.log_trajectory.xy.shape, exp_shape)
+    # Deterministic check on a sample value
+    self.assertEqual(tuple(example_value), (1120.4044, 1119.4, 1118.4131))
+
+  def test_raises_error_if_include_sdc_paths_without_dims(self):
+    config = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        data_format=_config.DataFormat.TFRECORD,
+        include_sdc_paths=True,
+        batch_dims=(1, 2),
+        num_paths=None,
+        num_points_per_path=None,
+    )
+
+    with self.assertRaises(ValueError):
+      next(womd_dataloader.simulator_state_generator(config=config))
+
+  def test_route_in_sim_state(self):
+    batch_dims = (1, 2)
+    route_num_paths = 30
+    route_num_points_per_path = 200
+    config = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        data_format=_config.DataFormat.TFRECORD,
+        include_sdc_paths=True,
+        batch_dims=batch_dims,
+        num_paths=route_num_paths,
+        num_points_per_path=route_num_points_per_path,
+    )
+    data_iter = womd_dataloader.simulator_state_generator(config=config)
+    sim_state = next(data_iter)
+    self.assertEqual(
+        sim_state.sdc_paths.shape,
+        batch_dims + (route_num_paths, route_num_points_per_path),
+    )
+    self.assertEqual(
+        tuple(sim_state.sdc_paths.x[0, 0, 0, :3]),
+        (1210.6556, 1209.6846, 1208.7137),
+    )
+
+  def test_compact_mmap_generator_matches_full_decode_bit_exact(self):
+    config = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        data_format=_config.DataFormat.TFRECORD,
+        include_sdc_paths=True,
+        num_paths=test_utils.ROUTE_NUM_PATHS,
+        num_points_per_path=test_utils.ROUTE_NUM_POINTS_PER_PATH,
+        batch_dims=(4,),
+        repeat=1,
+    )
+    raw4 = list(tfrecord.iter_tfrecord_bytes([test_utils.ROUTE_DATA_PATH]))[:4]
+    ref_dict = tfrecord._stack_batch([
+        womd_dataloader.preprocess_serialized_womd_data(r, config)
+        for r in raw4
+    ])
+    ref_state = womd_factories.simulator_state_from_womd_dict(
+        ref_dict, include_sdc_paths=True
+    )
+    fast_state = next(womd_dataloader.simulator_state_generator(config=config))
+    flags = jax.tree_util.tree_map(
+        lambda a, b: bool(np.array_equal(np.asarray(a), np.asarray(b))),
+        fast_state,
+        ref_state,
+    )
+    self.assertTrue(jax.tree_util.tree_all(flags))
+
+  def test_mmap_multi_epoch_and_nested_batch_dims(self):
+    config_nested = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        data_format=_config.DataFormat.TFRECORD,
+        max_num_objects=32,
+        include_sdc_paths=False,
+        batch_dims=(2, 4),
+        repeat=2,
+        drop_remainder=True,
+    )
+    batches_nested = list(
+        womd_dataloader.simulator_state_generator(config=config_nested)
+    )
+    self.assertEqual(len(batches_nested), 5)
+    self.assertEqual(batches_nested[0].timestep.shape, (2, 4))
+
+    config_rem = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        data_format=_config.DataFormat.TFRECORD,
+        max_num_objects=32,
+        include_sdc_paths=False,
+        batch_dims=(6,),
+        repeat=2,
+        drop_remainder=False,
+    )
+    batches_rem = list(
+        womd_dataloader.simulator_state_generator(config=config_rem)
+    )
+    # 20 records * 2 epochs = 40 -> 6 full batches of 6 + 1 remainder batch of 4.
+    self.assertEqual(len(batches_rem), 7)
+    self.assertEqual(batches_rem[0].timestep.shape, (6,))
+    self.assertEqual(batches_rem[-1].timestep.shape, (4,))
+
+  def test_decode_packed_int64_edge_cases(self):
+    cases = [
+        np.array([], dtype=np.int64),
+        np.array([0, 1, 127, 128, -1, -2, 16384, -(1 << 63), (1 << 63) - 1], dtype=np.int64),
+        np.full(1500, -1, dtype=np.int64),
+        np.concatenate([np.arange(200, dtype=np.int64), np.full(1200, -1, dtype=np.int64)]),
+        np.concatenate([
+            np.arange(0, 500, dtype=np.int64),
+            np.full(50, -1, dtype=np.int64),
+            np.array([100000, -42, 999999999999], dtype=np.int64),
+            np.full(300, -1, dtype=np.int64),
+        ]),
+    ]
+    for arr in cases:
+      encoded = proto_wire.encode_example({'x': arr})
+      spec = {'x': proto_wire.FixedLenFeature([arr.size], np.int64)}
+      parsed_bytes = proto_wire.parse_example(encoded, spec)['x']
+      parsed_mv = proto_wire.parse_example(memoryview(encoded), spec)['x']
+      np.testing.assert_array_equal(parsed_bytes, arr)
+      np.testing.assert_array_equal(parsed_mv, arr)
+
+  def test_c_accelerator_parity_and_edge_cases(self):
+    """C99 parser must match pure-Python parser bit-exact across edge cases."""
+    self.assertTrue(proto_wire.HAS_C_ACCELERATOR)
+
+    # 1. Mixed dtypes + missing default + required missing error.
+    raw_ex = proto_wire.encode_example({
+        'f32': np.array([1.5, -2.25, 0.0, 3.5], dtype=np.float32),
+        'i64': np.array([0, 127, 128, 16383, -1, -(1 << 63), (1 << 63) - 1], dtype=np.int64),
+        'i32': np.array([-1, 0, 1, 200, -1, 100000], dtype=np.int64),
+        'b': np.array([0, 1, -1, 0, 42], dtype=np.int64),
+    })
+    specs = {
+        'f32': proto_wire.FixedLenFeature([2, 2], np.float32),
+        'i64': proto_wire.FixedLenFeature([7], np.int64),
+        'i32': proto_wire.FixedLenFeature([6], np.int32),
+        'b': proto_wire.FixedLenFeature([5], np.bool_),
+        'missing_opt': proto_wire.FixedLenFeature([3], np.float32, default_value=-7.0),
+    }
+    res_c = proto_wire.parse_example(raw_ex, specs)
+    res_py = proto_wire._parse_example_py(raw_ex, specs)
+    for k in specs:
+      np.testing.assert_array_equal(res_c[k], res_py[k])
+      self.assertEqual(res_c[k].dtype, res_py[k].dtype)
+
+    # Missing required feature must raise ValueError.
+    with self.assertRaises(ValueError):
+      proto_wire.parse_example(
+          raw_ex, {'not_present': proto_wire.FixedLenFeature([2], np.float32)}
+      )
+
+    # 2. Unpacked FloatList (wire 5) and unpacked Int64List (wire 0) + BytesList fallback.
+    import struct
+    flist_unpacked = b''.join(b'\x0d' + struct.pack('<f', v) for v in (1.25, -3.5))
+    ilist_unpacked = b''.join(
+        b'\x08' + proto_wire._encode_varint(v) for v in (5, -1, 300)
+    )
+    blist = b'\x0a\x03abc\x0a\x02xy'
+
+    def _entry(name: str, field_tag: bytes, payload: bytes) -> bytes:
+      kb = name.encode('utf-8')
+      feat = field_tag + proto_wire._encode_varint(len(payload)) + payload
+      ent = (
+          b'\x0a' + proto_wire._encode_varint(len(kb)) + kb
+          + b'\x12' + proto_wire._encode_varint(len(feat)) + feat
+      )
+      return b'\x0a' + proto_wire._encode_varint(len(ent)) + ent
+
+    body = (
+        _entry('uf', b'\x12', flist_unpacked)
+        + _entry('ui', b'\x1a', ilist_unpacked)
+        + _entry('ub', b'\x0a', blist)
+    )
+    manual_ex = b'\x0a' + proto_wire._encode_varint(len(body)) + body
+    u_specs = {
+        'uf': proto_wire.FixedLenFeature([2], np.float32),
+        'ui': proto_wire.FixedLenFeature([3], np.int32),
+    }
+    u_c = proto_wire.parse_example(manual_ex, u_specs)
+    u_py = proto_wire._parse_example_py(manual_ex, u_specs)
+    for k in u_specs:
+      np.testing.assert_array_equal(u_c[k], u_py[k])
+    # BytesList must transparently fall back to Python parser.
+    b_res = proto_wire.parse_example(
+        manual_ex, {'ub': proto_wire.FixedLenFeature([2], object)}
+    )
+    self.assertEqual(list(b_res['ub']), [b'abc', b'xy'])
+
+    # 3. Direct-into-batch simulator_state_generator matches pure-Python fallback
+    # bit-exact across truncation (max_num_objects=32), remainder, shuffle, and early break.
+    for shuffle_seed in (None, 7):
+      cfg = _config.DatasetConfig(
+          path=test_utils.ROUTE_DATA_PATH,
+          data_format=_config.DataFormat.TFRECORD,
+          max_num_objects=32,
+          include_sdc_paths=True,
+          num_paths=test_utils.ROUTE_NUM_PATHS,
+          num_points_per_path=test_utils.ROUTE_NUM_POINTS_PER_PATH,
+          batch_dims=(6,),
+          shuffle_seed=shuffle_seed,
+          shuffle_buffer_size=8,
+          repeat=1,
+          drop_remainder=False,
+      )
+      fast_batches = list(womd_dataloader.simulator_state_generator(cfg))
+      orig_c = proto_wire._proto_wire_c
+      orig_has = proto_wire.HAS_C_ACCELERATOR
+      proto_wire._proto_wire_c = None
+      proto_wire.HAS_C_ACCELERATOR = False
+      try:
+        ref_batches = list(womd_dataloader.simulator_state_generator(cfg))
+      finally:
+        proto_wire._proto_wire_c = orig_c
+        proto_wire.HAS_C_ACCELERATOR = orig_has
+      self.assertEqual(len(fast_batches), len(ref_batches))
+      for a, b in zip(fast_batches, ref_batches, strict=True):
+        ok = jax.tree_util.tree_all(
+            jax.tree_util.tree_map(
+                lambda x, y: bool(np.array_equal(np.asarray(x), np.asarray(y))),
+                a,
+                b,
+            )
+        )
+        self.assertTrue(ok)
+
+    # 4. Early break on direct mmap stream releases memoryviews without BufferError.
+    cfg_early = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        data_format=_config.DataFormat.TFRECORD,
+        max_num_objects=32,
+        batch_dims=(4,),
+        repeat=None,
+    )
+    gen = womd_dataloader.simulator_state_generator(cfg_early)
+    _ = next(gen)
+    gen.close()
+
+  def test_mmap_direct_multithreaded_error_raises_value_error_not_buffer_error(
+      self,
+  ):
+    """Error during multithreaded mmap direct decode must raise ValueError, not BufferError."""
+    self.assertTrue(proto_wire.HAS_C_ACCELERATOR)
+    real_recs = list(tfrecord.iter_tfrecord_bytes([test_utils.ROUTE_DATA_PATH]))
+    self.assertGreater(len(real_recs), 0)
+    tail_31 = [real_recs[i % len(real_recs)] for i in range(31)]
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      # Case 1: record 0 is corrupt protobuf followed by 31 valid records.
+      corrupt_path = os.path.join(tmpdir, 'corrupt_first.tfrecord')
+      tfrecord.write_tfrecord(corrupt_path, [b'\x0a\xff\xff', *tail_31])
+
+      cfg_corrupt = _config.DatasetConfig(
+          path=corrupt_path,
+          data_format=_config.DataFormat.TFRECORD,
+          max_num_objects=32,
+          batch_dims=(32,),
+          shuffle_seed=None,
+          repeat=1,
+          drop_remainder=True,
+      )
+      for _ in range(20):
+        gen = womd_dataloader.simulator_state_generator(cfg_corrupt)
+        with self.assertRaises(ValueError):
+          next(gen)
+
+      # Case 2: record 0 is valid protobuf missing required features (_fill_missing error).
+      missing_path = os.path.join(tmpdir, 'missing_req.tfrecord')
+      empty_valid_ex = proto_wire.encode_example(
+          {'unrelated': np.array([1.0], dtype=np.float32)}
+      )
+      tfrecord.write_tfrecord(missing_path, [empty_valid_ex, *tail_31])
+
+      cfg_missing = _config.DatasetConfig(
+          path=missing_path,
+          data_format=_config.DataFormat.TFRECORD,
+          max_num_objects=32,
+          batch_dims=(32,),
+          shuffle_seed=None,
+          repeat=1,
+          drop_remainder=True,
+      )
+      for _ in range(10):
+        gen = womd_dataloader.simulator_state_generator(cfg_missing)
+        with self.assertRaises(ValueError):
+          next(gen)
+
+  def test_non_scalar_default_value_parity(self):
+    """Non-scalar default_value must work identically in C99 and Python paths."""
+    self.assertTrue(proto_wire.HAS_C_ACCELERATOR)
+    raw_ex = proto_wire.encode_example(
+        {'present': np.array([7.0], dtype=np.float32)}
+    )
+    arr_default = np.array([[1.5, -2.5], [3.5, 4.5]], dtype=np.float32)
+    list_default = [10, 20, 30]
+    specs = {
+        'present': proto_wire.FixedLenFeature([1], np.float32),
+        'missing_arr': proto_wire.FixedLenFeature(
+            [2, 2], np.float32, default_value=arr_default
+        ),
+        'missing_list': proto_wire.FixedLenFeature(
+            [3], np.int32, default_value=list_default
+        ),
+    }
+    res_py = proto_wire._parse_example_py(raw_ex, specs)
+    res_c = proto_wire.parse_example(raw_ex, specs)
+    compiled = proto_wire.compile_feature_lookup(specs)
+    res_c_compiled = proto_wire.parse_example(
+        raw_ex, specs, compiled_features=compiled
+    )
+    for k in specs:
+      np.testing.assert_array_equal(res_c[k], res_py[k])
+      np.testing.assert_array_equal(res_c_compiled[k], res_py[k])
+      self.assertEqual(res_c[k].dtype, res_py[k].dtype)
+
+    # Also verify womd_dataloader._make_sim_state_preprocess_fn _fill_missing(kind='full').
+    cfg = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        max_num_objects=4,
+        max_num_rg_points=4,
+    )
+    base_feats = womd_dataloader.womd_utils.get_features_description(
+        include_sdc_paths=False, max_num_rg_points=4
+    )
+    patched_feats = {
+        k: tfrecord.FixedLenFeature(
+            spec.shape,
+            spec.dtype,
+            default_value=0.0 if spec.default_value is None else spec.default_value,
+        )
+        for k, spec in base_feats.items()
+    }
+    rg_id_default = np.array([[11], [22], [33], [44]], dtype=np.int64)
+    patched_feats['roadgraph_samples/id'] = tfrecord.FixedLenFeature(
+        [4, 1], np.int64, default_value=rg_id_default
+    )
+    with mock.patch.object(
+        womd_dataloader.womd_utils,
+        'get_features_description',
+        return_value=patched_feats,
+    ):
+      preprocess_fn = womd_dataloader._make_sim_state_preprocess_fn(cfg)
+    parsed = preprocess_fn(raw_ex)
+    np.testing.assert_array_equal(
+        parsed['roadgraph_samples/id'], rg_id_default.astype(np.int32)
+    )
+
+  def test_c_verify_remaining_varints_rejects_overlong(self):
+    """Skipped tail packed varints longer than 10 bytes must raise ValueError."""
+    self.assertTrue(proto_wire.HAS_C_ACCELERATOR)
+
+    def _build_packed_i64_example(payload: bytes) -> bytes:
+      ilist = b'\x0a' + proto_wire._encode_varint(len(payload)) + payload
+      feat = b'\x1a' + proto_wire._encode_varint(len(ilist)) + ilist
+      kb = b'x'
+      ent = (
+          b'\x0a' + proto_wire._encode_varint(len(kb)) + kb
+          + b'\x12' + proto_wire._encode_varint(len(feat)) + feat
+      )
+      body = b'\x0a' + proto_wire._encode_varint(len(ent)) + ent
+      return b'\x0a' + proto_wire._encode_varint(len(body)) + body
+
+    # src_rows=4, copy_rows=2, row_len=1, DT_INT64=1 -> 2 copied + 2 skipped tail varints.
+    c_schema = proto_wire.compile_c_schema(
+        [(b'x', 0, 1, 4, 2, 1, 1, 0, 0)], 1
+    )
+
+    # Valid 10-byte varint (-1) + 1-byte varint (3) in skipped tail must succeed.
+    valid_ex = _build_packed_i64_example(b'\x01\x02' + b'\xff' * 9 + b'\x01\x03')
+    dst = [np.empty((2,), dtype=np.int64)]
+    missing = proto_wire.parse_records_into(c_schema, (valid_ex,), dst, 0, 0)
+    self.assertIsNone(missing)
+    np.testing.assert_array_equal(dst[0], np.array([1, 2], dtype=np.int64))
+
+    # Overlong 11-byte and 16-byte varints in skipped tail must raise ValueError.
+    for overlong in (b'\x80' * 10 + b'\x00', b'\x80' * 15 + b'\x00'):
+      bad_ex = _build_packed_i64_example(b'\x01\x02' + overlong + b'\x03')
+      dst_bad = [np.empty((2,), dtype=np.int64)]
+      with self.assertRaises(ValueError):
+        proto_wire.parse_records_into(c_schema, (bad_ex,), dst_bad, 0, 0)
+
+
+if __name__ == '__main__':
+  unittest.main()
