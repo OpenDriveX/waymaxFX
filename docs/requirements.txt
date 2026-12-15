@@ -4,7 +4,7 @@ sphinx>=9.1.1
 furo==2023.9.10
 sphinx-autodoc-typehints
 sphinx-copybutton>=0.5.2
-sphinx-remove-toctrees>=0.0.3
+sphinx-remove-toctrees>=1.0.0.post1
 jupyter-sphinx>=0.5.3
 sphinx-design>=0.8.0
 
