@@ -7,6 +7,8 @@
 </p>
 
 <p align="center">
+  <a href="https://pypi.org/project/waymaxFX/"><img src="https://img.shields.io/pypi/v/waymaxFX" alt="PyPI" /></a>
+  <img src="https://img.shields.io/badge/python-3.12+-important" alt="Python version" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Waymax%20Non--Commercial-orange.svg" alt="Waymax Non-Commercial License" /></a>
   <a href="https://arxiv.org/abs/2310.08710"><img src="https://img.shields.io/badge/arXiv-2310.08710-b31b1b.svg" alt="Waymax Paper" /></a>
 </p>
