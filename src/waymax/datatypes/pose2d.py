@@ -165,6 +165,32 @@ class ObjectPose2D:
 
 
 
+@jax.jit
+def _affine_xy(
+    x: jax.Array, y: jax.Array, pose_matrix: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+  """Direct scalar-component 2D affine transform avoiding (..., 2) stacks."""
+  m = pose_matrix.reshape(-1, 3, 3)
+  xf = x.reshape(m.shape[0], -1)
+  yf = y.reshape(m.shape[0], -1)
+  ox = xf * m[:, jnp.newaxis, 0, 0] + yf * m[:, jnp.newaxis, 0, 1] + m[:, jnp.newaxis, 0, 2]
+  oy = xf * m[:, jnp.newaxis, 1, 0] + yf * m[:, jnp.newaxis, 1, 1] + m[:, jnp.newaxis, 1, 2]
+  return ox.reshape(x.shape), oy.reshape(y.shape)
+
+
+@jax.jit
+def _rotate_xy(
+    x: jax.Array, y: jax.Array, pose_matrix: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+  """Direct scalar-component 2D rotation avoiding (..., 2) stacks."""
+  m = pose_matrix.reshape(-1, 3, 3)
+  xf = x.reshape(m.shape[0], -1)
+  yf = y.reshape(m.shape[0], -1)
+  ox = xf * m[:, jnp.newaxis, 0, 0] + yf * m[:, jnp.newaxis, 0, 1]
+  oy = xf * m[:, jnp.newaxis, 1, 0] + yf * m[:, jnp.newaxis, 1, 1]
+  return ox.reshape(x.shape), oy.reshape(y.shape)
+
+
 def transform_trajectory(
     traj: object_state.Trajectory, pose2d: ObjectPose2D
 ) -> object_state.Trajectory:
@@ -182,27 +208,20 @@ def transform_trajectory(
   """
   _wm_checks.assert_equal_shape_prefix([traj, pose2d], len(pose2d.shape))
 
-  local_xy = geometry.transform_points(
-      pts=traj.xy,
-      pose_matrix=pose2d.matrix,
-  )
-  local_vel_xy = geometry.transform_direction(
-      pts_dir=traj.vel_xy,
-      pose_matrix=pose2d.matrix,
-  )
+  extra_dims = len(traj.shape) - len(pose2d.shape)
+  local_x, local_y = _affine_xy(traj.x, traj.y, pose2d.matrix)
+  local_vel_x, local_vel_y = _rotate_xy(traj.vel_x, traj.vel_y, pose2d.matrix)
   # Expand pose2d dimensions to be compatible with input traj and computes the
   # transformed yaw and valid field.
-  expand_axis = onp.arange(len(traj.shape) - len(pose2d.shape)) + len(
-      pose2d.shape
-  )
+  expand_axis = onp.arange(extra_dims) + len(pose2d.shape)
   local_yaw = traj.yaw + jnp.expand_dims(pose2d.delta_yaw, axis=expand_axis)
   local_valid = traj.valid & jnp.expand_dims(pose2d.valid, axis=expand_axis)
 
   return traj.replace(
-      x=local_xy[..., 0],
-      y=local_xy[..., 1],
-      vel_x=local_vel_xy[..., 0],
-      vel_y=local_vel_xy[..., 1],
+      x=local_x,
+      y=local_y,
+      vel_x=local_vel_x,
+      vel_y=local_vel_y,
       yaw=local_yaw,
       valid=local_valid,
   )
@@ -226,20 +245,19 @@ def transform_roadgraph_points(
       roadgraph_points.shape, pose2d.shape + (roadgraph_points.shape[-1],)
   )
 
-  dst_xy = geometry.transform_points(
-      pts=roadgraph_points.xy,
-      pose_matrix=pose2d.matrix,
+  dst_x, dst_y = _affine_xy(
+      roadgraph_points.x, roadgraph_points.y, pose2d.matrix
   )
-  dst_dir_xy = geometry.transform_direction(
-      pts_dir=roadgraph_points.dir_xy, pose_matrix=pose2d.matrix
+  dst_dir_x, dst_dir_y = _rotate_xy(
+      roadgraph_points.dir_x, roadgraph_points.dir_y, pose2d.matrix
   )
   valid = jnp.logical_and(roadgraph_points.valid, pose2d.valid[..., None])
 
   return roadgraph_points.replace(
-      x=dst_xy[..., 0],
-      y=dst_xy[..., 1],
-      dir_x=dst_dir_xy[..., 0],
-      dir_y=dst_dir_xy[..., 1],
+      x=dst_x,
+      y=dst_y,
+      dir_x=dst_dir_x,
+      dir_y=dst_dir_y,
       valid=valid,
   )
 
@@ -261,13 +279,10 @@ def transform_traffic_lights(
   _wm_checks.assert_scalar_non_negative(len(tls.shape) - 2)
   _wm_checks.assert_equal(tls.shape, pose2d.shape + tls.shape[-2:])
 
-  dst_xy = geometry.transform_points(
-      pts=tls.xy,
-      pose_matrix=pose2d.matrix,
-  )
+  dst_x, dst_y = _affine_xy(tls.x, tls.y, pose2d.matrix)
   valid = jnp.logical_and(tls.valid, pose2d.valid[..., None, None])
 
-  return tls.replace(x=dst_xy[..., 0], y=dst_xy[..., 1], valid=valid)
+  return tls.replace(x=dst_x, y=dst_y, valid=valid)
 
 
 

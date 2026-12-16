@@ -166,6 +166,13 @@ class RoadgraphPoints:
     )
 
 
+# XLA CPU lowers jax.lax.top_k to a single-threaded heap custom-call whose
+# latency grows sharply with k (~34 ms at B=16, P=30k, k=2000). For k >= 256,
+# stable ascending sort_key_val is ~3.4x faster on CPU (and lowers to CUB
+# radix sort on GPU) while preserving exact values and tie ordering.
+_SORT_TOPK_THRESHOLD = 256
+
+
 @jax.jit
 def _squared_l2_2d(
     reference_points: jax.Array, rg_x: jax.Array, rg_y: jax.Array
@@ -174,6 +181,23 @@ def _squared_l2_2d(
   dx = reference_points[..., jnp.newaxis, 0] - rg_x
   dy = reference_points[..., jnp.newaxis, 1] - rg_y
   return dx * dx + dy * dy
+
+
+def _topk_smallest_indices(
+    valid_distances: jax.Array, topk: int
+) -> jax.Array:
+  """Returns indices of the ``topk`` smallest distances with stable tie order."""
+  if topk < _SORT_TOPK_THRESHOLD:
+    _, top_idx = jax.lax.top_k(-valid_distances, topk)
+    return top_idx
+  num_pts = valid_distances.shape[-1]
+  idx = jnp.broadcast_to(
+      jnp.arange(num_pts, dtype=jnp.int32), valid_distances.shape
+  )
+  _, sorted_idx = jax.lax.sort_key_val(
+      valid_distances, idx, dimension=-1, is_stable=True
+  )
+  return sorted_idx[..., :topk]
 
 
 @jax.named_scope('filter_topk_roadgraph_points')
@@ -206,7 +230,7 @@ def filter_topk_roadgraph_points(
     # Squared distance preserves exact top_k ordering without 30,000 sqrt ops.
     sq_distances = _squared_l2_2d(reference_points, roadgraph.x, roadgraph.y)
     valid_distances = jnp.where(roadgraph.valid, sq_distances, jnp.inf)
-    _, top_idx = jax.lax.top_k(-valid_distances, topk)
+    top_idx = _topk_smallest_indices(valid_distances, topk)
 
     # Gather each field directly in its native dtype (no float32 stacking or int32 truncation).
     return jax.tree.map(
@@ -244,7 +268,7 @@ def filter_topk_roadgraph_points_multi_query(
   dy = reference_points[..., 1:2] - roadgraph.y[..., jnp.newaxis, :]
   sq_dist = dx * dx + dy * dy
   sq_dist = jnp.where(roadgraph.valid[..., jnp.newaxis, :], sq_dist, jnp.inf)
-  _, top_idx = jax.lax.top_k(-sq_dist, topk)  # (..., M, topk)
+  top_idx = _topk_smallest_indices(sq_dist, topk)  # (..., M, topk)
   return jax.tree.map(
       lambda field: jnp.take_along_axis(
           field[..., jnp.newaxis, :], top_idx, axis=-1
