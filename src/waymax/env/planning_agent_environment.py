@@ -37,6 +37,7 @@ from waymax.metrics import imitation as _imitation_metrics
 from waymax.metrics import metric_factory as _metric_factory
 from waymax.metrics import overlap as _overlap_metrics
 from waymax.metrics import roadgraph as _roadgraph_metrics
+from waymax.metrics import route as _route_metrics
 from waymax.utils import checks as _wm_checks
 
 
@@ -164,12 +165,62 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
       return self._compute_metrics_impl(state)
 
   def _compute_metrics_impl(
-      self, state: PlanningAgentSimulatorState
+      self,
+      state: PlanningAgentSimulatorState,
+      metrics_to_run: Sequence[str] | None = None,
   ) -> types.Metrics:
-    metrics_to_run = self.config.metrics.metrics_to_run
+    if metrics_to_run is None:
+      metrics_to_run = self.config.metrics.metrics_to_run
     metric_dict: dict[str, metrics.MetricResult] = {}
     remaining_names: list[str] = []
     is_sdc = state.object_metadata.is_sdc
+
+    # Lazily cached current-step SDC (x, y, valid) shared across log_divergence
+    # and route metrics (gathers only 1 SDC row via argmax to avoid 128-object
+    # reductions and preserve in-place sim_trajectory donation inside lax.scan).
+    sdc_cur_xy_valid: tuple[jax.Array, jax.Array, jax.Array] | None = None
+    sdc_idx_row = jnp.argmax(is_sdc, axis=-1)[..., jnp.newaxis, jnp.newaxis]
+    has_sdc_row = jnp.any(is_sdc, axis=-1)[..., jnp.newaxis]
+
+    def _gather_sdc_traj_field(arr: jax.Array) -> jax.Array:
+      gathered = jnp.take_along_axis(arr, sdc_idx_row, axis=-2)[..., 0, :]
+      return jnp.where(
+          has_sdc_row,
+          gathered,
+          jnp.zeros(arr.shape[:-2] + (arr.shape[-1],), dtype=arr.dtype),
+      )
+
+    def _get_sdc_cur_xy_valid() -> tuple[jax.Array, jax.Array, jax.Array]:
+      nonlocal sdc_cur_xy_valid
+      if sdc_cur_xy_valid is None:
+        sim_t = state.sim_trajectory
+        sdc_rows = (
+            _gather_sdc_traj_field(sim_t.x),
+            _gather_sdc_traj_field(sim_t.y),
+            _gather_sdc_traj_field(sim_t.valid),
+        )
+        cur_x, cur_y, cur_v = datatypes.dynamic_slice(
+            sdc_rows, state.timestep, 1, axis=-1
+        )
+        sdc_cur_xy_valid = (cur_x[..., 0], cur_y[..., 0], cur_v[..., 0])
+      return sdc_cur_xy_valid
+
+    # Lazily cached single scan of sdc_paths shared across active default route
+    # metrics (sdc_wrongway, sdc_progression, sdc_off_route).
+    sdc_paths_min_sq: jax.Array | None = None
+
+    def _get_sdc_paths_min_sq() -> jax.Array:
+      nonlocal sdc_paths_min_sq
+      if sdc_paths_min_sq is None:
+        if state.sdc_paths is None:
+          raise ValueError(
+              'SimulatorState.sdc_paths required to compute route metrics.'
+          )
+        sdc_x, sdc_y, _ = _get_sdc_cur_xy_valid()
+        sdc_paths_min_sq = _route_metrics._compute_sdc_paths_min_sq(
+            sdc_x, sdc_y, state.sdc_paths
+        )
+      return sdc_paths_min_sq
 
     for metric_name in metrics_to_run:
       if metric_name == 'offroad':
@@ -185,42 +236,70 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
       elif metric_name == 'log_divergence':
         m_obj = _metric_factory._METRICS_REGISTRY.get('log_divergence')
         if isinstance(m_obj, _imitation_metrics.LogDivergenceMetric):
-          cur_sim = datatypes.dynamic_slice(
-              state.sim_trajectory, state.timestep, 1, -1
+          sdc_x, sdc_y, sdc_v = _get_sdc_cur_xy_valid()
+          log_t = state.log_trajectory
+          log_x, log_y, log_v = datatypes.dynamic_slice(
+              (log_t.x, log_t.y, log_t.valid), state.timestep, 1, axis=-1
           )
-          cur_log = datatypes.dynamic_slice(
-              state.log_trajectory, state.timestep, 1, -1
+          sdc_lx = datatypes.select_by_onehot(
+              log_x[..., 0], is_sdc, keepdims=False
           )
-          sdc_sim_xy = datatypes.select_by_onehot(
-              cur_sim.xy[..., 0, :], is_sdc, keepdims=False
+          sdc_ly = datatypes.select_by_onehot(
+              log_y[..., 0], is_sdc, keepdims=False
           )
-          sdc_log_xy = datatypes.select_by_onehot(
-              cur_log.xy[..., 0, :], is_sdc, keepdims=False
+          sdc_lv = datatypes.select_by_onehot(
+              log_v[..., 0], is_sdc, keepdims=False
           )
-          sdc_valid = datatypes.select_by_onehot(
-              cur_sim.valid[..., 0] & cur_log.valid[..., 0],
-              is_sdc,
-              keepdims=False,
-          )
-          val = jnp.linalg.norm(sdc_sim_xy - sdc_log_xy, axis=-1)
-          metric_dict['log_divergence'] = metrics.MetricResult.create_and_validate(
-              val, sdc_valid
+          dx = sdc_x - sdc_lx
+          dy = sdc_y - sdc_ly
+          val = jnp.sqrt(dx * dx + dy * dy)
+          metric_dict['log_divergence'] = (
+              metrics.MetricResult.create_and_validate(val, sdc_v & sdc_lv)
           )
           continue
       elif metric_name == 'kinematic_infeasibility':
         m_obj = _metric_factory._METRICS_REGISTRY.get('kinematic_infeasibility')
         if isinstance(m_obj, _comfort_metrics.KinematicsInfeasibilityMetric):
-          sdc_traj = datatypes.select_by_onehot(
-              state.sim_trajectory, is_sdc, keepdims=True
+          sim_t = state.sim_trajectory
+          sdc_fields = (
+              _gather_sdc_traj_field(sim_t.yaw),
+              _gather_sdc_traj_field(sim_t.vel_x),
+              _gather_sdc_traj_field(sim_t.vel_y),
+              _gather_sdc_traj_field(sim_t.valid),
           )
-          kim_metric = m_obj.compute_kinematics_infeasibility(
-              sdc_traj, state.timestep
+          sdc_yaw, sdc_vx, sdc_vy, sdc_v = datatypes.dynamic_slice(
+              sdc_fields, state.timestep - 1, 2, axis=-1
           )
-          kim_metric = jax.tree.map(lambda x: x[..., 0], kim_metric)
+          kim_metric = m_obj._compute_from_window(
+              sdc_yaw, sdc_vx, sdc_vy, sdc_v
+          )
           kim_metric_valid = state.timestep > self.config.init_steps - 1
           metric_dict['kinematic_infeasibility'] = kim_metric.replace(
               value=kim_metric.value * kim_metric_valid,
               valid=kim_metric.valid & kim_metric_valid,
+          )
+          continue
+      elif metric_name == 'sdc_wrongway':
+        m_obj = _metric_factory._METRICS_REGISTRY.get('sdc_wrongway')
+        if isinstance(m_obj, _roadgraph_metrics.WrongWayMetric):
+          metric_dict['sdc_wrongway'] = m_obj._compute_from_min_sq(
+              _get_sdc_paths_min_sq()
+          )
+          continue
+      elif metric_name == 'sdc_progression':
+        m_obj = _metric_factory._METRICS_REGISTRY.get('sdc_progression')
+        if isinstance(m_obj, _route_metrics.ProgressionMetric):
+          sdc_x, sdc_y, sdc_v = _get_sdc_cur_xy_valid()
+          metric_dict['sdc_progression'] = m_obj._compute_from_min_sq(
+              state, sdc_x, sdc_y, sdc_v, _get_sdc_paths_min_sq()
+          )
+          continue
+      elif metric_name == 'sdc_off_route':
+        m_obj = _metric_factory._METRICS_REGISTRY.get('sdc_off_route')
+        if isinstance(m_obj, _route_metrics.OffRouteMetric):
+          _, _, sdc_v = _get_sdc_cur_xy_valid()
+          metric_dict['sdc_off_route'] = m_obj._compute_from_min_sq(
+              state.sdc_paths, sdc_v, _get_sdc_paths_min_sq()
           )
           continue
       remaining_names.append(metric_name)
@@ -266,9 +345,52 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
     Returns:
       A float (...) tensor of rewards for the single agent.
     """
+    return self.reward_from_metrics(state, action, raw_metrics=None)
+
+  @jax.named_scope('PlanningAgentEnvironment.reward_from_metrics')
+  def reward_from_metrics(
+      self,
+      state: PlanningAgentSimulatorState,
+      action: datatypes.Action,
+      raw_metrics: types.Metrics | None = None,
+  ) -> jax.Array:
+    """Computes SDC reward, using SDC-specialized or precomputed metrics."""
     with _mode.precision_mode(_mode.get_precision_mode(self.config.precision_mode)):
-      # Shape: (..., num_objects).
       if self.config.compute_reward:
+        # Fast SDC-only path for LinearCombinationReward: avoids computing
+        # multi-agent O(N*P) offroad and O(N^2) overlap for all N objects only
+        # to discard N-1 objects via select_by_onehot(..., is_sdc).
+        if isinstance(self._reward_function, rewards.LinearCombinationReward):
+          reward_cfg = self._reward_function._config.rewards
+          sdc_safe = (
+              'offroad',
+              'overlap',
+              'log_divergence',
+              'sdc_wrongway',
+              'sdc_progression',
+              'sdc_off_route',
+          )
+          if all(k in sdc_safe for k in reward_cfg):
+            if not reward_cfg:
+              return jnp.zeros(state.shape, dtype=jnp.bool_)
+            metric_vals: dict[str, metrics.MetricResult] = {}
+            missing: list[str] = []
+            for k in reward_cfg:
+              if raw_metrics is not None and k in raw_metrics:
+                metric_vals[k] = raw_metrics[k]
+              else:
+                missing.append(k)
+            if missing:
+              metric_vals.update(
+                  self._compute_metrics_impl(state, metrics_to_run=tuple(missing))
+              )
+            has_sdc = jnp.any(state.object_metadata.is_sdc, axis=-1)
+            reward = jnp.zeros(state.shape, dtype=jnp.float32)
+            for name, weight in reward_cfg.items():
+              reward = reward + (metric_vals[name].masked_value() * has_sdc) * weight
+            return reward
+
+        # Shape: (..., num_objects).
         agent_mask = datatypes.get_control_mask(
             state.object_metadata, self.config.controlled_object
         )

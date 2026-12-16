@@ -98,6 +98,11 @@ class KinematicsInfeasibilityMetric(abstract_metric.AbstractMetric):
       A (..., num_objects) MetricResult containing the metric result.
     """
     actions = bicycle_model.compute_inverse(traj, timestep - 1, self._dt)
+    return self._from_actions(actions)
+
+  def _from_actions(
+      self, actions: datatypes.Action
+  ) -> abstract_metric.MetricResult:
     action_array = actions.data
     accel = action_array[..., 0]
     steering = action_array[..., 1]
@@ -110,3 +115,15 @@ class KinematicsInfeasibilityMetric(abstract_metric.AbstractMetric):
     return abstract_metric.MetricResult.create_and_validate(
         kim_infeasibility, actions.valid[..., 0]
     )
+
+  def _compute_from_window(
+      self,
+      yaw: jax.Array,
+      vel_x: jax.Array,
+      vel_y: jax.Array,
+      valids: jax.Array,
+  ) -> abstract_metric.MetricResult:
+    actions = bicycle_model._compute_inverse_from_window(
+        yaw, vel_x, vel_y, valids, self._dt
+    )
+    return self._from_actions(actions)

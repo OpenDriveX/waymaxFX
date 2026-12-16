@@ -179,6 +179,79 @@ class PlanningAgentEnvironmentTest(test_utils.TestCase):
     # Agents 1 and 2 are overlapped on the first timestep.
     self.assertAllClose(overlaps, jnp.array([True, True, False]))
 
+  def test_sdc_reward_and_fused_route_metrics_parity(self):
+    """SDC-only reward_from_metrics and fused route/KIM metrics match standalone exactly."""
+    import waymax
+    from waymax import dataloader, metrics
+    from waymax.metrics import comfort as _comfort_metrics
+
+    route_cfg = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        data_format=_config.DataFormat.TFRECORD,
+        max_num_objects=32,
+        include_sdc_paths=True,
+        num_paths=test_utils.ROUTE_NUM_PATHS,
+        num_points_per_path=test_utils.ROUTE_NUM_POINTS_PER_PATH,
+        batch_dims=(2,),
+        repeat=1,
+    )
+    gen = dataloader.simulator_state_generator(route_cfg)
+    route_state = next(gen)
+    gen.close()
+    m_cfg = _config.MetricsConfig(
+        metrics_to_run=(
+            'log_divergence',
+            'overlap',
+            'offroad',
+            'kinematic_infeasibility',
+            'sdc_wrongway',
+            'sdc_progression',
+            'sdc_off_route',
+        )
+    )
+    env_cfg = _config.EnvironmentConfig(
+        max_num_objects=route_state.num_objects,
+        metrics=m_cfg,
+        compute_reward=True,
+    )
+    penv = planning_agent_environment.PlanningAgentEnvironment(
+        dynamics_model=dynamics.InvertibleBicycleModel(), config=env_cfg
+    )
+    s0 = jax.vmap(penv.reset)(route_state)
+    act = datatypes.Action(
+        data=jnp.zeros((2, 2), dtype=jnp.float32),
+        valid=jnp.ones((2, 1), dtype=jnp.bool_),
+    )
+    s1 = jax.vmap(penv.step)(s0, act)
+    for mode in ('algo_exact', 'math_exact'):
+      with waymax.precision_mode(mode):
+        fused = jax.vmap(penv.metrics)(s1)
+        rew_direct = jax.vmap(penv.reward)(s1, act)
+        rew_reused = jax.vmap(penv.reward_from_metrics)(s1, act, fused)
+        rew_ref = jax.vmap(
+            lambda st, ac: datatypes.select_by_onehot(
+                penv._reward_function.compute(st, ac, st.object_metadata.is_sdc),
+                st.object_metadata.is_sdc,
+                keepdims=False,
+            )
+        )(s1, act)
+        self.assertAllClose(rew_direct, rew_ref, atol=0.0, rtol=0.0)
+        self.assertAllClose(rew_reused, rew_ref, atol=0.0, rtol=0.0)
+        for mname, mcls in (
+            ('sdc_wrongway', metrics.WrongWayMetric),
+            ('sdc_progression', metrics.ProgressionMetric),
+            ('sdc_off_route', metrics.OffRouteMetric),
+            ('kinematic_infeasibility', _comfort_metrics.KinematicsInfeasibilityMetric),
+            ('log_divergence', metrics.LogDivergenceMetric),
+        ):
+          standalone = jax.vmap(mcls().compute)(s1)
+          if mname in ('kinematic_infeasibility', 'log_divergence'):
+            standalone = datatypes.select_by_onehot(
+                standalone, s1.object_metadata.is_sdc, keepdims=False
+            )
+          self.assertAllClose(fused[mname].value, standalone.value, atol=0.0, rtol=0.0)
+          self.assertAllEqual(fused[mname].valid, standalone.valid)
+
 
 class ConstantSimAgentActor(sim_agent.SimAgentActor):
   """Sim agent actor that always returns the same output."""

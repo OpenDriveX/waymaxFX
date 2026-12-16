@@ -30,6 +30,25 @@ from waymax.utils import geometry
 FULL_PROGRESS_VALUE = 1.0
 
 
+def _compute_sdc_paths_min_sq(
+    sdc_x: jax.Array,
+    sdc_y: jax.Array,
+    sdc_paths: datatypes.Paths,
+) -> jax.Array:
+  """Squared distance from SDC ``(sdc_x, sdc_y)`` to each valid SDC path."""
+  if _mode.is_math_exact():
+    num_paths = sdc_paths.num_paths
+    qx = jnp.broadcast_to(sdc_x[..., jnp.newaxis], sdc_x.shape + (num_paths,))
+    qy = jnp.broadcast_to(sdc_y[..., jnp.newaxis], sdc_y.shape + (num_paths,))
+    min_sq_per_path, _, _, _ = geometry._project_point_to_polyline_xy(
+        qx, qy, sdc_paths.x, sdc_paths.y, sdc_paths.valid, sdc_paths.ids
+    )
+    return min_sq_per_path
+  dx = sdc_paths.x - jnp.expand_dims(sdc_x, axis=(-1, -2))
+  dy = sdc_paths.y - jnp.expand_dims(sdc_y, axis=(-1, -2))
+  return jnp.min(jnp.where(sdc_paths.valid, dx * dx + dy * dy, jnp.inf), axis=-1)
+
+
 class ProgressionMetric(abstract_metric.AbstractMetric):
   """Route progression metric for SDC."""
 
@@ -44,103 +63,104 @@ class ProgressionMetric(abstract_metric.AbstractMetric):
           'metric.'
       )
 
-    obj_xy_curr = datatypes.dynamic_slice(
-        simulator_state.sim_trajectory.xy,
-        simulator_state.timestep,
-        1,
-        axis=-2,
-    )
     is_sdc = simulator_state.object_metadata.is_sdc
-    sdc_xy_curr = datatypes.select_by_onehot(
-        obj_xy_curr[..., 0, :], is_sdc, keepdims=False
-    )
-    sdc_xy_start = datatypes.select_by_onehot(
-        simulator_state.log_trajectory.xy[..., 0, :], is_sdc, keepdims=False
-    )
-    sdc_xy_end = datatypes.select_by_onehot(
-        simulator_state.log_trajectory.xy[..., -1, :], is_sdc, keepdims=False
-    )
-
-    obj_valid_curr = datatypes.dynamic_slice(
+    cur_x = datatypes.dynamic_slice(
+        simulator_state.sim_trajectory.x, simulator_state.timestep, 1, axis=-1
+    )[..., 0]
+    cur_y = datatypes.dynamic_slice(
+        simulator_state.sim_trajectory.y, simulator_state.timestep, 1, axis=-1
+    )[..., 0]
+    cur_valid = datatypes.dynamic_slice(
         simulator_state.sim_trajectory.valid,
         simulator_state.timestep,
         1,
         axis=-1,
-    )
-    sdc_valid_curr = datatypes.select_by_onehot(
-        obj_valid_curr[..., 0], is_sdc, keepdims=False
+    )[..., 0]
+    sdc_x = datatypes.select_by_onehot(cur_x, is_sdc, keepdims=False)
+    sdc_y = datatypes.select_by_onehot(cur_y, is_sdc, keepdims=False)
+    sdc_valid = datatypes.select_by_onehot(cur_valid, is_sdc, keepdims=False)
+
+    min_sq_per_path = _compute_sdc_paths_min_sq(sdc_x, sdc_y, sdc_paths)
+    return self._compute_from_min_sq(
+        simulator_state, sdc_x, sdc_y, sdc_valid, min_sq_per_path
     )
 
-    valid_on_route = (
-        sdc_paths.valid
-        & sdc_paths.on_route
-        & jnp.expand_dims(sdc_valid_curr, axis=(-1, -2))
+  def _compute_from_min_sq(
+      self,
+      simulator_state: datatypes.SimulatorState,
+      sdc_x: jax.Array,
+      sdc_y: jax.Array,
+      sdc_valid: jax.Array,
+      min_sq_per_path: jax.Array,
+  ) -> abstract_metric.MetricResult:
+    sdc_paths = simulator_state.sdc_paths
+    if sdc_paths is None:
+      raise ValueError(
+          'SimulatorState.sdc_paths required to compute the route progression '
+          'metric.'
+      )
+    is_sdc = simulator_state.object_metadata.is_sdc
+    log_traj = simulator_state.log_trajectory
+    sdc_x_start = datatypes.select_by_onehot(
+        log_traj.x[..., 0], is_sdc, keepdims=False
     )
+    sdc_y_start = datatypes.select_by_onehot(
+        log_traj.y[..., 0], is_sdc, keepdims=False
+    )
+    sdc_x_end = datatypes.select_by_onehot(
+        log_traj.x[..., -1], is_sdc, keepdims=False
+    )
+    sdc_y_end = datatypes.select_by_onehot(
+        log_traj.y[..., -1], is_sdc, keepdims=False
+    )
+
+    on_route_path = sdc_paths.on_route[..., 0] & sdc_valid[..., jnp.newaxis]
+    sq_dist_path = jnp.where(on_route_path, min_sq_per_path, jnp.inf)
+    idx = jnp.argmin(sq_dist_path, axis=-1)[..., jnp.newaxis, jnp.newaxis]
+    min_sq_path = jnp.min(sq_dist_path, axis=-1)
+
+    ref_x = jnp.take_along_axis(sdc_paths.x, indices=idx, axis=-2)[..., 0, :]
+    ref_y = jnp.take_along_axis(sdc_paths.y, indices=idx, axis=-2)[..., 0, :]
+    ref_valid = jnp.take_along_axis(sdc_paths.valid, indices=idx, axis=-2)[
+        ..., 0, :
+    ]
+    ref_arc = jnp.take_along_axis(sdc_paths.arc_length, indices=idx, axis=-2)[
+        ..., 0, :
+    ]
 
     if _mode.is_math_exact():
-      # Continuous projection onto on-route polylines & interpolated arc_length.
-      num_paths = sdc_paths.num_paths
-      q_curr_exp = jnp.broadcast_to(
-          sdc_xy_curr[..., jnp.newaxis, :],
-          sdc_xy_curr.shape[:-1] + (num_paths, 2),
-      )
-      sq_dist_path, _, _, _ = geometry.project_point_to_polyline(
-          q_curr_exp, sdc_paths.xy, valid_on_route, poly_ids=sdc_paths.ids
-      )  # (..., num_paths)
-      idx = jnp.argmin(sq_dist_path, axis=-1)[..., jnp.newaxis, jnp.newaxis]
-      min_sq_path = jnp.min(sq_dist_path, axis=-1)
+      ref_ids = jnp.take_along_axis(sdc_paths.ids, indices=idx, axis=-2)[
+          ..., 0, :
+      ]
+      num_pts = sdc_paths.num_points_per_path
 
-      ref_path = jax.tree.map(
-          lambda x: jnp.take_along_axis(x, indices=idx, axis=-2)[..., 0, :],
-          sdc_paths,
-      )
-
-      def get_arclength_continuous(xy: jax.Array, path: datatypes.Paths):
-        _, seg_idx, t, use_seg = geometry.project_point_to_polyline(
-            xy, path.xy, path.valid, poly_ids=path.ids
+      def get_arclength_continuous(qx: jax.Array, qy: jax.Array) -> jax.Array:
+        _, seg_idx, t, use_seg = geometry._project_point_to_polyline_xy(
+            qx, qy, ref_x, ref_y, ref_valid, poly_ids=ref_ids
         )
-        num_pts = path.num_points_per_path
         idx0 = seg_idx[..., jnp.newaxis]
         idx1 = jnp.minimum(seg_idx + 1, num_pts - 1)[..., jnp.newaxis]
-        s0 = jnp.take_along_axis(path.arc_length, indices=idx0, axis=-1)[..., 0]
-        s1 = jnp.take_along_axis(path.arc_length, indices=idx1, axis=-1)[..., 0]
+        s0 = jnp.take_along_axis(ref_arc, indices=idx0, axis=-1)[..., 0]
+        s1 = jnp.take_along_axis(ref_arc, indices=idx1, axis=-1)[..., 0]
         return jnp.where(use_seg, s0 + t * (s1 - s0), s0)
 
-      start_dist = get_arclength_continuous(sdc_xy_start, ref_path)
-      end_dist = get_arclength_continuous(sdc_xy_end, ref_path)
-      curr_dist = get_arclength_continuous(sdc_xy_curr, ref_path)
-      valid = jnp.isfinite(min_sq_path)
+      start_dist = get_arclength_continuous(sdc_x_start, sdc_y_start)
+      end_dist = get_arclength_continuous(sdc_x_end, sdc_y_end)
+      curr_dist = get_arclength_continuous(sdc_x, sdc_y)
     else:
-      # Scalarized squared distance avoids stacking (..., num_paths, P, 2) and
-      # fuses directly into min/argmin without sqrt.
-      dx = sdc_paths.x - jnp.expand_dims(sdc_xy_curr[..., 0], axis=(-1, -2))
-      dy = sdc_paths.y - jnp.expand_dims(sdc_xy_curr[..., 1], axis=(-1, -2))
-      sq_dist_raw = dx * dx + dy * dy
-      sq_dist = jnp.where(valid_on_route, sq_dist_raw, jnp.inf)
-      sq_dist_path = jnp.min(sq_dist, axis=-1, keepdims=True)
-      idx = jnp.argmin(sq_dist_path, axis=-2, keepdims=True)
-      min_sq_path = jnp.min(sq_dist_path, axis=(-1, -2))
 
-      ref_path = jax.tree.map(
-          lambda x: jnp.take_along_axis(x, indices=idx, axis=-2)[..., 0, :],
-          sdc_paths,
-      )
-
-      def get_arclength_for_pts(xy: jax.Array, path: datatypes.Paths):
-        dx_p = xy[..., jnp.newaxis, 0] - path.x
-        dy_p = xy[..., jnp.newaxis, 1] - path.y
-        sq_d = dx_p * dx_p + dy_p * dy_p
-        sq_d = jnp.where(path.valid, sq_d, jnp.inf)
+      def get_arclength_for_pts(qx: jax.Array, qy: jax.Array) -> jax.Array:
+        dx_p = qx[..., jnp.newaxis] - ref_x
+        dy_p = qy[..., jnp.newaxis] - ref_y
+        sq_d = jnp.where(ref_valid, dx_p * dx_p + dy_p * dy_p, jnp.inf)
         pidx = jnp.argmin(sq_d, axis=-1, keepdims=True)
-        return jnp.take_along_axis(path.arc_length, indices=pidx, axis=-1)[
-            ..., 0
-        ]
+        return jnp.take_along_axis(ref_arc, indices=pidx, axis=-1)[..., 0]
 
-      start_dist = get_arclength_for_pts(sdc_xy_start, ref_path)
-      end_dist = get_arclength_for_pts(sdc_xy_end, ref_path)
-      curr_dist = get_arclength_for_pts(sdc_xy_curr, ref_path)
-      valid = jnp.isfinite(min_sq_path)
+      start_dist = get_arclength_for_pts(sdc_x_start, sdc_y_start)
+      end_dist = get_arclength_for_pts(sdc_x_end, sdc_y_end)
+      curr_dist = get_arclength_for_pts(sdc_x, sdc_y)
 
+    valid = jnp.isfinite(min_sq_path)
     denom = end_dist - start_dist
     safe_denom = jnp.where(denom != 0.0, denom, 1.0)
     progress = jnp.where(
@@ -167,56 +187,40 @@ class OffRouteMetric(abstract_metric.AbstractMetric):
           'SimulatorState.sdc_paths required to compute the off-route metric.'
       )
 
-    obj_xy = datatypes.dynamic_slice(
-        simulator_state.sim_trajectory.xy,
-        simulator_state.timestep,
-        1,
-        axis=-2,
-    )
     is_sdc = simulator_state.object_metadata.is_sdc
-    sdc_xy = datatypes.select_by_onehot(
-        obj_xy[..., 0, :], is_sdc, keepdims=False
-    )
-    obj_valid = datatypes.dynamic_slice(
+    cur_x = datatypes.dynamic_slice(
+        simulator_state.sim_trajectory.x, simulator_state.timestep, 1, axis=-1
+    )[..., 0]
+    cur_y = datatypes.dynamic_slice(
+        simulator_state.sim_trajectory.y, simulator_state.timestep, 1, axis=-1
+    )[..., 0]
+    cur_valid = datatypes.dynamic_slice(
         simulator_state.sim_trajectory.valid,
         simulator_state.timestep,
         1,
         axis=-1,
-    )
-    sdc_valid = datatypes.select_by_onehot(
-        obj_valid[..., 0], is_sdc, keepdims=False
-    )
+    )[..., 0]
+    sdc_x = datatypes.select_by_onehot(cur_x, is_sdc, keepdims=False)
+    sdc_y = datatypes.select_by_onehot(cur_y, is_sdc, keepdims=False)
+    sdc_valid = datatypes.select_by_onehot(cur_valid, is_sdc, keepdims=False)
 
-    valid_mask = sdc_paths.valid & jnp.expand_dims(sdc_valid, (-1, -2))
-    on_route_mask = valid_mask & sdc_paths.on_route
-    off_route_mask = valid_mask & (~sdc_paths.on_route)
+    min_sq_per_path = _compute_sdc_paths_min_sq(sdc_x, sdc_y, sdc_paths)
+    return self._compute_from_min_sq(sdc_paths, sdc_valid, min_sq_per_path)
 
-    if _mode.is_math_exact():
-      # Single continuous projection pass across all valid paths, then split on/off route.
-      num_paths = sdc_paths.num_paths
-      q_exp = jnp.broadcast_to(
-          sdc_xy[..., jnp.newaxis, :], sdc_xy.shape[:-1] + (num_paths, 2)
-      )
-      sq_all, _, _, _ = geometry.project_point_to_polyline(
-          q_exp, sdc_paths.xy, valid_mask, poly_ids=sdc_paths.ids
-      )
-      on_route_path = jnp.squeeze(sdc_paths.on_route, axis=-1)
-      sq_on = jnp.where(on_route_path, sq_all, jnp.inf)
-      sq_off = jnp.where(~on_route_path, sq_all, jnp.inf)
-      min_sdc_dist_to_valid_on_route_paths = jnp.sqrt(jnp.min(sq_on, axis=-1))
-      min_sdc_dist_to_valid_off_route_paths = jnp.sqrt(jnp.min(sq_off, axis=-1))
-    else:
-      dx = sdc_xy[..., jnp.newaxis, jnp.newaxis, 0] - sdc_paths.x
-      dy = sdc_xy[..., jnp.newaxis, jnp.newaxis, 1] - sdc_paths.y
-      sq_dist = dx * dx + dy * dy
-      min_sq_on = jnp.min(
-          jnp.where(on_route_mask, sq_dist, jnp.inf), axis=(-1, -2)
-      )
-      min_sq_off = jnp.min(
-          jnp.where(off_route_mask, sq_dist, jnp.inf), axis=(-1, -2)
-      )
-      min_sdc_dist_to_valid_on_route_paths = jnp.sqrt(min_sq_on)
-      min_sdc_dist_to_valid_off_route_paths = jnp.sqrt(min_sq_off)
+  def _compute_from_min_sq(
+      self,
+      sdc_paths: datatypes.Paths,
+      sdc_valid: jax.Array,
+      min_sq_per_path: jax.Array,
+  ) -> abstract_metric.MetricResult:
+    sq_valid = jnp.where(sdc_valid[..., jnp.newaxis], min_sq_per_path, jnp.inf)
+    on_route_path = sdc_paths.on_route[..., 0]
+    min_sdc_dist_to_valid_on_route_paths = jnp.sqrt(
+        jnp.min(jnp.where(on_route_path, sq_valid, jnp.inf), axis=-1)
+    )
+    min_sdc_dist_to_valid_off_route_paths = jnp.sqrt(
+        jnp.min(jnp.where(~on_route_path, sq_valid, jnp.inf), axis=-1)
+    )
 
     sdc_off_route = (
         min_sdc_dist_to_valid_on_route_paths > self.MAX_DISTANCE_TO_ROUTE_PATH

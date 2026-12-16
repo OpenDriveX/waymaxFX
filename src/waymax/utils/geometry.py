@@ -380,6 +380,110 @@ def compute_pairwise_overlaps(traj: jax.Array) -> jax.Array:
   return jnp.where(self_mask, False, overlaps)
 
 
+def _project_point_to_polyline_xy(
+    qx: jax.Array,
+    qy: jax.Array,
+    px: jax.Array,
+    py: jax.Array,
+    poly_valid: jax.Array,
+    poly_ids: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  """Scalar-component polyline projection avoiding xy stack & HBM intermediates."""
+  num_pts = px.shape[-1]
+
+  if num_pts <= 1:
+    dx = qx[..., jnp.newaxis] - px
+    dy = qy[..., jnp.newaxis] - py
+    v_sq = jnp.where(poly_valid, dx * dx + dy * dy, jnp.inf)
+    v_best = jnp.argmin(v_sq, axis=-1)
+    v_min = jnp.take_along_axis(v_sq, v_best[..., jnp.newaxis], axis=-1)[..., 0]
+    return (
+        v_min,
+        v_best.astype(jnp.int32),
+        jnp.zeros_like(v_min),
+        jnp.zeros_like(v_best, dtype=jnp.bool_),
+    )
+
+  # Zero-roll slice pass over the P-1 segments [p_k, p_{k+1}] (plus isolated
+  # vertices at k < P-1), followed by an O(1) check of the final vertex P-1.
+  # Avoiding jnp.roll/jnp.pad eliminates (..., P) concatenate copies in XLA.
+  px_a = px[..., :-1]
+  py_a = py[..., :-1]
+  v_a = poly_valid[..., :-1]
+  sx = px[..., 1:] - px_a
+  sy = py[..., 1:] - py_a
+  seg_len_sq = sx * sx + sy * sy
+  seg_valid = v_a & poly_valid[..., 1:]
+  if poly_ids is not None:
+    seg_valid = seg_valid & (poly_ids[..., :-1] == poly_ids[..., 1:])
+
+  zero_first = jnp.zeros(poly_valid.shape[:-1] + (1,), dtype=jnp.bool_)
+  prev_seg_valid = jnp.concatenate([zero_first, seg_valid[..., :-1]], axis=-1)
+  cand_valid = seg_valid | (v_a & (~prev_seg_valid))
+  pos_len = seg_valid & (seg_len_sq > EPS)
+  inv_len_sq = jnp.where(
+      pos_len, 1.0 / jnp.where(pos_len, seg_len_sq, 1.0), 0.0
+  )
+
+  rx = qx[..., jnp.newaxis] - px_a
+  ry = qy[..., jnp.newaxis] - py_a
+  t = jnp.clip((rx * sx + ry * sy) * inv_len_sq, 0.0, 1.0)
+  dx = rx - t * sx
+  dy = ry - t * sy
+  cand_sq = jnp.where(cand_valid, dx * dx + dy * dy, jnp.inf)
+
+  best_idx = jnp.argmin(cand_sq, axis=-1).astype(jnp.int32)
+  idx0 = best_idx[..., jnp.newaxis]
+  idx1 = (best_idx + 1)[..., jnp.newaxis]
+  idx_prev = jnp.maximum(best_idx - 1, 0)[..., jnp.newaxis]
+
+  px_b = jnp.take_along_axis(px, idx0, axis=-1)[..., 0]
+  py_b = jnp.take_along_axis(py, idx0, axis=-1)[..., 0]
+  px_1 = jnp.take_along_axis(px, idx1, axis=-1)[..., 0]
+  py_1 = jnp.take_along_axis(py, idx1, axis=-1)[..., 0]
+  v0 = jnp.take_along_axis(poly_valid, idx0, axis=-1)[..., 0]
+  v1 = jnp.take_along_axis(poly_valid, idx1, axis=-1)[..., 0]
+  v_prev = jnp.take_along_axis(poly_valid, idx_prev, axis=-1)[..., 0]
+
+  sx_b = px_1 - px_b
+  sy_b = py_1 - py_b
+  is_seg = v0 & v1
+  prev_sv_b = (best_idx > 0) & v_prev & v0
+  if poly_ids is not None:
+    id0 = jnp.take_along_axis(poly_ids, idx0, axis=-1)[..., 0]
+    id1 = jnp.take_along_axis(poly_ids, idx1, axis=-1)[..., 0]
+    id_prev = jnp.take_along_axis(poly_ids, idx_prev, axis=-1)[..., 0]
+    is_seg = is_seg & (id0 == id1)
+    prev_sv_b = prev_sv_b & (id_prev == id0)
+  is_valid = is_seg | (v0 & (~prev_sv_b))
+
+  len_sq_b = sx_b * sx_b + sy_b * sy_b
+  pos_b = is_seg & (len_sq_b > EPS)
+  inv_b = jnp.where(pos_b, 1.0 / jnp.where(pos_b, len_sq_b, 1.0), 0.0)
+
+  rx_b = qx - px_b
+  ry_b = qy - py_b
+  best_t = jnp.clip((rx_b * sx_b + ry_b * sy_b) * inv_b, 0.0, 1.0)
+  dx_b = rx_b - best_t * sx_b
+  dy_b = ry_b - best_t * sy_b
+  min_sq = jnp.where(is_valid, dx_b * dx_b + dy_b * dy_b, jnp.inf)
+
+  # O(1) check of the final vertex P-1 if it is an isolated valid vertex.
+  last_sv = poly_valid[..., -2] & poly_valid[..., -1]
+  if poly_ids is not None:
+    last_sv = last_sv & (poly_ids[..., -2] == poly_ids[..., -1])
+  last_iso = poly_valid[..., -1] & (~last_sv)
+  dlx = qx - px[..., -1]
+  dly = qy - py[..., -1]
+  last_sq = jnp.where(last_iso, dlx * dlx + dly * dly, jnp.inf)
+  take_last = last_iso & (last_sq < min_sq)
+
+  min_sq = jnp.where(take_last, last_sq, min_sq)
+  best_idx = jnp.where(take_last, jnp.int32(num_pts - 1), best_idx)
+  is_seg = jnp.where(take_last, False, is_seg)
+  return min_sq, best_idx, jnp.where(is_seg, best_t, 0.0), is_seg
+
+
 def project_point_to_polyline(
     query_xy: jax.Array,
     poly_xy: jax.Array,
@@ -406,70 +510,14 @@ def project_point_to_polyline(
       - ``best_is_seg``: ``(...)`` bool indicating whether the closest match is
         on segment ``(k, k+1)`` vs an isolated vertex ``k``.
   """
-  num_pts = poly_xy.shape[-2]
-  qx = query_xy[..., 0]
-  qy = query_xy[..., 1]
-  px = poly_xy[..., 0]
-  py = poly_xy[..., 1]
-
-  if num_pts <= 1:
-    dx = qx[..., jnp.newaxis] - px
-    dy = qy[..., jnp.newaxis] - py
-    v_sq = jnp.where(poly_valid, dx * dx + dy * dy, jnp.inf)
-    v_best = jnp.argmin(v_sq, axis=-1)
-    v_min = jnp.take_along_axis(v_sq, v_best[..., jnp.newaxis], axis=-1)[..., 0]
-    return (
-        v_min,
-        v_best.astype(jnp.int32),
-        jnp.zeros_like(v_min),
-        jnp.zeros_like(v_best, dtype=jnp.bool_),
-    )
-
-  # Single fused pass over P candidates: valid segments [p_k, p_{k+1}] plus
-  # isolated valid vertices (inv_len_sq=0 -> t=0 -> exact vertex distance).
-  sx_raw = px[..., 1:] - px[..., :-1]
-  sy_raw = py[..., 1:] - py[..., :-1]
-  seg_len_sq_raw = sx_raw * sx_raw + sy_raw * sy_raw
-  seg_valid_raw = poly_valid[..., :-1] & poly_valid[..., 1:]
-  if poly_ids is not None:
-    seg_valid_raw = seg_valid_raw & (poly_ids[..., :-1] == poly_ids[..., 1:])
-
-  pad_cfg = [(0, 0)] * (poly_valid.ndim - 1) + [(0, 1)]
-  pad_left = [(0, 0)] * (poly_valid.ndim - 1) + [(1, 0)]
-  seg_valid = jnp.pad(seg_valid_raw, pad_cfg, constant_values=False)
-  iso_mask = poly_valid & (~seg_valid) & (~jnp.pad(seg_valid_raw, pad_left, constant_values=False))
-  cand_valid = seg_valid | iso_mask
-
-  sx = jnp.pad(sx_raw, pad_cfg, constant_values=0.0)
-  sy = jnp.pad(sy_raw, pad_cfg, constant_values=0.0)
-  seg_len_sq = jnp.pad(seg_len_sq_raw, pad_cfg, constant_values=0.0)
-  pos_len = seg_valid & (seg_len_sq > EPS)
-  inv_len_sq = jnp.where(pos_len, 1.0 / jnp.where(pos_len, seg_len_sq, 1.0), 0.0)
-
-  rx = qx[..., jnp.newaxis] - px
-  ry = qy[..., jnp.newaxis] - py
-  t = jnp.clip((rx * sx + ry * sy) * inv_len_sq, 0.0, 1.0)
-  dx = rx - t * sx
-  dy = ry - t * sy
-  cand_sq = jnp.where(cand_valid, dx * dx + dy * dy, jnp.inf)
-
-  best_idx = jnp.argmin(cand_sq, axis=-1).astype(jnp.int32)
-  idx_exp = best_idx[..., jnp.newaxis]
-  px_b = jnp.take_along_axis(px, idx_exp, axis=-1)[..., 0]
-  py_b = jnp.take_along_axis(py, idx_exp, axis=-1)[..., 0]
-  sx_b = jnp.take_along_axis(sx, idx_exp, axis=-1)[..., 0]
-  sy_b = jnp.take_along_axis(sy, idx_exp, axis=-1)[..., 0]
-  inv_b = jnp.take_along_axis(inv_len_sq, idx_exp, axis=-1)[..., 0]
-  is_seg = jnp.take_along_axis(seg_valid, idx_exp, axis=-1)[..., 0]
-  is_valid = jnp.take_along_axis(cand_valid, idx_exp, axis=-1)[..., 0]
-
-  rx_b = qx - px_b
-  ry_b = qy - py_b
-  best_t = jnp.clip((rx_b * sx_b + ry_b * sy_b) * inv_b, 0.0, 1.0)
-  dx_b = rx_b - best_t * sx_b
-  dy_b = ry_b - best_t * sy_b
-  min_sq = jnp.where(is_valid, dx_b * dx_b + dy_b * dy_b, jnp.inf)
-  return min_sq, best_idx, jnp.where(is_seg, best_t, 0.0), is_seg
+  return _project_point_to_polyline_xy(
+      query_xy[..., 0],
+      query_xy[..., 1],
+      poly_xy[..., 0],
+      poly_xy[..., 1],
+      poly_valid,
+      poly_ids,
+  )
 
 
 def wrap_yaws(yaws: jax.typing.ArrayLike) -> jax.Array:

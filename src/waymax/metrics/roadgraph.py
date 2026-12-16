@@ -41,40 +41,43 @@ class WrongWayMetric(abstract_metric.AbstractMetric):
   def compute(
       self, simulator_state: datatypes.SimulatorState
   ) -> abstract_metric.MetricResult:
-    obj_xy = datatypes.dynamic_slice(
-        simulator_state.sim_trajectory.xy,
-        simulator_state.timestep,
-        1,
-        axis=-2,
-    )
-    sdc_xy = datatypes.select_by_onehot(
-        obj_xy[..., 0, :],
-        simulator_state.object_metadata.is_sdc,
-        keepdims=False,
-    )
+    is_sdc = simulator_state.object_metadata.is_sdc
+    cur_x = datatypes.dynamic_slice(
+        simulator_state.sim_trajectory.x, simulator_state.timestep, 1, axis=-1
+    )[..., 0]
+    cur_y = datatypes.dynamic_slice(
+        simulator_state.sim_trajectory.y, simulator_state.timestep, 1, axis=-1
+    )[..., 0]
+    sdc_x = datatypes.select_by_onehot(cur_x, is_sdc, keepdims=False)
+    sdc_y = datatypes.select_by_onehot(cur_y, is_sdc, keepdims=False)
 
     sdc_paths = simulator_state.sdc_paths
     if _mode.is_math_exact():
       # Continuous point-to-polyline distance across all valid SDC paths.
       num_paths = sdc_paths.num_paths
-      q_exp = jnp.broadcast_to(
-          sdc_xy[..., jnp.newaxis, :],
-          sdc_xy.shape[:-1] + (num_paths, 2),
+      qx = jnp.broadcast_to(sdc_x[..., jnp.newaxis], sdc_x.shape + (num_paths,))
+      qy = jnp.broadcast_to(sdc_y[..., jnp.newaxis], sdc_y.shape + (num_paths,))
+      min_sq_per_path, _, _, _ = geometry._project_point_to_polyline_xy(
+          qx, qy, sdc_paths.x, sdc_paths.y, sdc_paths.valid, sdc_paths.ids
       )
-      min_sq_per_path, _, _, _ = geometry.project_point_to_polyline(
-          q_exp, sdc_paths.xy, sdc_paths.valid, sdc_paths.ids
-      )
-      min_sq_dist = jnp.min(min_sq_per_path, axis=-1)
-    else:
-      # Scalarized squared distance avoids stacking (..., num_paths, P, 2) and
-      # fuses directly into min before a single sqrt.
-      dx = sdc_xy[..., jnp.newaxis, jnp.newaxis, 0] - sdc_paths.x
-      dy = sdc_xy[..., jnp.newaxis, jnp.newaxis, 1] - sdc_paths.y
-      sq_dist_raw = dx * dx + dy * dy
-      sq_dist = jnp.where(sdc_paths.valid, sq_dist_raw, jnp.inf)
-      min_sq_dist = jnp.min(sq_dist, axis=(-1, -2))
+      return self._compute_from_min_sq(min_sq_per_path)
 
+    # Scalarized squared distance avoids stacking (..., num_paths, P, 2) and
+    # fuses directly into min before a single sqrt.
+    dx = sdc_x[..., jnp.newaxis, jnp.newaxis] - sdc_paths.x
+    dy = sdc_y[..., jnp.newaxis, jnp.newaxis] - sdc_paths.y
+    sq_dist_raw = dx * dx + dy * dy
+    sq_dist = jnp.where(sdc_paths.valid, sq_dist_raw, jnp.inf)
+    min_sq_dist = jnp.min(sq_dist, axis=(-1, -2))
     min_dist = jnp.sqrt(min_sq_dist)
+    valid = jnp.isfinite(min_dist)
+    value = jnp.where((min_dist < self.WRONG_WAY_THRES) | ~valid, 0.0, min_dist)
+    return abstract_metric.MetricResult.create_and_validate(value, valid)
+
+  def _compute_from_min_sq(
+      self, min_sq_per_path: jax.Array
+  ) -> abstract_metric.MetricResult:
+    min_dist = jnp.sqrt(jnp.min(min_sq_per_path, axis=-1))
     valid = jnp.isfinite(min_dist)
     value = jnp.where((min_dist < self.WRONG_WAY_THRES) | ~valid, 0.0, min_dist)
     return abstract_metric.MetricResult.create_and_validate(value, valid)
@@ -237,12 +240,33 @@ def _signed_dist_block_algo_exact(
   return jnp.sqrt(dist_x * dist_x + dist_y * dist_y) * offroad_sign
 
 
+def _seg_valid_1d_at(
+    p0x: jax.Array,
+    p0y: jax.Array,
+    edge_mask: jax.Array,
+    ids: jax.Array,
+    idx: jax.Array,
+) -> jax.Array:
+  """O(Q) segment validity lookup from original 1D roadgraph arrays."""
+  num_pts = p0x.shape[0]
+  nl = idx < (num_pts - 1)
+  idx1 = jnp.minimum(idx + 1, num_pts - 1)
+  sx = jnp.where(nl, p0x[idx1] - p0x[idx], 0.0)
+  sy = jnp.where(nl, p0y[idx1] - p0y[idx], 0.0)
+  return (
+      nl
+      & edge_mask[idx]
+      & edge_mask[idx1]
+      & (ids[idx] == ids[idx1])
+      & (sx * sx + sy * sy > geometry.EPS)
+  )
+
+
 def _resolve_ring_wraps_small_q(
     p0x: jax.Array,
     p0y: jax.Array,
     edge_mask: jax.Array,
     ids: jax.Array,
-    seg_valid: jax.Array,
     best_idx: jax.Array,
     end_v: jax.Array,
     prev_cont: jax.Array,
@@ -279,25 +303,26 @@ def _resolve_ring_wraps_small_q(
   closed_b = (
       need_prev_ring
       & (pe_b > best_idx + 1)
-      & seg_valid[prev_wrap_idx]
+      & _seg_valid_1d_at(p0x, p0y, edge_mask, ids, prev_wrap_idx)
       & ((p0x[pe_b] - p0x[best_idx]) ** 2 + (p0y[pe_b] - p0y[best_idx]) ** 2 < 1e-8)
   )
   prev_seg = jnp.where(closed_b, prev_wrap_idx, prev_cont)
   has_prev_raw = has_prev_cont | closed_b
 
-  ps_e = jnp.max(
-      jnp.where(
-          is_poly_start[jnp.newaxis, :] & (p_idx[jnp.newaxis, :] <= end_v[:, jnp.newaxis]),
-          p_idx[jnp.newaxis, :],
-          0,
-      ),
+  # Reverse-scan argmax over pred[Q, P] (1 byte/elem) instead of jnp.max over
+  # s32[Q, P] (4 bytes/elem) slashes peak temp memory by 4x in both batched and
+  # vmapped execution while remaining exact whenever need_next_ring is True.
+  rev_end = (num_pts - 1) - end_v
+  ps_e = (num_pts - 1) - jnp.argmax(
+      is_poly_start[::-1][jnp.newaxis, :]
+      & (p_idx[jnp.newaxis, :] >= rev_end[:, jnp.newaxis]),
       axis=-1,
   )
   next_wrap_idx = jnp.minimum(num_pts - 2, ps_e)
   closed_e = (
       need_next_ring
       & (end_v > ps_e + 1)
-      & seg_valid[next_wrap_idx]
+      & _seg_valid_1d_at(p0x, p0y, edge_mask, ids, next_wrap_idx)
       & ((p0x[end_v] - p0x[ps_e]) ** 2 + (p0y[end_v] - p0y[ps_e]) ** 2 < 1e-8)
   )
   next_seg = jnp.where(closed_e, next_wrap_idx, end_v)
@@ -310,7 +335,6 @@ def _resolve_ring_wraps_large_q(
     p0y: jax.Array,
     edge_mask: jax.Array,
     ids: jax.Array,
-    seg_valid: jax.Array,
     best_idx: jax.Array,
     end_v: jax.Array,
     prev_cont: jax.Array,
@@ -344,7 +368,7 @@ def _resolve_ring_wraps_large_q(
   closed_b = (
       (best_idx == ps_b)
       & (pe_b > ps_b + 1)
-      & seg_valid[prev_wrap_idx]
+      & _seg_valid_1d_at(p0x, p0y, edge_mask, ids, prev_wrap_idx)
       & ((p0x[pe_b] - p0x[ps_b]) ** 2 + (p0y[pe_b] - p0y[ps_b]) ** 2 < 1e-8)
   )
   ps_e = poly_start[end_v]
@@ -353,7 +377,7 @@ def _resolve_ring_wraps_large_q(
   closed_e = (
       (end_v == pe_e)
       & (pe_e > ps_e + 1)
-      & seg_valid[next_wrap_idx]
+      & _seg_valid_1d_at(p0x, p0y, edge_mask, ids, next_wrap_idx)
       & ((p0x[pe_e] - p0x[ps_e]) ** 2 + (p0y[pe_e] - p0y[ps_e]) ** 2 < 1e-8)
   )
   return (
@@ -384,26 +408,25 @@ def _signed_dist_block_math_exact(
         qx, qy, qz_raw, p0x, p0y, p0z_raw, edge_mask, dir_x, dir_y, ids, z_stretch
     )
 
-  # Contiguous road-edge segments [p_k, p_{k+1}] sharing feature ID, merged with
-  # isolated single-point road edges (inv_len_sq=0 -> t=0 -> exact point distance)
-  # using roll+mask instead of pad/concatenate to avoid intermediate HBM copies.
-  p0z = p0z_raw * z_stretch
-  p_idx = jnp.arange(num_pts, dtype=jnp.int32)
-  not_last = p_idx < (num_pts - 1)
-  not_first = p_idx > 0
-  sx = jnp.where(not_last, jnp.roll(p0x, -1) - p0x, 0.0)
-  sy = jnp.where(not_last, jnp.roll(p0y, -1) - p0y, 0.0)
-  sz = jnp.where(not_last, jnp.roll(p0z, -1) - p0z, 0.0)
+  # Zero-roll slice pass over the P-1 segments [p_k, p_{k+1}] plus isolated
+  # vertices at k < P-1, avoiding jnp.roll concatenate copies in XLA; the
+  # final vertex P-1 is checked in O(Q) directly after argmin.
+  p0x_a = p0x[:-1]
+  p0y_a = p0y[:-1]
+  p0z_a = p0z_raw[:-1] * z_stretch
+  em_a = edge_mask[:-1]
+  sx = p0x[1:] - p0x_a
+  sy = p0y[1:] - p0y_a
+  sz = p0z_raw[1:] * z_stretch - p0z_a
   seg_xy_len_sq = sx * sx + sy * sy
   seg_valid = (
-      not_last
-      & edge_mask
-      & jnp.roll(edge_mask, -1)
-      & (ids == jnp.roll(ids, -1))
+      em_a
+      & edge_mask[1:]
+      & (ids[:-1] == ids[1:])
       & (seg_xy_len_sq > geometry.EPS)
   )
-  prev_seg_valid = not_first & jnp.roll(seg_valid, 1)
-  cand_valid = seg_valid | (edge_mask & (~prev_seg_valid))
+  prev_seg_valid = jnp.concatenate([jnp.array([False]), seg_valid[:-1]])
+  cand_valid = seg_valid | (em_a & (~prev_seg_valid))
   seg_s_len_sq = seg_xy_len_sq + sz * sz
   inv_len_sq = jnp.where(
       seg_valid, 1.0 / jnp.where(seg_valid, seg_s_len_sq, 1.0), 0.0
@@ -411,9 +434,9 @@ def _signed_dist_block_math_exact(
 
   qz = qz_raw * z_stretch
 
-  rx = qx[:, jnp.newaxis] - p0x[jnp.newaxis, :]
-  ry = qy[:, jnp.newaxis] - p0y[jnp.newaxis, :]
-  rz = qz[:, jnp.newaxis] - p0z[jnp.newaxis, :]
+  rx = qx[:, jnp.newaxis] - p0x_a[jnp.newaxis, :]
+  ry = qy[:, jnp.newaxis] - p0y_a[jnp.newaxis, :]
+  rz = qz[:, jnp.newaxis] - p0z_a[jnp.newaxis, :]
   t = jnp.clip(
       (rx * sx[jnp.newaxis, :] + ry * sy[jnp.newaxis, :] + rz * sz[jnp.newaxis, :])
       * inv_len_sq[jnp.newaxis, :],
@@ -427,19 +450,37 @@ def _signed_dist_block_math_exact(
       cand_valid[jnp.newaxis, :], dx * dx + dy * dy + dz * dz, jnp.inf
   )
 
-  # Only extract argmin from (Q, P) so XLA fuses distance+argmin into one kernel
-  # without materializing t or cand_sq_dist to GPU HBM; recompute winner t in O(Q).
   best_idx = jnp.argmin(cand_sq_dist, axis=-1)  # (Q,)
-  is_seg_winner = seg_valid[best_idx]
 
-  sx_b = sx[best_idx]
-  sy_b = sy[best_idx]
-  sz_b = sz[best_idx]
+  # Recompute winner segment vector, validity & inverse squared length in O(Q)
+  # directly from original inputs so none of the (P-1,) arrays above escape.
+  def _seg_vec_and_valid(idx: jax.Array):
+    nl = idx < (num_pts - 1)
+    idx1 = jnp.minimum(idx + 1, num_pts - 1)
+    s_x = jnp.where(nl, p0x[idx1] - p0x[idx], 0.0)
+    s_y = jnp.where(nl, p0y[idx1] - p0y[idx], 0.0)
+    xy_sq = s_x * s_x + s_y * s_y
+    sv = (
+        nl
+        & edge_mask[idx]
+        & edge_mask[idx1]
+        & (ids[idx] == ids[idx1])
+        & (xy_sq > geometry.EPS)
+    )
+    return s_x, s_y, xy_sq, sv, nl, idx1
+
+  sx_b, sy_b, xy_sq_b, is_seg_winner, nl_b, idx1_b = _seg_vec_and_valid(best_idx)
+  sz_b = jnp.where(nl_b, (p0z_raw[idx1_b] - p0z_raw[best_idx]) * z_stretch, 0.0)
+  s_sq_b = xy_sq_b + sz_b * sz_b
+  inv_b = jnp.where(
+      is_seg_winner, 1.0 / jnp.where(is_seg_winner, s_sq_b, 1.0), 0.0
+  )
+
   rx_b = qx - p0x[best_idx]
   ry_b = qy - p0y[best_idx]
-  rz_b = qz - p0z[best_idx]
+  rz_b = qz - p0z_raw[best_idx] * z_stretch
   best_t = jnp.clip(
-      (rx_b * sx_b + ry_b * sy_b + rz_b * sz_b) * inv_len_sq[best_idx],
+      (rx_b * sx_b + ry_b * sy_b + rz_b * sz_b) * inv_b,
       0.0,
       1.0,
   )
@@ -448,30 +489,54 @@ def _signed_dist_block_math_exact(
   # cancellation at large global coordinates (1e4-1e6 m) and skip extra gathers.
   vx = rx_b - best_t * sx_b
   vy = ry_b - best_t * sy_b
+  vz = rz_b - best_t * sz_b
+
+  # O(Q) check of final vertex P-1 if it is an isolated valid road edge.
+  prev_b_sv = (best_idx > 0) & _seg_valid_1d_at(
+      p0x, p0y, edge_mask, ids, jnp.maximum(0, best_idx - 1)
+  )
+  best_is_valid = is_seg_winner | (edge_mask[best_idx] & (~prev_b_sv))
+  best_sq = jnp.where(best_is_valid, vx * vx + vy * vy + vz * vz, jnp.inf)
+  last_sv = _seg_valid_1d_at(
+      p0x, p0y, edge_mask, ids, jnp.int32(num_pts - 2)
+  )
+  last_iso = edge_mask[-1] & (~last_sv)
+  vlx = qx - p0x[-1]
+  vly = qy - p0y[-1]
+  vlz = qz - p0z_raw[-1] * z_stretch
+  last_sq = jnp.where(last_iso, vlx * vlx + vly * vly + vlz * vlz, jnp.inf)
+  take_last = last_iso & (last_sq < best_sq)
+  best_idx = jnp.where(take_last, jnp.int32(num_pts - 1), best_idx)
+  is_seg_winner = jnp.where(take_last, False, is_seg_winner)
+  vx = jnp.where(take_last, vlx, vx)
+  vy = jnp.where(take_last, vly, vy)
 
   # Outward right-hand unit normals for winner & neighbor segments in O(Q):
   # n = (t_y, -t_x); in Waymax's convention (q - p) . n = (q - p) x t > 0 is off-road (+).
-  def _unit_right_normal(idx: jax.Array) -> tuple[jax.Array, jax.Array]:
-    tx = sx[idx]
-    ty = sy[idx]
-    inv_l = jax.lax.rsqrt(jnp.maximum(tx * tx + ty * ty, geometry.EPS))
-    return ty * inv_l, -tx * inv_l
+  inv_l_cur = jax.lax.rsqrt(jnp.maximum(xy_sq_b, geometry.EPS))
+  nx_cur = sy_b * inv_l_cur
+  ny_cur = -sx_b * inv_l_cur
 
-  nx_cur, ny_cur = _unit_right_normal(best_idx)
+  def _unit_right_normal_and_valid(idx: jax.Array):
+    tx, ty, xy_sq, sv, _, _ = _seg_vec_and_valid(idx)
+    inv_l = jax.lax.rsqrt(jnp.maximum(xy_sq, geometry.EPS))
+    return ty * inv_l, -tx * inv_l, sv
 
   # Fast O(Q) interior shared-vertex adjacency check; closed-polygon wrap lookup
   # only triggers when a winner lies at an open start/end vertex of a polyline.
   at_start_v = is_seg_winner & (best_t <= 1e-6)
   prev_cont = jnp.maximum(0, best_idx - 1)
   has_prev_cont = (
-      (best_idx > 0) & seg_valid[prev_cont] & (ids[prev_cont] == ids[best_idx])
+      (best_idx > 0)
+      & _seg_valid_1d_at(p0x, p0y, edge_mask, ids, prev_cont)
+      & (ids[prev_cont] == ids[best_idx])
   )
 
   end_v = jnp.minimum(num_pts - 1, best_idx + 1)
   at_end_v = is_seg_winner & (best_t >= 1.0 - 1e-6)
   has_next_cont = (
       (best_idx + 1 < num_pts - 1)
-      & seg_valid[end_v]
+      & _seg_valid_1d_at(p0x, p0y, edge_mask, ids, end_v)
       & (ids[end_v] == ids[best_idx])
   )
 
@@ -484,7 +549,6 @@ def _signed_dist_block_math_exact(
         p0y,
         edge_mask,
         ids,
-        seg_valid,
         best_idx,
         end_v,
         prev_cont,
@@ -501,7 +565,6 @@ def _signed_dist_block_math_exact(
             p0y,
             edge_mask,
             ids,
-            seg_valid,
             best_idx,
             end_v,
             prev_cont,
@@ -515,16 +578,16 @@ def _signed_dist_block_math_exact(
 
   # Angle-weighted vertex pseudonormal (n_prev + n_cur) at shared vertices
   # (Baerentzen & Aanaes 2005): exact sign across all convex & concave corners.
-  has_prev = at_start_v & has_prev_raw & seg_valid[prev_seg]
-  nx_prev, ny_prev = _unit_right_normal(prev_seg)
+  nx_prev, ny_prev, prev_sv = _unit_right_normal_and_valid(prev_seg)
+  has_prev = at_start_v & has_prev_raw & prev_sv
   nx_sum_p = nx_cur + nx_prev
   ny_sum_p = ny_cur + ny_prev
   use_prev_sum = has_prev & (nx_sum_p * nx_sum_p + ny_sum_p * ny_sum_p > 1e-10)
   nx_eff = jnp.where(use_prev_sum, nx_sum_p, nx_cur)
   ny_eff = jnp.where(use_prev_sum, ny_sum_p, ny_cur)
 
-  has_next = at_end_v & has_next_raw & seg_valid[next_seg]
-  nx_next, ny_next = _unit_right_normal(next_seg)
+  nx_next, ny_next, next_sv = _unit_right_normal_and_valid(next_seg)
+  has_next = at_end_v & has_next_raw & next_sv
   nx_sum_n = nx_cur + nx_next
   ny_sum_n = ny_cur + ny_next
   use_next_sum = has_next & (nx_sum_n * nx_sum_n + ny_sum_n * ny_sum_n > 1e-10)
@@ -558,32 +621,33 @@ def _signed_dist_batched_math_exact(
   """Batch-native math_exact signed distance ``(B, Q)`` with batch-level wrap skip."""
   batch_size, num_q = qx.shape
   num_pts = p0x.shape[1]
-  p0z = p0z_raw * z_stretch
-  p_idx = jnp.arange(num_pts, dtype=jnp.int32)[jnp.newaxis, :]
-  not_last = p_idx < (num_pts - 1)
-  not_first = p_idx > 0
-  sx = jnp.where(not_last, jnp.roll(p0x, -1, axis=-1) - p0x, 0.0)
-  sy = jnp.where(not_last, jnp.roll(p0y, -1, axis=-1) - p0y, 0.0)
-  sz = jnp.where(not_last, jnp.roll(p0z, -1, axis=-1) - p0z, 0.0)
+  p0x_a = p0x[:, :-1]
+  p0y_a = p0y[:, :-1]
+  p0z_a = p0z_raw[:, :-1] * z_stretch
+  em_a = edge_mask[:, :-1]
+  sx = p0x[:, 1:] - p0x_a
+  sy = p0y[:, 1:] - p0y_a
+  sz = p0z_raw[:, 1:] * z_stretch - p0z_a
   seg_xy_len_sq = sx * sx + sy * sy
   seg_valid = (
-      not_last
-      & edge_mask
-      & jnp.roll(edge_mask, -1, axis=-1)
-      & (ids == jnp.roll(ids, -1, axis=-1))
+      em_a
+      & edge_mask[:, 1:]
+      & (ids[:, :-1] == ids[:, 1:])
       & (seg_xy_len_sq > geometry.EPS)
   )
-  prev_seg_valid = not_first & jnp.roll(seg_valid, 1, axis=-1)
-  cand_valid = seg_valid | (edge_mask & (~prev_seg_valid))
+  prev_seg_valid = jnp.concatenate(
+      [jnp.zeros((batch_size, 1), dtype=jnp.bool_), seg_valid[:, :-1]], axis=-1
+  )
+  cand_valid = seg_valid | (em_a & (~prev_seg_valid))
   seg_s_len_sq = seg_xy_len_sq + sz * sz
   inv_len_sq = jnp.where(
       seg_valid, 1.0 / jnp.where(seg_valid, seg_s_len_sq, 1.0), 0.0
   )
 
   qz = qz_raw * z_stretch
-  rx = qx[:, :, jnp.newaxis] - p0x[:, jnp.newaxis, :]
-  ry = qy[:, :, jnp.newaxis] - p0y[:, jnp.newaxis, :]
-  rz = qz[:, :, jnp.newaxis] - p0z[:, jnp.newaxis, :]
+  rx = qx[:, :, jnp.newaxis] - p0x_a[:, jnp.newaxis, :]
+  ry = qy[:, :, jnp.newaxis] - p0y_a[:, jnp.newaxis, :]
+  rz = qz[:, :, jnp.newaxis] - p0z_a[:, jnp.newaxis, :]
   t = jnp.clip(
       (
           rx * sx[:, jnp.newaxis, :]
@@ -603,43 +667,94 @@ def _signed_dist_batched_math_exact(
 
   best_idx = jnp.argmin(cand_sq_dist, axis=-1)  # (B, Q)
   b_idx = jnp.arange(batch_size)[:, jnp.newaxis]
-  is_seg_winner = seg_valid[b_idx, best_idx]
 
-  sx_b = sx[b_idx, best_idx]
-  sy_b = sy[b_idx, best_idx]
-  sz_b = sz[b_idx, best_idx]
+  # Recompute winner & neighbor segment properties in O(B*Q) directly from
+  # original inputs so none of the (B, P-1) intermediates above escape.
+  def _seg_vec_and_valid(idx: jax.Array):
+    nl = idx < (num_pts - 1)
+    idx1 = jnp.minimum(idx + 1, num_pts - 1)
+    s_x = jnp.where(nl, p0x[b_idx, idx1] - p0x[b_idx, idx], 0.0)
+    s_y = jnp.where(nl, p0y[b_idx, idx1] - p0y[b_idx, idx], 0.0)
+    xy_sq = s_x * s_x + s_y * s_y
+    sv = (
+        nl
+        & edge_mask[b_idx, idx]
+        & edge_mask[b_idx, idx1]
+        & (ids[b_idx, idx] == ids[b_idx, idx1])
+        & (xy_sq > geometry.EPS)
+    )
+    return s_x, s_y, xy_sq, sv, nl, idx1
+
+  sx_b, sy_b, xy_sq_b, is_seg_winner, nl_b, idx1_b = _seg_vec_and_valid(best_idx)
+  sz_b = jnp.where(
+      nl_b, (p0z_raw[b_idx, idx1_b] - p0z_raw[b_idx, best_idx]) * z_stretch, 0.0
+  )
+  s_sq_b = xy_sq_b + sz_b * sz_b
+  inv_b = jnp.where(
+      is_seg_winner, 1.0 / jnp.where(is_seg_winner, s_sq_b, 1.0), 0.0
+  )
+
   rx_b = qx - p0x[b_idx, best_idx]
   ry_b = qy - p0y[b_idx, best_idx]
-  rz_b = qz - p0z[b_idx, best_idx]
+  rz_b = qz - p0z_raw[b_idx, best_idx] * z_stretch
   best_t = jnp.clip(
-      (rx_b * sx_b + ry_b * sy_b + rz_b * sz_b) * inv_len_sq[b_idx, best_idx],
+      (rx_b * sx_b + ry_b * sy_b + rz_b * sz_b) * inv_b,
       0.0,
       1.0,
   )
   vx = rx_b - best_t * sx_b
   vy = ry_b - best_t * sy_b
+  vz = rz_b - best_t * sz_b
 
-  def _unit_right_normal(idx: jax.Array) -> tuple[jax.Array, jax.Array]:
-    tx = sx[b_idx, idx]
-    ty = sy[b_idx, idx]
-    inv_l = jax.lax.rsqrt(jnp.maximum(tx * tx + ty * ty, geometry.EPS))
-    return ty * inv_l, -tx * inv_l
+  # O(B*Q) check of final vertex P-1 if it is an isolated valid road edge.
+  _, _, _, prev_b_sv, _, _ = _seg_vec_and_valid(jnp.maximum(0, best_idx - 1))
+  best_is_valid = is_seg_winner | (
+      edge_mask[b_idx, best_idx] & (~((best_idx > 0) & prev_b_sv))
+  )
+  best_sq = jnp.where(best_is_valid, vx * vx + vy * vy + vz * vz, jnp.inf)
+  lsx = p0x[:, -1] - p0x[:, -2]
+  lsy = p0y[:, -1] - p0y[:, -2]
+  last_sv = (
+      edge_mask[:, -2]
+      & edge_mask[:, -1]
+      & (ids[:, -2] == ids[:, -1])
+      & (lsx * lsx + lsy * lsy > geometry.EPS)
+  )
+  last_iso = (edge_mask[:, -1] & (~last_sv))[:, jnp.newaxis]
+  vlx = qx - p0x[:, -1:]
+  vly = qy - p0y[:, -1:]
+  vlz = qz - p0z_raw[:, -1:] * z_stretch
+  last_sq = jnp.where(last_iso, vlx * vlx + vly * vly + vlz * vlz, jnp.inf)
+  take_last = last_iso & (last_sq < best_sq)
+  best_idx = jnp.where(take_last, jnp.int32(num_pts - 1), best_idx)
+  is_seg_winner = jnp.where(take_last, False, is_seg_winner)
+  vx = jnp.where(take_last, vlx, vx)
+  vy = jnp.where(take_last, vly, vy)
 
-  nx_cur, ny_cur = _unit_right_normal(best_idx)
+  inv_l_cur = jax.lax.rsqrt(jnp.maximum(xy_sq_b, geometry.EPS))
+  nx_cur = sy_b * inv_l_cur
+  ny_cur = -sx_b * inv_l_cur
+
+  def _unit_right_normal_and_valid(idx: jax.Array):
+    tx, ty, xy_sq, sv, _, _ = _seg_vec_and_valid(idx)
+    inv_l = jax.lax.rsqrt(jnp.maximum(xy_sq, geometry.EPS))
+    return ty * inv_l, -tx * inv_l, sv
 
   at_start_v = is_seg_winner & (best_t <= 1e-6)
   prev_cont = jnp.maximum(0, best_idx - 1)
+  _, _, _, prev_cont_sv, _, _ = _seg_vec_and_valid(prev_cont)
   has_prev_cont = (
       (best_idx > 0)
-      & seg_valid[b_idx, prev_cont]
+      & prev_cont_sv
       & (ids[b_idx, prev_cont] == ids[b_idx, best_idx])
   )
 
   end_v = jnp.minimum(num_pts - 1, best_idx + 1)
   at_end_v = is_seg_winner & (best_t >= 1.0 - 1e-6)
+  _, _, _, end_v_sv, _, _ = _seg_vec_and_valid(end_v)
   has_next_cont = (
       (best_idx + 1 < num_pts - 1)
-      & seg_valid[b_idx, end_v]
+      & end_v_sv
       & (ids[b_idx, end_v] == ids[b_idx, best_idx])
   )
 
@@ -669,7 +784,6 @@ def _signed_dist_batched_math_exact(
           p0y,
           edge_mask,
           ids,
-          seg_valid,
           best_idx,
           end_v,
           prev_cont,
@@ -685,7 +799,6 @@ def _signed_dist_batched_math_exact(
           p0y,
           edge_mask,
           ids,
-          seg_valid,
           best_idx,
           end_v,
           prev_cont,
@@ -701,16 +814,16 @@ def _signed_dist_batched_math_exact(
       lambda: (prev_cont, has_prev_cont, end_v, has_next_cont),
   )
 
-  has_prev = at_start_v & has_prev_raw & seg_valid[b_idx, prev_seg]
-  nx_prev, ny_prev = _unit_right_normal(prev_seg)
+  nx_prev, ny_prev, prev_sv = _unit_right_normal_and_valid(prev_seg)
+  has_prev = at_start_v & has_prev_raw & prev_sv
   nx_sum_p = nx_cur + nx_prev
   ny_sum_p = ny_cur + ny_prev
   use_prev_sum = has_prev & (nx_sum_p * nx_sum_p + ny_sum_p * ny_sum_p > 1e-10)
   nx_eff = jnp.where(use_prev_sum, nx_sum_p, nx_cur)
   ny_eff = jnp.where(use_prev_sum, ny_sum_p, ny_cur)
 
-  has_next = at_end_v & has_next_raw & seg_valid[b_idx, next_seg]
-  nx_next, ny_next = _unit_right_normal(next_seg)
+  nx_next, ny_next, next_sv = _unit_right_normal_and_valid(next_seg)
+  has_next = at_end_v & has_next_raw & next_sv
   nx_sum_n = nx_cur + nx_next
   ny_sum_n = ny_cur + ny_next
   use_next_sum = has_next & (nx_sum_n * nx_sum_n + ny_sum_n * ny_sum_n > 1e-10)

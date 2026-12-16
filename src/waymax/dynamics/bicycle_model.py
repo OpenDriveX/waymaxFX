@@ -44,26 +44,15 @@ DynamicsModel = abstract_dynamics.DynamicsModel
 _SPEED_LIMIT = 0.6  # Units: m/s
 
 
-@jax.named_scope('bicycle_model.compute_inverse')
-def compute_inverse(
-    traj: datatypes.Trajectory,
-    timestep: jax.typing.ArrayLike,
+def _compute_inverse_from_window(
+    yaw: jax.Array,
+    vel_x: jax.Array,
+    vel_y: jax.Array,
+    valids: jax.Array,
     dt: float = 0.1,
     estimate_yaw_with_velocity: bool = True,
 ) -> datatypes.Action:
-  """Runs inverse dynamics model to infer actions for specified timestep."""
-  yaw = jax.lax.dynamic_slice_in_dim(
-      traj.yaw, start_index=timestep, slice_size=2, axis=-1
-  )
-  vel_x = jax.lax.dynamic_slice_in_dim(
-      traj.vel_x, start_index=timestep, slice_size=2, axis=-1
-  )
-  vel_y = jax.lax.dynamic_slice_in_dim(
-      traj.vel_y, start_index=timestep, slice_size=2, axis=-1
-  )
-  valids = jax.lax.dynamic_slice_in_dim(
-      traj.valid, start_index=timestep, slice_size=2, axis=-1
-  )
+  """Inverse bicycle dynamics from a 2-step window ``(..., 2)``."""
   valid = valids[..., 0:1] & valids[..., 1:2]
 
   speed = jnp.sqrt(vel_x**2 + vel_y**2)
@@ -88,6 +77,31 @@ def compute_inverse(
   raw_action_array = jnp.concatenate([accel, steering], axis=-1)
   action_array = jnp.where(valid, raw_action_array, 0.0)
   return datatypes.Action(data=action_array, valid=valid)
+
+
+@jax.named_scope('bicycle_model.compute_inverse')
+def compute_inverse(
+    traj: datatypes.Trajectory,
+    timestep: jax.typing.ArrayLike,
+    dt: float = 0.1,
+    estimate_yaw_with_velocity: bool = True,
+) -> datatypes.Action:
+  """Runs inverse dynamics model to infer actions for specified timestep."""
+  yaw = jax.lax.dynamic_slice_in_dim(
+      traj.yaw, start_index=timestep, slice_size=2, axis=-1
+  )
+  vel_x = jax.lax.dynamic_slice_in_dim(
+      traj.vel_x, start_index=timestep, slice_size=2, axis=-1
+  )
+  vel_y = jax.lax.dynamic_slice_in_dim(
+      traj.vel_y, start_index=timestep, slice_size=2, axis=-1
+  )
+  valids = jax.lax.dynamic_slice_in_dim(
+      traj.valid, start_index=timestep, slice_size=2, axis=-1
+  )
+  return _compute_inverse_from_window(
+      yaw, vel_x, vel_y, valids, dt=dt, estimate_yaw_with_velocity=estimate_yaw_with_velocity
+  )
 
 
 class InvertibleBicycleModel(DynamicsModel):
