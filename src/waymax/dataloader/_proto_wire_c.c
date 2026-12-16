@@ -26,8 +26,11 @@
 #define DT_FLOAT64 4
 
 /* Optional per-slot post-decode transform flags */
-#define SLOT_FLAG_NONE     0
-#define SLOT_FLAG_WRAP_YAW 1
+#define SLOT_FLAG_NONE           0
+#define SLOT_FLAG_WRAP_YAW       1
+#define SLOT_FLAG_DEINTERLEAVE_3 2
+#define SLOT_FLAG_TRANSPOSE_2D   4
+#define SLOT_FLAG_ALL_MASK       (SLOT_FLAG_WRAP_YAW | SLOT_FLAG_DEINTERLEAVE_3 | SLOT_FLAG_TRANSPOSE_2D)
 
 #define ERR_CORRUPT           -1
 #define ERR_COUNT_MISMATCH    -3
@@ -570,11 +573,34 @@ static PyObject *py_compile_schema(PyObject *self, PyObject *args) {
     if (PyErr_Occurred()) goto fail;
 
     Py_ssize_t item_sz = dtype_itemsize(dt);
-    if (item_sz == 0 || out_idx < 0 || out_idx >= n_outputs ||
-        src_rows < 0 || copy_rows < 0 || copy_rows > src_rows ||
-        row_len < 0 || row_stride < row_len || col_offset < 0 ||
-        col_offset + row_len > row_stride || base_elem_offset < 0 ||
-        (flags & ~SLOT_FLAG_WRAP_YAW) != 0) {
+    int bad_flags = ((flags & ~SLOT_FLAG_ALL_MASK) != 0);
+    if (!bad_flags && (flags & SLOT_FLAG_DEINTERLEAVE_3)) {
+      if ((flags & (SLOT_FLAG_WRAP_YAW | SLOT_FLAG_TRANSPOSE_2D)) != 0 ||
+          dt != DT_FLOAT32 || out_idx + 2 >= n_outputs ||
+          row_stride != row_len || col_offset != 0 || (row_len % 3) != 0) {
+        bad_flags = 1;
+      }
+    }
+    if (!bad_flags && (flags & SLOT_FLAG_TRANSPOSE_2D)) {
+      if ((flags & SLOT_FLAG_WRAP_YAW) != 0) {
+        bad_flags = 1;
+      }
+    }
+    int bad_geom = (item_sz == 0 || out_idx < 0 || out_idx >= n_outputs ||
+                    src_rows < 0 || copy_rows < 0 || copy_rows > src_rows ||
+                    row_len < 0 || col_offset < 0 || base_elem_offset < 0);
+    if (!bad_geom) {
+      if (flags & SLOT_FLAG_TRANSPOSE_2D) {
+        if (row_stride < copy_rows || col_offset + copy_rows > row_stride) {
+          bad_geom = 1;
+        }
+      } else {
+        if (row_stride < row_len || col_offset + row_len > row_stride) {
+          bad_geom = 1;
+        }
+      }
+    }
+    if (bad_flags || bad_geom) {
       PyErr_SetString(PyExc_ValueError, "invalid slot geometry, dtype, or flags");
       goto fail;
     }
@@ -739,7 +765,47 @@ static inline int parse_single_record(
                 if (read_varint(raw, vend, &lpos, &plen) < 0) return ERR_CORRUPT;
                 if (plen > (uint64_t)(vend - lpos)) return ERR_CORRUPT;
                 if (plen != (uint64_t)total_expected * 4ULL) return ERR_COUNT_MISMATCH;
-                if (is_contig) {
+                if (sl->flags & SLOT_FLAG_DEINTERLEAVE_3) {
+                  Py_ssize_t n_triples = (sl->copy_rows * sl->row_len) / 3;
+                  float *d0 = (float *)(out_ptrs[sl->out_idx + 0] + sl->base_elem_offset * 4);
+                  float *d1 = (float *)(out_ptrs[sl->out_idx + 1] + sl->base_elem_offset * 4);
+                  float *d2 = (float *)(out_ptrs[sl->out_idx + 2] + sl->base_elem_offset * 4);
+                  const uint8_t *src = raw + lpos;
+                  for (Py_ssize_t i = 0; i < n_triples; i++) {
+                    float v0, v1, v2;
+                    memcpy(&v0, src + i * 12 + 0, 4);
+                    memcpy(&v1, src + i * 12 + 4, 4);
+                    memcpy(&v2, src + i * 12 + 8, 4);
+                    d0[i] = v0;
+                    d1[i] = v1;
+                    d2[i] = v2;
+                  }
+                } else if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
+                  Py_ssize_t rlen = sl->row_len;
+                  Py_ssize_t rstride = sl->row_stride;
+                  Py_ssize_t coff = sl->col_offset;
+                  if (sl->dtype_code == DT_FLOAT32) {
+                    float *fout = (float *)dst_base;
+                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                      const uint8_t *srow = raw + lpos + r * rlen * 4;
+                      for (Py_ssize_t c = 0; c < rlen; c++) {
+                        float fv;
+                        memcpy(&fv, srow + c * 4, 4);
+                        fout[c * rstride + coff + r] = fv;
+                      }
+                    }
+                  } else {
+                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                      const uint8_t *srow = raw + lpos + r * rlen * 4;
+                      for (Py_ssize_t c = 0; c < rlen; c++) {
+                        float fv;
+                        memcpy(&fv, srow + c * 4, 4);
+                        store_float_at(dst_base, sl->dtype_code,
+                                       c * rstride + coff + r, fv);
+                      }
+                    }
+                  }
+                } else if (is_contig) {
                   Py_ssize_t n_copy = sl->copy_rows * sl->row_len;
                   if (sl->dtype_code == DT_FLOAT32) {
                     if (sl->flags & SLOT_FLAG_WRAP_YAW) {
@@ -804,7 +870,23 @@ static inline int parse_single_record(
                   if (sl->dtype_code == DT_FLOAT32 && (sl->flags & SLOT_FLAG_WRAP_YAW)) {
                     fv = wrap_yaw_f32(fv);
                   }
-                  if (is_contig) {
+                  if (sl->flags & SLOT_FLAG_DEINTERLEAVE_3) {
+                    if (idx < sl->copy_rows * sl->row_len) {
+                      Py_ssize_t ch = idx % 3;
+                      Py_ssize_t ti = idx / 3;
+                      float *df = (float *)(out_ptrs[sl->out_idx + ch] + sl->base_elem_offset * 4);
+                      df[ti] = fv;
+                    }
+                  } else if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
+                    if (sl->row_len > 0) {
+                      Py_ssize_t r = idx / sl->row_len;
+                      Py_ssize_t c = idx % sl->row_len;
+                      if (r < sl->copy_rows) {
+                        store_float_at(dst_base, sl->dtype_code,
+                                       c * sl->row_stride + sl->col_offset + r, fv);
+                      }
+                    }
+                  } else if (is_contig) {
                     if (idx < sl->copy_rows * sl->row_len) {
                       store_float_at(dst_base, sl->dtype_code, idx, fv);
                     }
@@ -823,6 +905,7 @@ static inline int parse_single_record(
               }
             }
           } else if (vfield == 3) {  /* Int64List */
+            if (sl->flags & SLOT_FLAG_DEINTERLEAVE_3) return ERR_CORRUPT;
             Py_ssize_t lpos = vpos;
             if (lpos == vend) {
               if (total_expected != 0) return ERR_COUNT_MISMATCH;
@@ -836,7 +919,23 @@ static inline int parse_single_record(
                 if (read_varint(raw, vend, &lpos, &plen) < 0) return ERR_CORRUPT;
                 if (plen > (uint64_t)(vend - lpos)) return ERR_CORRUPT;
                 Py_ssize_t pend = lpos + (Py_ssize_t)plen;
-                if (is_contig) {
+                if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
+                  Py_ssize_t rlen = sl->row_len;
+                  Py_ssize_t rstride = sl->row_stride;
+                  Py_ssize_t coff = sl->col_offset;
+                  for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                    for (Py_ssize_t c = 0; c < rlen; c++) {
+                      uint64_t v = 0;
+                      if (lpos >= pend) return ERR_COUNT_MISMATCH;
+                      if (read_varint(raw, pend, &lpos, &v) < 0) return ERR_CORRUPT;
+                      store_int_at(dst_base, sl->dtype_code,
+                                   c * rstride + coff + r, v);
+                    }
+                  }
+                  int rc = verify_remaining_varints(
+                      raw, lpos, pend, (sl->src_rows - sl->copy_rows) * rlen);
+                  if (rc < 0) return rc;
+                } else if (is_contig) {
                   Py_ssize_t n_copy = sl->copy_rows * sl->row_len;
                   int rc = decode_n_packed_int64(
                       raw, &lpos, pend, dst_base, sl->dtype_code, n_copy);
@@ -865,7 +964,16 @@ static inline int parse_single_record(
                   if (read_varint(raw, vend, &lpos, &dummy) < 0) return ERR_CORRUPT;
                   if (read_varint(raw, vend, &lpos, &val) < 0) return ERR_CORRUPT;
                   if (idx >= total_expected) return ERR_COUNT_MISMATCH;
-                  if (is_contig) {
+                  if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
+                    if (sl->row_len > 0) {
+                      Py_ssize_t r = idx / sl->row_len;
+                      Py_ssize_t c = idx % sl->row_len;
+                      if (r < sl->copy_rows) {
+                        store_int_at(dst_base, sl->dtype_code,
+                                     c * sl->row_stride + sl->col_offset + r, val);
+                      }
+                    }
+                  } else if (is_contig) {
                     if (idx < sl->copy_rows * sl->row_len) {
                       store_int_at(dst_base, sl->dtype_code, idx, val);
                     }
@@ -1008,13 +1116,35 @@ static PyObject *py_parse_records_into(PyObject *self, PyObject *args) {
   for (Py_ssize_t s = 0; s < sc->n_slots; s++) {
     const SchemaSlot *sl = &sc->slots[s];
     if (sl->copy_rows > 0 && sl->row_len > 0) {
-      Py_ssize_t end_elem = sl->base_elem_offset +
-          (sl->copy_rows - 1) * sl->row_stride + sl->col_offset + sl->row_len;
-      Py_ssize_t cap_bytes = (batch_size == 0) ? dst_bufs[sl->out_idx].len
-                                               : dst_strides[sl->out_idx];
-      if (end_elem * sl->item_sz > cap_bytes) {
-        PyErr_SetString(PyExc_ValueError, "destination buffer too small for schema slot");
-        goto cleanup;
+      if (sl->flags & SLOT_FLAG_DEINTERLEAVE_3) {
+        Py_ssize_t n_triples = (sl->copy_rows * sl->row_len) / 3;
+        Py_ssize_t end_bytes = (sl->base_elem_offset + n_triples) * 4;
+        for (Py_ssize_t ch = 0; ch < 3; ch++) {
+          Py_ssize_t cap_bytes = (batch_size == 0) ? dst_bufs[sl->out_idx + ch].len
+                                                   : dst_strides[sl->out_idx + ch];
+          if (end_bytes > cap_bytes) {
+            PyErr_SetString(PyExc_ValueError, "destination buffer too small for deinterleave3 slot");
+            goto cleanup;
+          }
+        }
+      } else if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
+        Py_ssize_t end_elem = sl->base_elem_offset +
+            (sl->row_len - 1) * sl->row_stride + sl->col_offset + sl->copy_rows;
+        Py_ssize_t cap_bytes = (batch_size == 0) ? dst_bufs[sl->out_idx].len
+                                                 : dst_strides[sl->out_idx];
+        if (end_elem * sl->item_sz > cap_bytes) {
+          PyErr_SetString(PyExc_ValueError, "destination buffer too small for transpose2d slot");
+          goto cleanup;
+        }
+      } else {
+        Py_ssize_t end_elem = sl->base_elem_offset +
+            (sl->copy_rows - 1) * sl->row_stride + sl->col_offset + sl->row_len;
+        Py_ssize_t cap_bytes = (batch_size == 0) ? dst_bufs[sl->out_idx].len
+                                                 : dst_strides[sl->out_idx];
+        if (end_elem * sl->item_sz > cap_bytes) {
+          PyErr_SetString(PyExc_ValueError, "destination buffer too small for schema slot");
+          goto cleanup;
+        }
       }
     }
   }

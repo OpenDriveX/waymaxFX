@@ -34,6 +34,8 @@ HAS_C_ACCELERATOR: bool = _proto_wire_c is not None
 
 SLOT_FLAG_NONE: int = 0
 SLOT_FLAG_WRAP_YAW: int = 1
+SLOT_FLAG_DEINTERLEAVE_3: int = 2
+SLOT_FLAG_TRANSPOSE_2D: int = 4
 
 _DTYPE_TO_C_CODE: dict[np.dtype, int] = {
     np.dtype(np.float32): 0,

@@ -116,12 +116,26 @@ def preprocess_serialized_womd_data(
 preprocess_serialized_womd_data._accepts_memoryview = True  # type: ignore[attr-defined]
 
 
-def _make_sim_state_preprocess_fn(config: _config.DatasetConfig):
+def _empty_aligned64(shape: tuple[int, ...], dtype: np.dtype) -> np.ndarray:
+  """Allocates a 64-byte-aligned C-contiguous NumPy array for zero-copy DLPack."""
+  dt = np.dtype(dtype)
+  nelem = math.prod(shape) if shape else 1
+  nbytes = nelem * dt.itemsize
+  raw = np.empty(nbytes + 64, dtype=np.uint8)
+  off = (-raw.ctypes.data) & 63
+  return np.frombuffer(raw, dtype=dt, count=nelem, offset=off).reshape(shape)
+
+
+def _make_sim_state_preprocess_fn(
+    config: _config.DatasetConfig, *, soa_direct: bool = False
+):
   """Builds a compact zero-copy-compatible parser for ``simulator_state_generator``.
 
   Skips features unused by ``simulator_state_from_womd_dict`` and pre-casts
   boolean/int32 fields before batch stacking to reduce host copies and H2D
-  bandwidth while producing bit-exact ``SimulatorState`` outputs.
+  bandwidth while producing bit-exact ``SimulatorState`` outputs. When
+  ``soa_direct=True`` and the C99 accelerator is active, de-interleaves 3-axis
+  xyz/dir features and transposes traffic lights in-place during protobuf decode.
   """
   full_features = womd_utils.get_features_description(
       include_sdc_paths=config.include_sdc_paths,
@@ -167,11 +181,57 @@ def _make_sim_state_preprocess_fn(config: _config.DatasetConfig):
     slot_meta: list[tuple[str, int, Any, str, int, int]] = []
     yaw_out_idx = -1
 
+    _DEINTERLEAVE_KEYS: dict[str, tuple[str, str, str]] = {
+        'roadgraph_samples/xyz': (
+            'roadgraph_samples/x',
+            'roadgraph_samples/y',
+            'roadgraph_samples/z',
+        ),
+        'roadgraph_samples/dir': (
+            'roadgraph_samples/dir_x',
+            'roadgraph_samples/dir_y',
+            'roadgraph_samples/dir_z',
+        ),
+        'path_samples/xyz': (
+            'path_samples/x',
+            'path_samples/y',
+            'path_samples/z',
+        ),
+    }
+
     for k in static_keys:
       spec = compact_features[k]
       out_idx = len(out_names)
       dt = np.dtype(spec.dtype)
       code = proto_wire._DTYPE_TO_C_CODE[dt]
+      if (
+          soa_direct
+          and k in _DEINTERLEAVE_KEYS
+          and dt == np.dtype(np.float32)
+          and spec.shape
+          and spec.shape[-1] == 3
+      ):
+        n_el = math.prod(spec.shape)
+        src_rows = 1 if n_el > 0 else 0
+        sub_shape = tuple(spec.shape[:-1])
+        for sub_name in _DEINTERLEAVE_KEYS[k]:
+          out_names.append(sub_name)
+          out_shapes.append(sub_shape)
+          out_dtypes.append(dt)
+        slot_specs.append((
+            k.encode('utf-8'),
+            out_idx,
+            code,
+            src_rows,
+            src_rows,
+            n_el,
+            n_el,
+            0,
+            0,
+            proto_wire.SLOT_FLAG_DEINTERLEAVE_3,
+        ))
+        slot_meta.append((k, out_idx, spec.default_value, 'deinterleave3', 0, 0))
+        continue
       if max_num_objects is not None and k.startswith('state/') and spec.shape:
         src_rows = spec.shape[0]
         copy_rows = min(src_rows, max_num_objects)
@@ -261,33 +321,55 @@ def _make_sim_state_preprocess_fn(config: _config.DatasetConfig):
       code = proto_wire._DTYPE_TO_C_CODE[dt]
       out_idx = len(out_names)
       out_names.append(f'traffic_light_state/all/{tf}')
-      out_shapes.append((t_all, n_tls))
+      out_shapes.append((n_tls, t_all) if soa_direct else (t_all, n_tls))
       out_dtypes.append(dt)
       for seg_name, seg_spec, t_off, t_len in (
           (f'traffic_light_state/past/{tf}', tp, 0, t_past),
           (f'traffic_light_state/current/{tf}', tc, t_past, t_curr),
           (f'traffic_light_state/future/{tf}', tfu, t_past + t_curr, t_fut),
       ):
-        n_el = t_len * n_tls
-        slot_specs.append((
-            seg_name.encode('utf-8'),
-            out_idx,
-            code,
-            1 if n_el > 0 else 0,
-            1 if n_el > 0 else 0,
-            n_el,
-            n_el,
-            0,
-            t_off * n_tls,
-        ))
-        slot_meta.append((
-            seg_name,
-            out_idx,
-            seg_spec.default_value,
-            'tl_row',
-            t_off,
-            t_off + t_len,
-        ))
+        if soa_direct:
+          slot_specs.append((
+              seg_name.encode('utf-8'),
+              out_idx,
+              code,
+              t_len,
+              t_len,
+              n_tls,
+              t_all,
+              t_off,
+              0,
+              proto_wire.SLOT_FLAG_TRANSPOSE_2D,
+          ))
+          slot_meta.append((
+              seg_name,
+              out_idx,
+              seg_spec.default_value,
+              'tl_col',
+              t_off,
+              t_off + t_len,
+          ))
+        else:
+          n_el = t_len * n_tls
+          slot_specs.append((
+              seg_name.encode('utf-8'),
+              out_idx,
+              code,
+              1 if n_el > 0 else 0,
+              1 if n_el > 0 else 0,
+              n_el,
+              n_el,
+              0,
+              t_off * n_tls,
+          ))
+          slot_meta.append((
+              seg_name,
+              out_idx,
+              seg_spec.default_value,
+              'tl_row',
+              t_off,
+              t_off + t_len,
+          ))
 
     c_schema = proto_wire.compile_c_schema(slot_specs, len(out_names))
     out_names_t = tuple(out_names)
@@ -313,6 +395,20 @@ def _make_sim_state_preprocess_fn(config: _config.DatasetConfig):
               f'Feature {key_str!r} missing from serialized Example and has no '
               'default_value.'
           )
+        if kind == 'deinterleave3':
+          a0 = dsts[o_idx + 0][start_idx + rec_off] if batched else dsts[o_idx + 0]
+          a1 = dsts[o_idx + 1][start_idx + rec_off] if batched else dsts[o_idx + 1]
+          a2 = dsts[o_idx + 2][start_idx + rec_off] if batched else dsts[o_idx + 2]
+          if np.ndim(dv) == 0:
+            a0[...] = dv
+            a1[...] = dv
+            a2[...] = dv
+          else:
+            dv_arr = np.asarray(dv, dtype=a0.dtype)
+            a0[...] = dv_arr[..., 0]
+            a1[...] = dv_arr[..., 1]
+            a2[...] = dv_arr[..., 2]
+          continue
         arr = dsts[o_idx][start_idx + rec_off] if batched else dsts[o_idx]
         if kind == 'full':
           arr[...] = dv
@@ -322,6 +418,11 @@ def _make_sim_state_preprocess_fn(config: _config.DatasetConfig):
           arr[:, a:b] = dv
           if o_idx == yaw_out_idx:
             _wrap_yaw_inplace(arr[:, a:b])
+        elif kind == 'tl_col':
+          if np.ndim(dv) == 0:
+            arr[:, a:b] = dv
+          else:
+            arr[:, a:b] = np.swapaxes(np.asarray(dv, dtype=arr.dtype), -1, -2)
         else:
           arr[a:b, :] = dv
 
@@ -337,7 +438,9 @@ def _make_sim_state_preprocess_fn(config: _config.DatasetConfig):
           if len(cached) == len(out_shapes_t) and cached[0].shape[0] == bs:
             return cached
       return [
-          np.empty((bs, *sh), dtype=dt)
+          _empty_aligned64((bs, *sh), dt)
+          if soa_direct
+          else np.empty((bs, *sh), dtype=dt)
           for sh, dt in zip(out_shapes_t, out_dtypes_t, strict=True)
       ]
 
@@ -405,7 +508,7 @@ def _make_sim_state_preprocess_fn(config: _config.DatasetConfig):
         serialized: bytes | memoryview,
     ) -> dict[str, np.ndarray]:
       dsts = [
-          np.empty(sh, dtype=dt)
+          _empty_aligned64(sh, dt) if soa_direct else np.empty(sh, dtype=dt)
           for sh, dt in zip(out_shapes_t, out_dtypes_t, strict=True)
       ]
       missing = proto_wire.parse_records_into(
@@ -498,26 +601,58 @@ def _sim_state_without_paths(example):
   )
 
 
+def _sim_state_soa_with_paths(example, distributed_devices=None):
+  return womd_factories._assemble_sim_state_from_soa(
+      example,
+      include_sdc_paths=True,
+      distributed_devices=distributed_devices,
+  )
+
+
+def _sim_state_soa_without_paths(example, distributed_devices=None):
+  return womd_factories._assemble_sim_state_from_soa(
+      example,
+      include_sdc_paths=False,
+      distributed_devices=distributed_devices,
+  )
+
+
 _sim_state_with_paths._mode_invariant = True  # type: ignore[attr-defined]
 _sim_state_without_paths._mode_invariant = True  # type: ignore[attr-defined]
+_sim_state_soa_with_paths._mode_invariant = True  # type: ignore[attr-defined]
+_sim_state_soa_with_paths._direct_assembler = True  # type: ignore[attr-defined]
+_sim_state_soa_without_paths._mode_invariant = True  # type: ignore[attr-defined]
+_sim_state_soa_without_paths._direct_assembler = True  # type: ignore[attr-defined]
 
 
 def simulator_state_generator(
     config: _config.DatasetConfig,
 ) -> Iterator[simulator_state.SimulatorState]:
   """Wrapper for SimulatorState iterator."""
+  use_soa_direct = bool(
+      config.aggregate_timesteps and proto_wire.HAS_C_ACCELERATOR
+  )
   if config.aggregate_timesteps:
-    parse_and_preprocess = _make_sim_state_preprocess_fn(config)
+    parse_and_preprocess = _make_sim_state_preprocess_fn(
+        config, soa_direct=use_soa_direct
+    )
   else:
     parse_and_preprocess = functools.partial(
         preprocess_serialized_womd_data, config=config
     )
     parse_and_preprocess._accepts_memoryview = True  # type: ignore[attr-defined]
-  womd_dict_to_sim_state_func = (
-      _sim_state_with_paths
-      if config.include_sdc_paths
-      else _sim_state_without_paths
-  )
+  if use_soa_direct:
+    womd_dict_to_sim_state_func = (
+        _sim_state_soa_with_paths
+        if config.include_sdc_paths
+        else _sim_state_soa_without_paths
+    )
+  else:
+    womd_dict_to_sim_state_func = (
+        _sim_state_with_paths
+        if config.include_sdc_paths
+        else _sim_state_without_paths
+    )
 
   return dataloader_utils.get_data_generator(
       config, parse_and_preprocess, womd_dict_to_sim_state_func

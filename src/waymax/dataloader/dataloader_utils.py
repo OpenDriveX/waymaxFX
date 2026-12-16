@@ -162,7 +162,16 @@ def get_data_generator[T](
   if postprocess_fn is None:
     yield from dataset.as_numpy_iterator()  # type: ignore[misc]
   else:
-    if config.distributed:
+    is_direct_assembler = bool(
+        getattr(postprocess_fn, '_direct_assembler', False)
+    )
+    if is_direct_assembler:
+      devices_opt = tuple(jax.local_devices()) if config.distributed else None
+
+      def _run_postprocess(ex):
+        return postprocess_fn(ex, distributed_devices=devices_opt)  # type: ignore[call-arg]
+
+    elif config.distributed:
       devices = tuple(jax.local_devices())
       try:
         postprocess_jit, sharding = _cached_distributed_postprocess(
@@ -193,9 +202,13 @@ def get_data_generator[T](
         return postprocess_jit(ex), None
 
     use_async_postprocess = bool(getattr(postprocess_fn, '_mode_invariant', False))
-    if not use_async_postprocess:
-      # Custom postprocess_fn may drop arbitrary input keys, so skip host
-      # buffer recycling to avoid any async H2D write-after-read race.
+    is_cpu = jax.devices()[0].platform == 'cpu'
+    if not use_async_postprocess or is_cpu:
+      # On CPU: (1) direct SoA zero-copy DLPack arrays directly own their
+      # 64-byte-aligned host buffers, so host buffer recycling must be skipped
+      # to preserve batch immutability; (2) there is no separate H2D DMA engine
+      # to overlap with compute, so synchronous assembly avoids extra thread
+      # contention with C99's decode pool.
       src_iter_plain = dataset.as_numpy_iterator()
       try:
         for ex in src_iter_plain:
@@ -206,8 +219,8 @@ def get_data_generator[T](
           src_iter_plain.close()
       return
 
-    # Reuse pre-faulted host NumPy batch buffers safely once JAX has completed
-    # transferring/converting them, and lazily overlap H2D + postprocess_jit
+    # On accelerators (GPU/TPU), reuse pre-faulted host NumPy batch buffers
+    # safely once H2D transfer completes, and lazily overlap H2D + postprocess
     # with downstream accelerator compute after the first batch.
     recycle_pool: queue.SimpleQueue[list[np.ndarray]] = queue.SimpleQueue()
     dataset._recycle_pool = recycle_pool

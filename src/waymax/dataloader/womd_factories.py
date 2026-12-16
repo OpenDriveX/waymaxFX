@@ -14,7 +14,13 @@
 
 """Factory functions for converting tensors to Waymax internal data structures."""
 
+from __future__ import annotations
+
+import functools
+from typing import Any
+
 import jax
+import numpy as np
 from jax import numpy as jnp
 
 from waymax.datatypes import (
@@ -294,3 +300,308 @@ def traffic_lights_from_womd_dict(
   out = jax.tree_util.tree_map(lambda x: jnp.swapaxes(x, -1, -2), origin)
   out.validate()
   return out
+
+
+def _compute_soa_derived(
+    raw_l: jax.Array,
+    raw_w: jax.Array,
+    raw_h: jax.Array,
+    raw_ids: jax.Array,
+    raw_types: jax.Array,
+    ttp: jax.Array,
+    is_sdc_i: jax.Array,
+    ooi_i: jax.Array,
+    log_x: jax.Array,
+    log_y: jax.Array,
+    log_z: jax.Array,
+    log_vx: jax.Array,
+    log_vy: jax.Array,
+    log_yaw: jax.Array,
+    log_valid: jax.Array,
+    log_ts: jax.Array,
+):
+  """Tiny JIT kernel computing only derived SimulatorState fields."""
+  length = operations.masked_mean(raw_l, valid=log_valid, axis=-1)
+  width = operations.masked_mean(raw_w, valid=log_valid, axis=-1)
+  height = operations.masked_mean(raw_h, valid=log_valid, axis=-1)
+
+  ids = raw_ids.astype(jnp.int32)
+  object_types = raw_types.astype(jnp.int32)
+  is_valid = ttp != -1
+  is_modeled = ttp == 1
+  is_sdc = is_sdc_i == 1
+  objects_of_interest = ooi_i == 1
+  is_controlled = jnp.zeros_like(is_sdc, dtype=jnp.bool_)
+
+  def _init_sim(arr: jax.Array) -> jax.Array:
+    z = jnp.zeros(arr.shape, dtype=arr.dtype)
+    return jax.lax.dynamic_update_slice_in_dim(z, arr[..., :1], 0, axis=-1)
+
+  sim_x = _init_sim(log_x)
+  sim_y = _init_sim(log_y)
+  sim_z = _init_sim(log_z)
+  sim_vx = _init_sim(log_vx)
+  sim_vy = _init_sim(log_vy)
+  sim_yaw = _init_sim(log_yaw)
+  sim_valid = _init_sim(log_valid)
+  sim_l = _init_sim(length)
+  sim_w = _init_sim(width)
+  sim_h = _init_sim(height)
+  sim_ts = _init_sim(log_ts)
+  timestep = jnp.zeros(log_x.shape[:-2], dtype=jnp.int32)
+  return (
+      length,
+      width,
+      height,
+      ids,
+      object_types,
+      is_valid,
+      is_modeled,
+      is_sdc,
+      objects_of_interest,
+      is_controlled,
+      sim_x,
+      sim_y,
+      sim_z,
+      sim_vx,
+      sim_vy,
+      sim_yaw,
+      sim_valid,
+      sim_l,
+      sim_w,
+      sim_h,
+      sim_ts,
+      timestep,
+  )
+
+
+_COMPUTE_SOA_DERIVED_JIT = jax.jit(_compute_soa_derived)
+
+
+@functools.lru_cache(maxsize=16)
+def _cached_sharded_soa_derived(devices: tuple[jax.Device, ...]):
+  mesh = jax.sharding.Mesh(np.array(devices), ('batch',))
+  sharding = jax.sharding.NamedSharding(
+      mesh, jax.sharding.PartitionSpec('batch')
+  )
+  fn = jax.jit(
+      _compute_soa_derived,
+      in_shardings=sharding,
+      out_shardings=sharding,
+  )
+  return fn, sharding
+
+
+def _assemble_sim_state_from_soa(
+    example: dict[str, np.ndarray],
+    *,
+    include_sdc_paths: bool,
+    distributed_devices: tuple[jax.Device, ...] | None = None,
+) -> tuple[simulator_state.SimulatorState, Any]:
+  """Direct SoA SimulatorState assembly avoiding redundant XLA passthrough copies."""
+  # Zero-copy views stripping trailing size-1 dims on roadgraph type/id/valid.
+  rg_type = example['roadgraph_samples/type']
+  rg_id = example['roadgraph_samples/id']
+  rg_valid = example['roadgraph_samples/valid']
+  if rg_type.shape[-1] == 1:
+    rg_type = rg_type.reshape(rg_type.shape[:-1])
+    rg_id = rg_id.reshape(rg_id.shape[:-1])
+    rg_valid = rg_valid.reshape(rg_valid.shape[:-1])
+
+  host_core = (
+      # RoadgraphPoints (9)
+      example['roadgraph_samples/x'],
+      example['roadgraph_samples/y'],
+      example['roadgraph_samples/z'],
+      example['roadgraph_samples/dir_x'],
+      example['roadgraph_samples/dir_y'],
+      example['roadgraph_samples/dir_z'],
+      rg_type,
+      rg_id,
+      rg_valid,
+      # TrafficLights already transposed to (..., num_tls, T) by C99 (6)
+      example['traffic_light_state/all/x'],
+      example['traffic_light_state/all/y'],
+      example['traffic_light_state/all/z'],
+      example['traffic_light_state/all/state'],
+      example['traffic_light_state/all/id'],
+      example['traffic_light_state/all/valid'],
+      # ObjectMetadata passthrough (2)
+      example['state/id'],
+      example['state/type'],
+      # Log trajectory passthrough (8)
+      example['state/all/x'],
+      example['state/all/y'],
+      example['state/all/z'],
+      example['state/all/velocity_x'],
+      example['state/all/velocity_y'],
+      example['state/all/bbox_yaw'],
+      example['state/all/valid'],
+      example['state/all/timestamp_micros'],
+      # Small compute inputs for derived JIT (6)
+      example['state/all/length'],
+      example['state/all/width'],
+      example['state/all/height'],
+      example['state/tracks_to_predict'],
+      example['state/is_sdc'],
+      example['state/objects_of_interest'],
+  )
+  if include_sdc_paths:
+    host_paths = (
+        example['path_samples/x'],
+        example['path_samples/y'],
+        example['path_samples/z'],
+        example['path_samples/id'],
+        example['path_samples/valid'],
+        example['path_samples/arc_length'],
+        example['path_samples/on_route'],
+    )
+    host_all = host_core + host_paths
+  else:
+    host_all = host_core
+
+  if distributed_devices is not None:
+    derived_jit, sharding = _cached_sharded_soa_derived(distributed_devices)
+    dev_all = jax.device_put(host_all, sharding)
+  elif jax.devices()[0].platform == 'cpu':
+    derived_jit = _COMPUTE_SOA_DERIVED_JIT
+
+    def _to_jax_cpu(arr: np.ndarray) -> jax.Array:
+      if (arr.ctypes.data & 63) == 0 and arr.flags.c_contiguous:
+        arr.setflags(write=False)
+        try:
+          return jax.dlpack.from_dlpack(arr, copy=False)
+        except (TypeError, ValueError, RuntimeError):
+          pass
+      return jax.device_put(arr)
+
+    dev_all = tuple(_to_jax_cpu(x) for x in host_all)
+  else:
+    derived_jit = _COMPUTE_SOA_DERIVED_JIT
+    dev_all = jax.device_put(host_all)
+
+  (
+      rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_dz, rg_t, rg_i, rg_v,
+      tl_x, tl_y, tl_z, tl_s, tl_i, tl_v,
+      raw_ids, raw_types,
+      log_x, log_y, log_z, log_vx, log_vy, log_yaw, log_valid, log_ts,
+      raw_l, raw_w, raw_h, ttp, is_sdc_i, ooi_i,
+  ) = dev_all[:31]
+
+  (
+      length,
+      width,
+      height,
+      meta_ids,
+      meta_types,
+      is_valid,
+      is_modeled,
+      is_sdc,
+      objects_of_interest,
+      is_controlled,
+      sim_x,
+      sim_y,
+      sim_z,
+      sim_vx,
+      sim_vy,
+      sim_yaw,
+      sim_valid,
+      sim_l,
+      sim_w,
+      sim_h,
+      sim_ts,
+      timestep,
+  ) = derived_jit(
+      raw_l,
+      raw_w,
+      raw_h,
+      raw_ids,
+      raw_types,
+      ttp,
+      is_sdc_i,
+      ooi_i,
+      log_x,
+      log_y,
+      log_z,
+      log_vx,
+      log_vy,
+      log_yaw,
+      log_valid,
+      log_ts,
+  )
+
+  roadgraph_points = roadgraph.RoadgraphPoints(
+      x=rg_x,
+      y=rg_y,
+      z=rg_z,
+      dir_x=rg_dx,
+      dir_y=rg_dy,
+      dir_z=rg_dz,
+      types=rg_t,
+      ids=rg_i,
+      valid=rg_v,
+  )
+  traffic_light = traffic_lights.TrafficLights(
+      x=tl_x, y=tl_y, z=tl_z, state=tl_s, lane_ids=tl_i, valid=tl_v
+  )
+  object_metadata = object_state.ObjectMetadata(
+      ids=meta_ids,
+      object_types=meta_types,
+      is_valid=is_valid,
+      is_modeled=is_modeled,
+      is_sdc=is_sdc,
+      objects_of_interest=objects_of_interest,
+      is_controlled=is_controlled,
+  )
+  log_trajectory = object_state.Trajectory(
+      x=log_x,
+      y=log_y,
+      z=log_z,
+      vel_x=log_vx,
+      vel_y=log_vy,
+      yaw=log_yaw,
+      valid=log_valid,
+      length=length,
+      width=width,
+      height=height,
+      timestamp_micros=log_ts,
+  )
+  sim_trajectory = object_state.Trajectory(
+      x=sim_x,
+      y=sim_y,
+      z=sim_z,
+      vel_x=sim_vx,
+      vel_y=sim_vy,
+      yaw=sim_yaw,
+      valid=sim_valid,
+      length=sim_l,
+      width=sim_w,
+      height=sim_h,
+      timestamp_micros=sim_ts,
+  )
+  if include_sdc_paths:
+    px, py, pz, pid, pv, parc, pon = dev_all[31:38]
+    sdc_paths = route.Paths(
+        x=px,
+        y=py,
+        z=pz,
+        ids=pid,
+        valid=pv,
+        arc_length=parc,
+        on_route=pon,
+    )
+  else:
+    sdc_paths = None
+
+  out = simulator_state.SimulatorState(
+      timestep=timestep,
+      roadgraph_points=roadgraph_points,
+      sim_trajectory=sim_trajectory,
+      log_trajectory=log_trajectory,
+      log_traffic_light=traffic_light,
+      object_metadata=object_metadata,
+      sdc_paths=sdc_paths,
+  )
+  out.validate()
+  # Sync handle includes raw compute inputs so recycle waits until H2D finishes.
+  return out, (raw_l, raw_w, raw_h, raw_ids, raw_types, ttp, is_sdc_i, ooi_i)
