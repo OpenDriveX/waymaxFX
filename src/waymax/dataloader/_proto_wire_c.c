@@ -496,6 +496,7 @@ static void schema_capsule_destructor(PyObject *capsule) {
  *    row_len, row_stride, col_offset, base_elem_offset)
  */
 static PyObject *py_compile_schema(PyObject *self, PyObject *args) {
+  (void)self;
   PyObject *specs_obj;
   Py_ssize_t n_outputs;
   if (!PyArg_ParseTuple(args, "On", &specs_obj, &n_outputs)) {
@@ -1020,6 +1021,7 @@ static inline int parse_single_record(
  * writes into unbatched destination buffers.
  */
 static PyObject *py_parse_records_into(PyObject *self, PyObject *args) {
+  (void)self;
   PyObject *cap_obj, *recs_obj, *dsts_obj;
   Py_ssize_t start_idx, batch_size;
   if (!PyArg_ParseTuple(args, "OOOnn", &cap_obj, &recs_obj, &dsts_obj,
@@ -1236,7 +1238,11 @@ static struct PyModuleDef protowiremodule = {
   "_proto_wire_c",
   "Optional GIL-releasing C99 accelerator for waymax.dataloader.proto_wire.",
   -1,
-  ProtoWireMethods
+  ProtoWireMethods,
+  NULL,
+  NULL,
+  NULL,
+  NULL
 };
 
 PyMODINIT_FUNC PyInit__proto_wire_c(void) {

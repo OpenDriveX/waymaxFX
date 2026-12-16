@@ -207,6 +207,14 @@ def is_offroad(
       distances = _signed_dist_batched_math_exact(
           qx, qy, qz, p0x, p0y, p0z, edge_mask, dir_x, dir_y, ids, 2.0
       )
+    elif num_q <= 16:
+      distances = jax.vmap(
+          lambda x, y, z, px, py, pz, em, dx_, dy_, id_: (
+              _signed_dist_block_algo_exact(
+                  x, y, z, px, py, pz, em, dx_, dy_, id_, 2.0
+              )
+          )
+      )(qx, qy, qz, p0x, p0y, p0z, edge_mask, dir_x, dir_y, ids)
     else:
       distances = _signed_dist_batched_algo_exact(
           qx, qy, qz, p0x, p0y, p0z, edge_mask, dir_x, dir_y, ids, 2.0
@@ -270,7 +278,11 @@ def _signed_dist_block_algo_exact(
       wem = jax.lax.dynamic_slice_in_dim(
           edge_mask, start, _ROAD_EDGE_WINDOW_SIZE, 0
       )
-      return _argmin_algo_1d(qx, qy, qz, wx, wy, wz, wem, z_stretch) + start
+      idx = _argmin_algo_1d(qx, qy, qz, wx, wy, wz, wem, z_stretch) + start
+      # When start > 0, edge_mask[start] is guaranteed False; if every valid
+      # edge overflows sq_dist to +inf, argmin selects window index 0 -> map
+      # back to global index 0 to match the unwindowed scan identically.
+      return jnp.where(edge_mask[idx], idx, jnp.int32(0))
 
     def _full():
       return _argmin_algo_1d(qx, qy, qz, p0x, p0y, p0z, edge_mask, z_stretch)
@@ -330,11 +342,12 @@ def _signed_dist_batched_algo_exact(
         )
     )(qx, qy, qz, px, py, pz, em)
 
+  b_idx = jnp.arange(batch_size)[:, jnp.newaxis]
   if num_q > 16 and num_pts > _ROAD_EDGE_WINDOW_SIZE:
     can_win, start = _edge_window_batched(edge_mask)
 
     def _win():
-      return (
+      idx = (
           _argmin_batch(
               _slice_win_batched(start, p0x),
               _slice_win_batched(start, p0y),
@@ -343,6 +356,7 @@ def _signed_dist_batched_algo_exact(
           )
           + start[:, jnp.newaxis]
       )
+      return jnp.where(edge_mask[b_idx, idx], idx, jnp.int32(0))
 
     nearest_indices = jax.lax.cond(
         can_win, _win, lambda: _argmin_batch(p0x, p0y, p0z, edge_mask)
@@ -350,7 +364,6 @@ def _signed_dist_batched_algo_exact(
   else:
     nearest_indices = _argmin_batch(p0x, p0y, p0z, edge_mask)
 
-  b_idx = jnp.arange(batch_size)[:, jnp.newaxis]
   prior_indices = jnp.maximum(0, nearest_indices - 1)
   nearest_x = p0x[b_idx, nearest_indices]
   nearest_y = p0y[b_idx, nearest_indices]
@@ -609,17 +622,25 @@ def _signed_dist_block_math_exact(
   use_win = num_pts > _ROAD_EDGE_WINDOW_SIZE
   if use_win:
     can_win, start = _edge_window_1d(edge_mask)
-    wx = jax.lax.dynamic_slice_in_dim(p0x, start, _ROAD_EDGE_WINDOW_SIZE, 0)
-    wy = jax.lax.dynamic_slice_in_dim(p0y, start, _ROAD_EDGE_WINDOW_SIZE, 0)
-    wz = jax.lax.dynamic_slice_in_dim(p0z_raw, start, _ROAD_EDGE_WINDOW_SIZE, 0)
-    wem = jax.lax.dynamic_slice_in_dim(
-        edge_mask, start, _ROAD_EDGE_WINDOW_SIZE, 0
-    )
-    wids = jax.lax.dynamic_slice_in_dim(ids, start, _ROAD_EDGE_WINDOW_SIZE, 0)
+
+    def _win_math():
+      wx = jax.lax.dynamic_slice_in_dim(p0x, start, _ROAD_EDGE_WINDOW_SIZE, 0)
+      wy = jax.lax.dynamic_slice_in_dim(p0y, start, _ROAD_EDGE_WINDOW_SIZE, 0)
+      wz = jax.lax.dynamic_slice_in_dim(
+          p0z_raw, start, _ROAD_EDGE_WINDOW_SIZE, 0
+      )
+      wem = jax.lax.dynamic_slice_in_dim(
+          edge_mask, start, _ROAD_EDGE_WINDOW_SIZE, 0
+      )
+      wids = jax.lax.dynamic_slice_in_dim(
+          ids, start, _ROAD_EDGE_WINDOW_SIZE, 0
+      )
+      idx = _argmin_math_1d(qx, qy, qz, wx, wy, wz, wem, wids, z_stretch) + start
+      return jnp.where(edge_mask[idx], idx, jnp.int32(0))
+
     best_idx = jax.lax.cond(
         can_win,
-        lambda: _argmin_math_1d(qx, qy, qz, wx, wy, wz, wem, wids, z_stretch)
-        + start,
+        _win_math,
         lambda: _argmin_math_1d(
             qx, qy, qz, p0x, p0y, p0z_raw, edge_mask, ids, z_stretch
         ),
@@ -730,14 +751,26 @@ def _signed_dist_block_math_exact(
   def _resolve_1d_wraps():
     if use_win:
       def _wrap_win():
+        w_px = jax.lax.dynamic_slice_in_dim(
+            p0x, start, _ROAD_EDGE_WINDOW_SIZE, 0
+        )
+        w_py = jax.lax.dynamic_slice_in_dim(
+            p0y, start, _ROAD_EDGE_WINDOW_SIZE, 0
+        )
+        w_em = jax.lax.dynamic_slice_in_dim(
+            edge_mask, start, _ROAD_EDGE_WINDOW_SIZE, 0
+        )
+        w_ids = jax.lax.dynamic_slice_in_dim(
+            ids, start, _ROAD_EDGE_WINDOW_SIZE, 0
+        )
         best_w = jnp.clip(best_idx - start, 0, _ROAD_EDGE_WINDOW_SIZE - 1)
         end_w = jnp.clip(end_v - start, 0, _ROAD_EDGE_WINDOW_SIZE - 1)
         prev_cont_w = jnp.maximum(0, best_w - 1)
         ps_w, hp, ns_w, hn = _wrap_fn(
-            wx,
-            wy,
-            wem,
-            wids,
+            w_px,
+            w_py,
+            w_em,
+            w_ids,
             best_w,
             end_w,
             prev_cont_w,
@@ -900,31 +933,14 @@ def _signed_dist_batched_math_exact(
   batch_size, num_q = qx.shape
   num_pts = p0x.shape[1]
   qz = qz_raw * z_stretch
+  b_idx = jnp.arange(batch_size)[:, jnp.newaxis]
   use_win = num_pts > _ROAD_EDGE_WINDOW_SIZE
   if use_win:
     can_win, start = _edge_window_batched(edge_mask)
-    if num_q <= 16:
-      # Slice outside lax.cond for small-Q (SDC) so XLA LICM hoists the
-      # loop-invariant road-edge window out of multi-step lax.scan rollouts.
-      wx = _slice_win_batched(start, p0x)
-      wy = _slice_win_batched(start, p0y)
-      wz = _slice_win_batched(start, p0z_raw)
-      wem = _slice_win_batched(start, edge_mask)
-      wids = _slice_win_batched(start, ids)
-      best_idx = jax.lax.cond(
-          can_win,
-          lambda: _argmin_math_batched(
-              qx, qy, qz, wx, wy, wz, wem, wids, z_stretch
-          )
-          + start[:, jnp.newaxis],
-          lambda: _argmin_math_batched(
-              qx, qy, qz, p0x, p0y, p0z_raw, edge_mask, ids, z_stretch
-          ),
-      )
-    else:
-      best_idx = jax.lax.cond(
-          can_win,
-          lambda: _argmin_math_batched(
+
+    def _win_math():
+      idx = (
+          _argmin_math_batched(
               qx,
               qy,
               qz,
@@ -935,16 +951,21 @@ def _signed_dist_batched_math_exact(
               _slice_win_batched(start, ids),
               z_stretch,
           )
-          + start[:, jnp.newaxis],
-          lambda: _argmin_math_batched(
-              qx, qy, qz, p0x, p0y, p0z_raw, edge_mask, ids, z_stretch
-          ),
+          + start[:, jnp.newaxis]
       )
+      return jnp.where(edge_mask[b_idx, idx], idx, jnp.int32(0))
+
+    best_idx = jax.lax.cond(
+        can_win,
+        _win_math,
+        lambda: _argmin_math_batched(
+            qx, qy, qz, p0x, p0y, p0z_raw, edge_mask, ids, z_stretch
+        ),
+    )
   else:
     best_idx = _argmin_math_batched(
         qx, qy, qz, p0x, p0y, p0z_raw, edge_mask, ids, z_stretch
     )
-  b_idx = jnp.arange(batch_size)[:, jnp.newaxis]
 
   # Recompute winner & neighbor segment properties in O(B*Q) directly from
   # original inputs so none of the (B, P-1) intermediates above escape.
@@ -1070,13 +1091,10 @@ def _signed_dist_batched_math_exact(
         best_w = jnp.clip(best_idx - start_col, 0, _ROAD_EDGE_WINDOW_SIZE - 1)
         end_w = jnp.clip(end_v - start_col, 0, _ROAD_EDGE_WINDOW_SIZE - 1)
         prev_cont_w = jnp.maximum(0, best_w - 1)
-        if num_q <= 16:
-          w_px, w_py, w_em, w_ids = wx, wy, wem, wids
-        else:
-          w_px = _slice_win_batched(start, p0x)
-          w_py = _slice_win_batched(start, p0y)
-          w_em = _slice_win_batched(start, edge_mask)
-          w_ids = _slice_win_batched(start, ids)
+        w_px = _slice_win_batched(start, p0x)
+        w_py = _slice_win_batched(start, p0y)
+        w_em = _slice_win_batched(start, edge_mask)
+        w_ids = _slice_win_batched(start, ids)
         ps_w, hp, ns_w, hn = _wrap_vmap(
             w_px,
             w_py,

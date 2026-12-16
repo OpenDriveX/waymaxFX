@@ -188,7 +188,14 @@ def _topk_smallest_indices(
 ) -> jax.Array:
   """Returns indices of the ``topk`` smallest distances with stable tie order."""
   if topk < _SORT_TOPK_THRESHOLD:
-    _, top_idx = jax.lax.top_k(-valid_distances, topk)
+    # Canonicalize -NaN to +NaN so negating valid_distances places all NaNs last,
+    # matching sort_key_val ordering on the topk >= _SORT_TOPK_THRESHOLD path.
+    canon_dist = jnp.where(
+        jnp.isnan(valid_distances),
+        jnp.asarray(jnp.nan, dtype=valid_distances.dtype),
+        valid_distances,
+    )
+    _, top_idx = jax.lax.top_k(-canon_dist, topk)
     return top_idx
   num_pts = valid_distances.shape[-1]
   idx = jnp.broadcast_to(
