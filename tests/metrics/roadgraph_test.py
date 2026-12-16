@@ -668,6 +668,66 @@ class RoadgraphTest(test_utils.TestCase):
       if ref_m is not None:
         self.assertAllClose(m_1d_24, ref_m, atol=1e-6, rtol=0.0)
 
+  def test_active_road_edge_window_overflow_inf_matches_global_zero(self):
+    """When all valid road-edge sq_dist overflow to +inf, windowed picks global 0."""
+    num_pts = roadgraph._ROAD_EDGE_WINDOW_SIZE + 1024
+    px = np.zeros(num_pts, dtype=np.float32)
+    py = np.zeros(num_pts, dtype=np.float32)
+    pz = np.zeros(num_pts, dtype=np.float32)
+    dx = np.zeros(num_pts, dtype=np.float32)
+    dy = np.zeros(num_pts, dtype=np.float32)
+    ids = np.arange(num_pts, dtype=np.int32)
+    em = np.zeros(num_pts, dtype=bool)
+
+    # Distinct index 0 vs window start (499) tangents so wrong index flips sign.
+    dx[0], dy[0] = 0.0, 1.0
+    base = 500
+    dx[base - 1], dy[base - 1] = 0.0, -1.0
+    px[base], py[base] = 0.0, 0.0
+    px[base + 1], py[base + 1] = 10.0, 0.0
+    dx[base : base + 2] = 1.0
+    ids[base : base + 2] = 99
+    em[base : base + 2] = True
+
+    p0x, p0y, p0z, em_j, dx_j, dy_j, ids_j = (
+        jnp.asarray(a) for a in (px, py, pz, em, dx, dy, ids)
+    )
+    # Queries at 1e20 overflow squared distance to +inf for every valid edge.
+    q_far = jnp.broadcast_to(
+        jnp.array([[1e20, 0.0, 0.0], [-1e20, 0.0, 0.0]], dtype=jnp.float32),
+        (12, 2, 3),
+    ).reshape(24, 3)
+
+    # Unwindowed reference: index 0 has tangent (0, 1) -> sign(+1e20) = +1, (-1e20) = -1.
+    nearest_ref = roadgraph._argmin_algo_1d(
+        q_far[:, 0], q_far[:, 1], q_far[:, 2], p0x, p0y, p0z, em_j, 2.0
+    )
+    self.assertAllEqual(nearest_ref, jnp.zeros(24, dtype=jnp.int32))
+    ref_sign = jnp.sign(q_far[:, 0] * dy_j[0] - q_far[:, 1] * dx_j[0])
+
+    for q_slice in (q_far[:4], q_far):
+      a_1d = roadgraph._signed_dist_block_algo_exact(
+          q_slice[:, 0], q_slice[:, 1], q_slice[:, 2],
+          p0x, p0y, p0z, em_j, dx_j, dy_j, ids_j, 2.0,
+      )
+      a_bat = roadgraph._signed_dist_batched_algo_exact(
+          q_slice[None, :, 0], q_slice[None, :, 1], q_slice[None, :, 2],
+          p0x[None, :], p0y[None, :], p0z[None, :], em_j[None, :],
+          dx_j[None, :], dy_j[None, :], ids_j[None, :], 2.0,
+      )[0]
+      m_1d = roadgraph._signed_dist_block_math_exact(
+          q_slice[:, 0], q_slice[:, 1], q_slice[:, 2],
+          p0x, p0y, p0z, em_j, dx_j, dy_j, ids_j, 2.0,
+      )
+      m_bat = roadgraph._signed_dist_batched_math_exact(
+          q_slice[None, :, 0], q_slice[None, :, 1], q_slice[None, :, 2],
+          p0x[None, :], p0y[None, :], p0z[None, :], em_j[None, :],
+          dx_j[None, :], dy_j[None, :], ids_j[None, :], 2.0,
+      )[0]
+      exp_sign = ref_sign[: q_slice.shape[0]]
+      for out in (a_1d, a_bat, m_1d, m_bat):
+        self.assertAllEqual(jnp.sign(out), exp_sign)
+
 
 if __name__ == '__main__':
   unittest.main()

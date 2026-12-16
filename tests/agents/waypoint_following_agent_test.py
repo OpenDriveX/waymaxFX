@@ -421,7 +421,7 @@ class IDMRoutePolicyTest(test_utils.TestCase):
           1 - (cs / policy.desired_vel) ** policy.delta - (s_star / ld) ** 2
       )
 
-    for pts, dist in ((10, 10.0), (0, 10.0), (5, 0.0)):
+    for pts, dist in ((10, 10.0), (0, 10.0), (5, 0.0), (40, 10.0), (8, -5.0)):
       policy = waypoint_following_agent.IDMRoutePolicy(
           lookahead_from_current_position=True,
           additional_lookahead_points=pts,
@@ -432,6 +432,175 @@ class IDMRoutePolicyTest(test_utils.TestCase):
       )
       ref = jax.jit(lambda c, p=policy: _ref_accel(p, c))(curr)
       self.assertAllClose(got, ref, atol=1e-5, rtol=1e-5)
+
+  def test_headway_sat_near_parallel_utm_quantization_and_inf_speed_parity(
+      self,
+  ):
+    """Exact parity on near-parallel grazing, UTM (5000,5000) holes, and +inf speed."""
+    import numpy as np
+
+    from waymax.utils import geometry as _geom
+
+    def _make_curr(x, y, vx, vy, yaw, length=4.0, width=2.0):
+      n = len(x)
+      return datatypes.Trajectory(
+          x=jnp.asarray(x, dtype=jnp.float32)[:, None],
+          y=jnp.asarray(y, dtype=jnp.float32)[:, None],
+          z=jnp.zeros((n, 1), dtype=jnp.float32),
+          vel_x=jnp.asarray(vx, dtype=jnp.float32)[:, None],
+          vel_y=jnp.asarray(vy, dtype=jnp.float32)[:, None],
+          yaw=jnp.asarray(yaw, dtype=jnp.float32)[:, None],
+          valid=jnp.ones((n, 1), dtype=jnp.bool_),
+          timestamp_micros=jnp.zeros((n, 1), dtype=jnp.int32),
+          length=jnp.full((n, 1), length, dtype=jnp.float32),
+          width=jnp.full((n, 1), width, dtype=jnp.float32),
+          height=jnp.ones((n, 1), dtype=jnp.float32),
+      )
+
+    def _ref_4d(policy, obj_curr, log_waypoints=None):
+      num_obj = obj_curr.num_objects
+      if policy.lookahead_from_current_position:
+        traj = obj_curr
+      else:
+        traj = log_waypoints
+      if policy.additional_headway_points > 0:
+        traj = waypoint_following_agent._add_headway_waypoints(
+            traj,
+            distance=policy.additional_lookahead_distance,
+            num_points=policy.additional_headway_points,
+        )
+      t5 = traj.stack_fields(['x', 'y', 'length', 'width', 'yaw'])
+      c5 = obj_curr.stack_fields(['x', 'y', 'length', 'width', 'yaw'])
+      coll = _geom.compute_pairwise_overlaps_two_sets(t5, c5)
+      sm = jnp.eye(num_obj, dtype=jnp.bool_)[:, :, None]
+      cv = traj.valid[:, None, :] & obj_curr.valid[None, :, :] & ~sm
+      coll = jnp.where(cv, coll, False)
+      sp_t = jnp.broadcast_to(obj_curr.speed[None, :, :], coll.shape)
+      lv = policy._compute_lead_velocity(sp_t, coll, obj_curr.valid[None, :, :])
+      ld = policy._compute_lead_distance(
+          agent_future=traj.xyz,
+          collision_indicator=coll.any(axis=-2),
+          current_position=obj_curr.xyz,
+          agent_future_valid=traj.valid,
+      )
+      cs = obj_curr.speed[..., 0]
+      s_star = policy.min_spacing_s0 + jnp.maximum(
+          0,
+          cs * policy.safe_time_headway
+          + cs * (cs - lv) / (2 * jnp.sqrt(policy.max_accel * policy.max_decel)),
+      )
+      s_star = jnp.where(
+          (ld == waypoint_following_agent._DEFAULT_LEAD_DISTANCE)
+          | (lv == waypoint_following_agent._DEFAULT_LEAD_VELOCITY),
+          0,
+          s_star,
+      )
+      ld = jnp.where(ld == 0, waypoint_following_agent._MINIMUM_LEAD_DISTANCE, ld)
+      return policy.max_accel * (
+          1 - (cs / policy.desired_vel) ** policy.delta - (s_star / ld) ** 2
+      ), coll
+
+    default_policy = waypoint_following_agent.IDMRoutePolicy()
+
+    # Case 1: Origin near-parallel grazing where k=0, 1 miss due to FP32
+    # absorption while k=2..9 strictly collide under default IDMRoutePolicy().
+    curr_parallel = _make_curr(
+        x=[0.0, 5.0],
+        y=[0.0, 2.0 + 1e-7],
+        vx=[10.0, 0.0],
+        vy=[0.0, 0.0],
+        yaw=[0.0, 1.79e-7],
+    )
+    ref_p, coll_p = _ref_4d(default_policy, curr_parallel)
+    # Confirm this test case truly exercises non-zero first collision index.
+    self.assertFalse(bool(coll_p[0, 1, 0]))
+    self.assertTrue(bool(jnp.any(coll_p[0, 1, 2:])))
+    got_p = jax.jit(default_policy._get_accel)(
+        curr_parallel,
+        curr_parallel.xyz[:, 0, :],
+        curr_parallel.speed[:, 0],
+        curr_parallel,
+    )
+    self.assertAllClose(got_p, ref_p, atol=1e-5, rtol=1e-5)
+
+    # Case 2: WOMD UTM (5000, 5000) coordinates with grazing lateral offsets
+    # where FP32 quantization creates non-contiguous collision holes across k.
+    th = np.float32(0.7)
+    ca, sa = np.cos(th), np.sin(th)
+    ux, uy = np.float32(5000.0), np.float32(5000.0)
+    found_hole = False
+    for eps_lat in (-2e-4, -1e-4, 0.0, 1e-4, 2e-4):
+      lat = np.float32(2.0 + eps_lat)
+      bx = np.float32(ux + 5.0 * ca - lat * sa)
+      by = np.float32(uy + 5.0 * sa + lat * ca)
+      curr_utm = _make_curr(
+          x=[ux, bx],
+          y=[uy, by],
+          vx=[10.0 * ca, 0.0],
+          vy=[10.0 * sa, 0.0],
+          yaw=[th, th],
+      )
+      ref_u, coll_u = _ref_4d(default_policy, curr_utm)
+      seq = np.asarray(coll_u[0, 1])
+      if np.any(seq) and not seq[0]:
+        found_hole = True
+      got_u = jax.jit(default_policy._get_accel)(
+          curr_utm,
+          curr_utm.xyz[:, 0, :],
+          curr_utm.speed[:, 0],
+          curr_utm,
+      )
+      self.assertAllClose(got_u, ref_u, atol=1e-5, rtol=1e-5)
+    self.assertTrue(found_hole)
+
+    # Case 3: Earlier colliding partner has +inf speed while a later colliding
+    # partner has finite speed (5.0) across all three IDM code paths.
+    curr_inf = _make_curr(
+        x=[0.0, 4.0, 8.0],
+        y=[0.0, 0.0, 0.0],
+        vx=[10.0, np.inf, 5.0],
+        vy=[0.0, 0.0, 0.0],
+        yaw=[0.0, 0.0, 0.0],
+        length=2.0,
+        width=2.0,
+    )
+    for pts in (10, 35):
+      pol = waypoint_following_agent.IDMRoutePolicy(
+          lookahead_from_current_position=True,
+          additional_lookahead_points=pts,
+          additional_lookahead_distance=10.0,
+      )
+      ref_i, _ = _ref_4d(pol, curr_inf)
+      got_i = jax.jit(pol._get_accel)(
+          curr_inf, curr_inf.xyz[:, 0, :], curr_inf.speed[:, 0], curr_inf
+      )
+      self.assertAllClose(got_i, ref_i, atol=1e-5, rtol=1e-5)
+
+    # Also check lookahead_from_current_position=False with +inf lead speed.
+    steps = jnp.arange(6, dtype=jnp.float32) * 2.0
+    log_wp = datatypes.Trajectory(
+        x=jnp.stack([steps, jnp.full((6,), 4.0), jnp.full((6,), 8.0)], axis=0),
+        y=jnp.zeros((3, 6), dtype=jnp.float32),
+        z=jnp.zeros((3, 6), dtype=jnp.float32),
+        vel_x=jnp.broadcast_to(curr_inf.vel_x, (3, 6)),
+        vel_y=jnp.zeros((3, 6), dtype=jnp.float32),
+        yaw=jnp.zeros((3, 6), dtype=jnp.float32),
+        valid=jnp.ones((3, 6), dtype=jnp.bool_),
+        timestamp_micros=jnp.zeros((3, 6), dtype=jnp.int32),
+        length=jnp.full((3, 6), 2.0, dtype=jnp.float32),
+        width=jnp.full((3, 6), 2.0, dtype=jnp.float32),
+        height=jnp.ones((3, 6), dtype=jnp.float32),
+    )
+    pol_log = waypoint_following_agent.IDMRoutePolicy(
+        lookahead_from_current_position=False,
+        max_lookahead=6,
+        additional_lookahead_points=0,
+    )
+    ref_l, _ = _ref_4d(pol_log, curr_inf, log_waypoints=log_wp)
+    got_l = jax.jit(pol_log._get_accel)(
+        log_wp, curr_inf.xyz[:, 0, :], curr_inf.speed[:, 0], curr_inf
+    )
+    self.assertAllClose(got_l, ref_l, atol=1e-5, rtol=1e-5)
 
 
 class UtilFunctionsTest(test_utils.TestCase):

@@ -232,6 +232,36 @@ class RoadgraphTest(test_utils.TestCase):
         sq_m = roadgraph.filter_topk_roadgraph_points(rg, multi_ref[:, m, :], k)
         self.assertAllEqual(mq_got.ids[:, m, :], sq_m.ids)
 
+  def test_topk_negative_and_positive_nan_parity_across_threshold(self):
+    """-NaN and +NaN sort identically (last) for k=255 and k=256 (eager & JIT)."""
+    import numpy as np
+
+    num_pts = 300
+    d = np.linspace(1.0, 300.0, num_pts, dtype=np.float32)
+    neg_nan = np.uint32(0xFFC00000).view(np.float32)
+    pos_nan = np.uint32(0x7FC00000).view(np.float32)
+    d[5] = neg_nan
+    d[17] = pos_nan
+    d[40] = np.float32(np.inf)
+    d_jax = jnp.asarray(d)[jnp.newaxis, :]
+
+    idx_255_eager = roadgraph._topk_smallest_indices(d_jax, 255)
+    idx_256_eager = roadgraph._topk_smallest_indices(d_jax, 256)
+    idx_255_jit = jax.jit(
+        functools.partial(roadgraph._topk_smallest_indices, topk=255)
+    )(d_jax)
+    idx_256_jit = jax.jit(
+        functools.partial(roadgraph._topk_smallest_indices, topk=256)
+    )(d_jax)
+
+    self.assertAllEqual(idx_255_eager, idx_256_eager[:, :255])
+    self.assertAllEqual(idx_255_jit, idx_256_jit[:, :255])
+    self.assertAllEqual(idx_255_eager, idx_255_jit)
+    self.assertAllEqual(idx_256_eager, idx_256_jit)
+    # Neither -NaN (idx 5) nor +NaN (idx 17) may appear before finite entries.
+    self.assertNotIn(5, np.asarray(idx_256_jit[0]).tolist())
+    self.assertNotIn(17, np.asarray(idx_256_jit[0]).tolist())
+
 
 if __name__ == '__main__':
   unittest.main()

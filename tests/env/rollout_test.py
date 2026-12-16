@@ -245,6 +245,224 @@ class UtilsTest(test_utils.TestCase):
         rtol=0.0,
     )
 
+  def test_custom_reward_metrics_and_linear_reward_subclasses_not_bypassed(
+      self,
+  ):
+    """Overridden reward()/metrics()/LinearCombinationReward.compute() must run."""
+    from waymax import rewards
+    from waymax.env.wrappers import brax_wrapper
+
+    env_cfg = _config.EnvironmentConfig(
+        init_steps=2,
+        max_num_objects=self.dataset_config.max_num_objects,
+        metrics=_config.MetricsConfig(
+            metrics_to_run=('offroad', 'overlap', 'log_divergence')
+        ),
+    )
+    base_actor = expert.create_expert_actor(dynamics.DeltaGlobal())
+
+    class CustomPlanEnv(_env.PlanningAgentEnvironment):
+
+      def reward(self, state, action):
+        del action
+        return jnp.full(state.shape, 99.0, dtype=jnp.float32)
+
+    class CustomMetricsPlanEnv(_env.PlanningAgentEnvironment):
+
+      def metrics(self, state):
+        m = super().metrics(state)
+        m['offroad'] = m['offroad'].replace(
+            value=jnp.full_like(m['offroad'].value, 42.0),
+            valid=jnp.ones_like(m['offroad'].valid),
+        )
+        return m
+
+    class CustomBaseEnv(_env.BaseEnvironment):
+
+      def reward(self, state, action):
+        del action
+        return jnp.full(
+            state.shape + (self.config.max_num_objects,), 77.0, dtype=jnp.float32
+        )
+
+    class CustomBraxWrapper(brax_wrapper.BraxWrapper):
+
+      def reward(self, state, action):
+        del action
+        return jnp.full(state.shape, 88.0, dtype=jnp.float32)
+
+    class CustomBraxMetricsWrapper(brax_wrapper.BraxWrapper):
+
+      def metrics(self, state):
+        m = super().metrics(state)
+        m['offroad'] = m['offroad'].replace(
+            value=jnp.full_like(m['offroad'].value, 13.0),
+            valid=jnp.ones_like(m['offroad'].valid),
+        )
+        return m
+
+    class CustomLinearReward(rewards.LinearCombinationReward):
+
+      def compute(self, simulator_state, action, agent_mask):
+        del action
+        return jnp.where(agent_mask, 55.0, 0.0).astype(jnp.float32)
+
+    # 1. CustomPlanEnv overriding reward() -> rollout & BraxWrapper return 99.0.
+    c_plan = CustomPlanEnv(dynamics.DeltaGlobal(), env_cfg)
+    sdc_actor = expert.create_expert_actor(c_plan.dynamics)
+    ro_c = _env.rollout(
+        self.state_t0, sdc_actor, c_plan, rng=jax.random.PRNGKey(0), rollout_num_steps=2
+    )
+    self.assertAllClose(ro_c.reward, jnp.full_like(ro_c.reward, 99.0))
+    bw_c = brax_wrapper.BraxWrapper(c_plan, c_plan.dynamics, env_cfg)
+    ts0 = bw_c.reset(self.state_t0)
+    act_p = jax.tree.map(
+        lambda x: jnp.zeros(self.batch_dims + x.shape, dtype=x.dtype),
+        bw_c.action_spec(),
+    )
+    self.assertAllClose(bw_c.step(ts0, act_p).reward, jnp.full(self.batch_dims, 99.0))
+
+    # 2. CustomMetricsPlanEnv overriding metrics() must not pollute reward().
+    cm_plan = CustomMetricsPlanEnv(dynamics.DeltaGlobal(), env_cfg)
+    plain_plan = _env.PlanningAgentEnvironment(dynamics.DeltaGlobal(), env_cfg)
+    ro_cm = _env.rollout(
+        self.state_t0, sdc_actor, cm_plan, rng=jax.random.PRNGKey(0), rollout_num_steps=2
+    )
+    ro_plain = _env.rollout(
+        self.state_t0, sdc_actor, plain_plan, rng=jax.random.PRNGKey(0), rollout_num_steps=2
+    )
+    self.assertAllClose(
+        ro_cm.metrics['offroad'].value,
+        jnp.full_like(ro_cm.metrics['offroad'].value, 42.0),
+    )
+    self.assertAllClose(ro_cm.reward, ro_plain.reward, atol=0.0, rtol=0.0)
+    bw_cm = brax_wrapper.BraxWrapper(cm_plan, cm_plan.dynamics, env_cfg)
+    ts_cm = bw_cm.step(bw_cm.reset(self.state_t0), act_p)
+    self.assertAllClose(ts_cm.metrics['offroad'].value, jnp.full(self.batch_dims, 42.0))
+    self.assertAllClose(ts_cm.reward, plain_plan.reward(ts0.state, act_p), atol=0.0, rtol=0.0)
+
+    # 3. CustomBaseEnv overriding reward() -> rollout returns 77.0.
+    c_base = CustomBaseEnv(dynamics.DeltaGlobal(), env_cfg)
+    ro_b = _env.rollout(
+        self.state_t0, base_actor, c_base, rng=jax.random.PRNGKey(0), rollout_num_steps=2
+    )
+    self.assertAllClose(ro_b.reward, jnp.full_like(ro_b.reward, 77.0))
+
+    # 4. CustomBraxWrapper overriding reward() & metrics().
+    cbw = CustomBraxWrapper(plain_plan, plain_plan.dynamics, env_cfg)
+    self.assertAllClose(cbw.step(cbw.reset(self.state_t0), act_p).reward, jnp.full(self.batch_dims, 88.0))
+    cbw_m = CustomBraxMetricsWrapper(plain_plan, plain_plan.dynamics, env_cfg)
+    ts_cbwm = cbw_m.step(cbw_m.reset(self.state_t0), act_p)
+    self.assertAllClose(ts_cbwm.metrics['offroad'].value, jnp.full(self.batch_dims, 13.0))
+    self.assertAllClose(ts_cbwm.reward, plain_plan.reward(ts0.state, act_p), atol=0.0, rtol=0.0)
+
+    # 5. CustomLinearReward subclass overriding compute() -> 55.0 everywhere.
+    custom_rew = CustomLinearReward(env_cfg.rewards)
+    plan_cr = _env.PlanningAgentEnvironment(dynamics.DeltaGlobal(), env_cfg)
+    plan_cr._reward_function = custom_rew
+    st_cr = plan_cr.reset(self.state_t0)
+    m_cr = plan_cr.metrics(st_cr)
+    self.assertAllClose(plan_cr.reward(st_cr, act_p), jnp.full(self.batch_dims, 55.0))
+    self.assertAllClose(
+        plan_cr.reward_from_metrics(st_cr, act_p, raw_metrics=m_cr),
+        jnp.full(self.batch_dims, 55.0),
+    )
+    bw_cr = brax_wrapper.BraxWrapper(plan_cr, plan_cr.dynamics, env_cfg)
+    self.assertAllClose(
+        bw_cr.step(bw_cr.reset(self.state_t0), act_p).reward,
+        jnp.full(self.batch_dims, 55.0),
+    )
+    base_cr = _env.BaseEnvironment(dynamics.DeltaGlobal(), env_cfg)
+    base_cr._reward_function = custom_rew
+    st_bcr = base_cr.reset(self.state_t0)
+    act_b = jax.tree.map(
+        lambda x: jnp.zeros(self.batch_dims + x.shape, dtype=x.dtype),
+        base_cr.action_spec(),
+    )
+    m_bcr = base_cr.metrics(st_bcr)
+    self.assertAllClose(
+        base_cr.reward_from_metrics(st_bcr, act_b, raw_metrics=m_bcr),
+        base_cr.reward(st_bcr, act_b),
+        atol=0.0,
+        rtol=0.0,
+    )
+
+    # 6. Instance-level patched env.reward must not be bypassed by rollout.
+    patched_plan = _env.PlanningAgentEnvironment(dynamics.DeltaGlobal(), env_cfg)
+    patched_plan.reward = lambda s, a: jnp.full(s.shape, 66.0, dtype=jnp.float32)
+    ro_patch = _env.rollout(
+        self.state_t0, sdc_actor, patched_plan, rng=jax.random.PRNGKey(0), rollout_num_steps=2
+    )
+    self.assertAllClose(ro_patch.reward, jnp.full_like(ro_patch.reward, 66.0))
+
+  def test_planning_env_multi_sdc_and_custom_dynamics_parity(self):
+    """Multi-SDC masks and custom DynamicsModel see exact full-object updates."""
+    from waymax import agents
+
+    env_cfg = _config.EnvironmentConfig(
+        init_steps=2,
+        max_num_objects=self.dataset_config.max_num_objects,
+    )
+    # Build a state with 2 SDCs far apart (> 100 m) to catch select_by_onehot summing.
+    base_env = _env.PlanningAgentEnvironment(dynamics.DeltaGlobal(), env_cfg)
+    st0 = base_env.reset(self.state_t0)
+    num_obj = st0.num_objects
+    multi_sdc = jnp.zeros_like(st0.object_metadata.is_sdc)
+    multi_sdc = multi_sdc.at[..., 0].set(True).at[..., 1].set(True)
+    x_sep = st0.sim_trajectory.x.at[..., 0, :].set(100.0).at[..., 1, :].set(500.0)
+    y_sep = st0.sim_trajectory.y.at[..., 0, :].set(20.0).at[..., 1, :].set(-80.0)
+    valid_both = st0.sim_trajectory.valid.at[..., 0, :].set(True).at[..., 1, :].set(True)
+    st_multi = st0.replace(
+        object_metadata=st0.object_metadata.replace(is_sdc=multi_sdc),
+        sim_trajectory=st0.sim_trajectory.replace(x=x_sep, y=y_sep, valid=valid_both),
+    )
+    act = datatypes.Action(
+        data=jnp.broadcast_to(
+            jnp.array([1.5, -0.5, 0.0], dtype=jnp.float32),
+            self.batch_dims + (3,),
+        ),
+        valid=jnp.ones(self.batch_dims + (1,), dtype=jnp.bool_),
+    )
+    # Test both without sim_agent_actors and with a sim agent actor.
+    sim_actor = agents.IDMRoutePolicy(
+        is_controlled_func=lambda s: ~s.object_metadata.is_sdc
+    )
+    for sim_actors, sim_params in (([], []), ([sim_actor], [{}])):
+      penv = _env.PlanningAgentEnvironment(
+          dynamics.DeltaGlobal(),
+          env_cfg,
+          sim_agent_actors=sim_actors,
+          sim_agent_params=sim_params,
+      )
+      st_m = penv.reset(st_multi)
+      # Re-apply separated positions after reset (reset copies log_trajectory).
+      st_m = st_m.replace(
+          sim_trajectory=st_m.sim_trajectory.replace(
+              x=x_sep, y=y_sep, valid=valid_both
+          )
+      )
+      st_next = jax.jit(penv.step)(st_m, act)
+      t_next = int(st_next.timestep)
+      # Object 0 must advance from x=100 -> 101.5; Object 1 from x=500 -> 501.5.
+      self.assertAllClose(st_next.sim_trajectory.x[..., 0, t_next], jnp.full(self.batch_dims, 101.5))
+      self.assertAllClose(st_next.sim_trajectory.x[..., 1, t_next], jnp.full(self.batch_dims, 501.5))
+      self.assertAllClose(st_next.sim_trajectory.y[..., 0, t_next], jnp.full(self.batch_dims, 19.5))
+      self.assertAllClose(st_next.sim_trajectory.y[..., 1, t_next], jnp.full(self.batch_dims, -80.5))
+
+    # Custom DynamicsModel must observe full trajectory.num_objects == num_obj.
+    seen_num_objects = []
+
+    class CustomDeltaGlobal(dynamics.DeltaGlobal):
+
+      def compute_update(self, action, trajectory):
+        seen_num_objects.append(trajectory.num_objects)
+        return super().compute_update(action, trajectory)
+
+    penv_custom = _env.PlanningAgentEnvironment(CustomDeltaGlobal(), env_cfg)
+    st_c = penv_custom.reset(self.state_t0)
+    _ = penv_custom.step(st_c, act)
+    self.assertEqual(seen_num_objects, [num_obj])
+
 
 if __name__ == '__main__':
   unittest.main()
