@@ -516,6 +516,158 @@ class RoadgraphTest(test_utils.TestCase):
       self.assertAllClose(s1d, s1d_small, atol=0.0, rtol=0.0)
       self.assertAllClose(s1d, sbat, atol=0.0, rtol=0.0)
 
+  def test_active_road_edge_window_boundary_and_adversarial_parity(self):
+    """Windowed road-edge path (P > 8192) must match full scan across edge cases."""
+    num_pts = roadgraph._ROAD_EDGE_WINDOW_SIZE + 1024  # 9216 > 8192
+    rng = np.random.default_rng(123)
+    queries = jnp.asarray(
+        np.stack(
+            [
+                rng.uniform(-5.0, 25.0, size=24),
+                rng.uniform(-5.0, 25.0, size=24),
+                rng.uniform(-1.0, 1.0, size=24),
+            ],
+            axis=-1,
+        ),
+        dtype=jnp.float32,
+    )
+
+    def _make_scene(kind: str):
+      px = np.zeros(num_pts, dtype=np.float32)
+      py = np.zeros(num_pts, dtype=np.float32)
+      pz = np.zeros(num_pts, dtype=np.float32)
+      dx = np.ones(num_pts, dtype=np.float32)
+      dy = np.zeros(num_pts, dtype=np.float32)
+      ids = np.arange(num_pts, dtype=np.int32)
+      em = np.zeros(num_pts, dtype=bool)
+      if kind == 'empty':
+        pass
+      elif kind == 'isolated_last':
+        px[-1], py[-1] = 10.0, 5.0
+        dx[-1], dy[-1] = 0.0, 1.0
+        em[-1] = True
+      elif kind == 'invalid_prev_same_id_and_ring':
+        # Active span starts at idx 500 with an invalid gap at idx 499 sharing
+        # id=77 and a distinct tangent, plus a closed CCW square inside window.
+        base = 500
+        ids[base - 1] = 77
+        dx[base - 1], dy[base - 1] = -1.0, 0.0
+        ring = np.array(
+            [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+            dtype=np.float32,
+        )
+        px[base : base + 5] = ring[:, 0]
+        py[base : base + 5] = ring[:, 1]
+        dx[base : base + 5] = np.array([1.0, 0.0, -1.0, 0.0, 1.0], dtype=np.float32)
+        dy[base : base + 5] = np.array([0.0, 1.0, 0.0, -1.0, 0.0], dtype=np.float32)
+        ids[base : base + 5] = 77
+        em[base : base + 5] = True
+      elif kind == 'exact_window_limit':
+        # span_len == W - 1 (with pad_first = first_edge - 1) and isolated end.
+        first = 100
+        last = first - 1 + (roadgraph._ROAD_EDGE_WINDOW_SIZE - 1) - 1
+        px[first], py[first] = 2.0, 2.0
+        px[first + 1], py[first + 1] = 12.0, 2.0
+        ids[first : first + 2] = 11
+        em[first : first + 2] = True
+        px[last], py[last] = 18.0, 14.0
+        dx[last], dy[last] = 0.0, 1.0
+        ids[last] = 22
+        em[last] = True
+      elif kind == 'scattered_fallback':
+        # Span exceeds W - 1 -> forces _full fallback branch.
+        px[10], py[10] = 1.0, 1.0
+        px[11], py[11] = 6.0, 1.0
+        ids[10:12] = 5
+        em[10:12] = True
+        px[num_pts - 2], py[num_pts - 2] = 20.0, 20.0
+        px[num_pts - 1], py[num_pts - 1] = 22.0, 20.0
+        ids[num_pts - 2 :] = 6
+        em[num_pts - 2 :] = True
+      return tuple(jnp.asarray(a) for a in (px, py, pz, em, dx, dy, ids))
+
+    def _ref_algo(qx, qy, qz, p0x, p0y, p0z, em, dx_, dy_, ids):
+      nearest = roadgraph._argmin_algo_1d(qx, qy, qz, p0x, p0y, p0z, em, 2.0)
+      prior = jnp.maximum(0, nearest - 1)
+      nx, ny = p0x[nearest], p0y[nearest]
+      cp = (qx - nx) * dy_[nearest] - (qy - ny) * dx_[nearest]
+      cpp = (qx - nx) * dy_[prior] - (qy - ny) * dx_[prior]
+      sign = jnp.sign(jnp.where((ids[nearest] == ids[prior]) & (cpp < cp), cpp, cp))
+      return jnp.sqrt((nx - qx) ** 2 + (ny - qy) ** 2) * sign
+
+    cases = (
+        'empty',
+        'isolated_last',
+        'invalid_prev_same_id_and_ring',
+        'exact_window_limit',
+        'scattered_fallback',
+    )
+    for kind in cases:
+      p0x, p0y, p0z, em, dx_, dy_, ids = _make_scene(kind)
+      # algo_exact: 1D + batched vs unwindowed reference (both Q=4 and Q=24).
+      for q_slice in (queries[:4], queries):
+        ref_a = _ref_algo(
+            q_slice[:, 0], q_slice[:, 1], q_slice[:, 2],
+            p0x, p0y, p0z, em, dx_, dy_, ids,
+        )
+        got_1d = roadgraph._signed_dist_block_algo_exact(
+            q_slice[:, 0], q_slice[:, 1], q_slice[:, 2],
+            p0x, p0y, p0z, em, dx_, dy_, ids, 2.0,
+        )
+        got_bat = roadgraph._signed_dist_batched_algo_exact(
+            q_slice[None, :, 0], q_slice[None, :, 1], q_slice[None, :, 2],
+            p0x[None, :], p0y[None, :], p0z[None, :], em[None, :],
+            dx_[None, :], dy_[None, :], ids[None, :], 2.0,
+        )[0]
+        self.assertAllClose(got_1d, ref_a, atol=0.0, rtol=0.0)
+        self.assertAllClose(got_bat, ref_a, atol=0.0, rtol=0.0)
+
+      # math_exact: 1D + batched (Q=4 and Q=24) match active-compressed reference.
+      active = np.flatnonzero(np.asarray(em))
+      if active.size > 0:
+        # Compare windowed P=9216 against unwindowed short array containing all active pts.
+        lo = max(0, int(active[0]) - 1)
+        hi = int(active[-1]) + 1
+        if hi - lo <= roadgraph._ROAD_EDGE_WINDOW_SIZE:
+          sx, sy, sz = p0x[lo:hi], p0y[lo:hi], p0z[lo:hi]
+          sem, sdx, sdy, sids = em[lo:hi], dx_[lo:hi], dy_[lo:hi], ids[lo:hi]
+          ref_m = roadgraph._signed_dist_block_math_exact(
+              queries[:, 0], queries[:, 1], queries[:, 2],
+              sx, sy, sz, sem, sdx, sdy, sids, 2.0,
+          )
+        else:
+          ref_m = None
+      else:
+        # Empty roadgraph fallback uses index 0 (same as unwindowed 2-pt array).
+        ref_m = roadgraph._signed_dist_block_math_exact(
+            queries[:, 0], queries[:, 1], queries[:, 2],
+            p0x[:2], p0y[:2], p0z[:2], em[:2], dx_[:2], dy_[:2], ids[:2], 2.0,
+        )
+
+      m_1d_24 = roadgraph._signed_dist_block_math_exact(
+          queries[:, 0], queries[:, 1], queries[:, 2],
+          p0x, p0y, p0z, em, dx_, dy_, ids, 2.0,
+      )
+      m_1d_4 = roadgraph._signed_dist_block_math_exact(
+          queries[:4, 0], queries[:4, 1], queries[:4, 2],
+          p0x, p0y, p0z, em, dx_, dy_, ids, 2.0,
+      )
+      m_bat_24 = roadgraph._signed_dist_batched_math_exact(
+          queries[None, :, 0], queries[None, :, 1], queries[None, :, 2],
+          p0x[None, :], p0y[None, :], p0z[None, :], em[None, :],
+          dx_[None, :], dy_[None, :], ids[None, :], 2.0,
+      )[0]
+      m_bat_4 = roadgraph._signed_dist_batched_math_exact(
+          queries[None, :4, 0], queries[None, :4, 1], queries[None, :4, 2],
+          p0x[None, :], p0y[None, :], p0z[None, :], em[None, :],
+          dx_[None, :], dy_[None, :], ids[None, :], 2.0,
+      )[0]
+      self.assertAllClose(m_1d_24, m_bat_24, atol=0.0, rtol=0.0)
+      self.assertAllClose(m_1d_4, m_bat_4, atol=0.0, rtol=0.0)
+      self.assertAllClose(m_1d_4, m_1d_24[:4], atol=0.0, rtol=0.0)
+      if ref_m is not None:
+        self.assertAllClose(m_1d_24, ref_m, atol=1e-6, rtol=0.0)
+
 
 if __name__ == '__main__':
   unittest.main()

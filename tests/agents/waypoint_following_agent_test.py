@@ -343,6 +343,96 @@ class IDMRoutePolicyTest(test_utils.TestCase):
           + (self.config_batched.max_num_objects, 1),
       )
 
+  def test_analytic_headway_sat_matches_4d_reference_adversarial(self):
+    """Analytic O(N^2) headway SAT matches 4D pairwise SAT on adversarial pairs."""
+    import numpy as np
+
+    from waymax.utils import geometry as _geom
+
+    rng = np.random.default_rng(19)
+    batch_size, num_obj = 4, 24
+    base_x = rng.uniform(-3000.0, 3000.0, (batch_size, 1)).astype(np.float32)
+    base_y = rng.uniform(-3000.0, 3000.0, (batch_size, 1)).astype(np.float32)
+    x = base_x + rng.uniform(-12.0, 12.0, (batch_size, num_obj)).astype(np.float32)
+    y = base_y + rng.uniform(-12.0, 12.0, (batch_size, num_obj)).astype(np.float32)
+    z = np.zeros_like(x)
+    vx = rng.uniform(-10.0, 10.0, (batch_size, num_obj)).astype(np.float32)
+    vy = rng.uniform(-10.0, 10.0, (batch_size, num_obj)).astype(np.float32)
+    yaw = rng.choice(
+        [0.0, np.pi / 2, np.pi, -np.pi / 2, np.pi / 2 + 1e-7, 0.42, -1.15],
+        size=(batch_size, num_obj),
+    ).astype(np.float32)
+    length = rng.choice([0.0, 2.5, 4.8, 11.0, -1.0], size=(batch_size, num_obj)).astype(np.float32)
+    width = rng.choice([0.0, 1.8, 2.2, -1.0], size=(batch_size, num_obj)).astype(np.float32)
+    height = np.ones_like(x)
+    valid = rng.uniform(size=(batch_size, num_obj)) > 0.15
+    ts = np.zeros((batch_size, num_obj), dtype=np.int32)
+
+    curr = datatypes.Trajectory(
+        x=jnp.asarray(x)[..., None],
+        y=jnp.asarray(y)[..., None],
+        z=jnp.asarray(z)[..., None],
+        vel_x=jnp.asarray(vx)[..., None],
+        vel_y=jnp.asarray(vy)[..., None],
+        yaw=jnp.asarray(yaw)[..., None],
+        valid=jnp.asarray(valid)[..., None],
+        timestamp_micros=jnp.asarray(ts)[..., None],
+        length=jnp.asarray(length)[..., None],
+        width=jnp.asarray(width)[..., None],
+        height=jnp.asarray(height)[..., None],
+    )
+
+    def _ref_accel(policy, obj_curr):
+      traj = obj_curr
+      if policy.additional_headway_points > 0:
+        traj = waypoint_following_agent._add_headway_waypoints(
+            traj,
+            distance=policy.additional_lookahead_distance,
+            num_points=policy.additional_headway_points,
+        )
+      t5 = traj.stack_fields(['x', 'y', 'length', 'width', 'yaw'])
+      c5 = obj_curr.stack_fields(['x', 'y', 'length', 'width', 'yaw'])
+      coll = _geom.compute_pairwise_overlaps_two_sets(t5, c5)
+      sm = jnp.eye(num_obj, dtype=jnp.bool_)[None, :, :, None]
+      cv = traj.valid[..., None, :] & obj_curr.valid[..., None, :, :] & ~sm
+      coll = jnp.where(cv, coll, False)
+      sp_t = jnp.broadcast_to(obj_curr.speed[..., None, :, :], coll.shape)
+      lv = policy._compute_lead_velocity(sp_t, coll, obj_curr.valid[..., None, :, :])
+      ld = policy._compute_lead_distance(
+          agent_future=traj.xyz,
+          collision_indicator=coll.any(axis=-2),
+          current_position=obj_curr.xyz,
+          agent_future_valid=traj.valid,
+      )
+      cs = obj_curr.speed[..., 0]
+      s_star = policy.min_spacing_s0 + jnp.maximum(
+          0,
+          cs * policy.safe_time_headway
+          + cs * (cs - lv) / (2 * jnp.sqrt(policy.max_accel * policy.max_decel)),
+      )
+      s_star = jnp.where(
+          (ld == waypoint_following_agent._DEFAULT_LEAD_DISTANCE)
+          | (lv == waypoint_following_agent._DEFAULT_LEAD_VELOCITY),
+          0,
+          s_star,
+      )
+      ld = jnp.where(ld == 0, waypoint_following_agent._MINIMUM_LEAD_DISTANCE, ld)
+      return policy.max_accel * (
+          1 - (cs / policy.desired_vel) ** policy.delta - (s_star / ld) ** 2
+      )
+
+    for pts, dist in ((10, 10.0), (0, 10.0), (5, 0.0)):
+      policy = waypoint_following_agent.IDMRoutePolicy(
+          lookahead_from_current_position=True,
+          additional_lookahead_points=pts,
+          additional_lookahead_distance=dist,
+      )
+      got = jax.jit(policy._get_accel)(
+          curr, curr.xyz[..., 0, :], curr.speed[..., 0], curr
+      )
+      ref = jax.jit(lambda c, p=policy: _ref_accel(p, c))(curr)
+      self.assertAllClose(got, ref, atol=1e-5, rtol=1e-5)
+
 
 class UtilFunctionsTest(test_utils.TestCase):
 

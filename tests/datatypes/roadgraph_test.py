@@ -180,6 +180,58 @@ class RoadgraphTest(test_utils.TestCase):
       with self.assertRaisesWithLiteralMatch(AssertionError, error):
         self.rg.replace(valid=jnp.zeros((1, 1), dtype=jnp.bool_)).validate()
 
+  def test_topk_sort_threshold_exact_parity_with_ties_and_invalids(self):
+    """sort_key_val (k >= 256) and top_k (k < 256) match lax.top_k bit-exact."""
+    import numpy as np
+
+    rng = np.random.default_rng(7)
+    num_pts = 1024
+    # Include deliberate duplicate coordinates (ties) and invalid entries.
+    x = rng.choice(np.linspace(-20.0, 20.0, 32, dtype=np.float32), size=(2, num_pts))
+    y = rng.choice(np.linspace(-20.0, 20.0, 32, dtype=np.float32), size=(2, num_pts))
+    valid = rng.uniform(size=(2, num_pts)) > 0.3
+    # Make batch 1 completely invalid to verify +inf tie ordering.
+    valid[1, :] = False
+    rg = roadgraph.RoadgraphPoints(
+        x=jnp.asarray(x),
+        y=jnp.asarray(y),
+        z=jnp.zeros((2, num_pts), dtype=jnp.float32),
+        dir_x=jnp.ones((2, num_pts), dtype=jnp.float32),
+        dir_y=jnp.zeros((2, num_pts), dtype=jnp.float32),
+        dir_z=jnp.zeros((2, num_pts), dtype=jnp.float32),
+        types=jnp.ones((2, num_pts), dtype=jnp.int32),
+        ids=jnp.broadcast_to(jnp.arange(num_pts, dtype=jnp.int32), (2, num_pts)),
+        valid=jnp.asarray(valid),
+    )
+    ref_pt = jnp.array([[1.5, -2.5], [0.0, 0.0]], dtype=jnp.float32)
+    sq_ref = jnp.where(
+        rg.valid,
+        roadgraph._squared_l2_2d(ref_pt, rg.x, rg.y),
+        jnp.inf,
+    )
+    for k in (1, 128, 255, 256, 512):
+      _, exp_idx = jax.lax.top_k(-sq_ref, k)
+      got_eager = roadgraph.filter_topk_roadgraph_points(rg, ref_pt, topk=k)
+      got_jit = jax.jit(
+          functools.partial(roadgraph.filter_topk_roadgraph_points, topk=k)
+      )(rg, ref_pt)
+      self.assertAllEqual(got_eager.ids, exp_idx)
+      self.assertAllEqual(got_jit.ids, exp_idx)
+
+    # Multi-query parity across threshold as well.
+    multi_ref = jnp.array(
+        [[[1.5, -2.5], [-5.0, 4.0]], [[0.0, 0.0], [3.0, 3.0]]], dtype=jnp.float32
+    )
+    for k in (64, 256, 300):
+      mq_got = jax.jit(
+          functools.partial(
+              roadgraph.filter_topk_roadgraph_points_multi_query, topk=k
+          )
+      )(rg, multi_ref)
+      for m in range(2):
+        sq_m = roadgraph.filter_topk_roadgraph_points(rg, multi_ref[:, m, :], k)
+        self.assertAllEqual(mq_got.ids[:, m, :], sq_m.ids)
+
 
 if __name__ == '__main__':
   unittest.main()

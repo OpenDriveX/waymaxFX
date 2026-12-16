@@ -202,6 +202,66 @@ class ProgressionMetricTest(test_utils.TestCase):
       self.assertAllGreater(progress_t50.value, 0.0)
       self.assertAllEqual(progress_t50.valid, expected_valid)
 
+  def test_sdc_paths_min_sq_argmin_and_batched_progression_parity(self):
+    """Argmin min_sq and batched 3-query progression match reference exactly."""
+    from waymax import mode as _mode
+    from waymax.utils import geometry as _geom
+
+    paths_x = jnp.array(
+        [[0.0, 2.0, 4.0, 6.0], [10.0, 12.0, 14.0, 16.0], [1.0, 1.0, 1.0, 1.0]],
+        dtype=jnp.float32,
+    )
+    paths_y = jnp.array(
+        [[0.0, 0.0, 0.0, 0.0], [5.0, 5.0, 5.0, 5.0], [2.0, 2.0, 2.0, 2.0]],
+        dtype=jnp.float32,
+    )
+    paths_z = jnp.zeros_like(paths_x)
+    valid = jnp.array(
+        [
+            [True, True, True, False],
+            [True, True, True, True],
+            [False, False, False, False],  # all-invalid path
+        ],
+        dtype=jnp.bool_,
+    )
+    on_route = jnp.array([[True], [True], [True]], dtype=jnp.bool_)
+    arc_length = jnp.array(
+        [[0.0, 2.0, 4.0, 6.0], [0.0, 2.0, 4.0, 6.0], [0.0, 0.0, 0.0, 0.0]],
+        dtype=jnp.float32,
+    )
+    paths = create_paths(paths_x, paths_y, paths_z, valid, on_route, arc_length)
+
+    sdc_x = jnp.array(2.5, dtype=jnp.float32)
+    sdc_y = jnp.array(0.5, dtype=jnp.float32)
+    with _mode.precision_mode('algo_exact'):
+      got_min_sq = route._compute_sdc_paths_min_sq(sdc_x, sdc_y, paths)
+      ref_min_sq = jnp.min(
+          jnp.where(
+              valid, (paths_x - sdc_x) ** 2 + (paths_y - sdc_y) ** 2, jnp.inf
+          ),
+          axis=-1,
+      )
+      self.assertAllClose(got_min_sq, ref_min_sq, atol=0.0, rtol=0.0)
+      self.assertTrue(bool(jnp.isinf(got_min_sq[2])))
+
+    # Compare math_exact batched (start, end, curr) progression vs 3 separate calls.
+    sim_traj = test_utils.create_test_trajectory_from_position([2.5, 0.5, 0.0])
+    log_traj = create_test_trajectory_from_positions(
+        jnp.array([[[0.5, 0.0, 0.0], [3.5, 0.0, 0.0]]], dtype=jnp.float32)
+    )
+    sim_state = create_sim_state_from_trajectories_and_paths(
+        sim_trajectory=sim_traj, log_trajectory=log_traj, sdc_paths=paths
+    )
+    with _mode.precision_mode('math_exact'):
+      res = route.ProgressionMetric().compute(sim_state)
+      # Expected continuous arclengths: start=0.5, end=3.5, curr=2.5 -> (2.5-0.5)/(3.5-0.5) = 2/3.
+      _, _, _, u0 = _geom._project_point_to_polyline_xy(
+          jnp.float32(0.5), jnp.float32(0.0), paths_x[0], paths_y[0], valid[0], paths.ids[0]
+      )
+      self.assertTrue(bool(u0))
+      self.assertAllClose(res.value, 2.0 / 3.0, atol=1e-6)
+      self.assertTrue(bool(res.valid))
+
 
 class OffRouteMetricTest(test_utils.TestCase):
 

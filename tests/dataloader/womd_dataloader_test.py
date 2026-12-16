@@ -570,6 +570,104 @@ class WomdDataloaderTest(test_utils.TestCase):
     _ = next(gen)
     gen.close()
 
+  def test_c_deinterleave3_and_transpose2d_packed_unpacked_and_bounds(self):
+    """C99 DEINTERLEAVE_3 & TRANSPOSE_2D handle packed/unpacked/defaults/bounds."""
+    import gc
+    import struct
+
+    self.assertTrue(proto_wire.HAS_C_ACCELERATOR)
+
+    # 1. Packed DEINTERLEAVE_3 (xyz -> x,y,z) and TRANSPOSE_2D (float32 & int32/bool).
+    xyz = np.arange(15, dtype=np.float32).reshape(5, 3)
+    tl_f = np.arange(12, dtype=np.float32).reshape(3, 4)  # (T=3, N=4)
+    tl_i = np.array([[1, -1, 3, 200], [0, 1, 2, 3], [-1, 5, 0, 128]], dtype=np.int64)
+    raw_packed = proto_wire.encode_example({'xyz': xyz, 'tl_f': tl_f, 'tl_i': tl_i})
+
+    c_schema = proto_wire.compile_c_schema(
+        [
+            (b'xyz', 0, 0, 1, 1, 15, 15, 0, 0, proto_wire.SLOT_FLAG_DEINTERLEAVE_3),
+            (b'tl_f', 3, 0, 3, 3, 4, 5, 1, 0, proto_wire.SLOT_FLAG_TRANSPOSE_2D),
+            (b'tl_i', 4, 2, 3, 3, 4, 5, 1, 0, proto_wire.SLOT_FLAG_TRANSPOSE_2D),
+        ],
+        5,
+    )
+    dsts = [
+        np.empty((5,), dtype=np.float32),
+        np.empty((5,), dtype=np.float32),
+        np.empty((5,), dtype=np.float32),
+        np.full((4, 5), -9.0, dtype=np.float32),
+        np.full((4, 5), -9, dtype=np.int32),
+    ]
+    self.assertIsNone(proto_wire.parse_records_into(c_schema, (raw_packed,), dsts, 0, 0))
+    np.testing.assert_array_equal(dsts[0], xyz[:, 0])
+    np.testing.assert_array_equal(dsts[1], xyz[:, 1])
+    np.testing.assert_array_equal(dsts[2], xyz[:, 2])
+    np.testing.assert_array_equal(dsts[3][:, 1:4], tl_f.T)
+    np.testing.assert_array_equal(dsts[4][:, 1:4], tl_i.T.astype(np.int32))
+
+    # 2. Unpacked FloatList (wire 5) and unpacked Int64List (wire 0).
+    def _entry(name: str, field_tag: bytes, payload: bytes) -> bytes:
+      kb = name.encode('utf-8')
+      feat = field_tag + proto_wire._encode_varint(len(payload)) + payload
+      ent = (
+          b'\x0a' + proto_wire._encode_varint(len(kb)) + kb
+          + b'\x12' + proto_wire._encode_varint(len(feat)) + feat
+      )
+      return b'\x0a' + proto_wire._encode_varint(len(ent)) + ent
+
+    u_xyz = b''.join(b'\x0d' + struct.pack('<f', float(v)) for v in xyz.ravel())
+    u_tlf = b''.join(b'\x0d' + struct.pack('<f', float(v)) for v in tl_f.ravel())
+    u_tli = b''.join(b'\x08' + proto_wire._encode_varint(int(v)) for v in tl_i.ravel())
+    body = _entry('xyz', b'\x12', u_xyz) + _entry('tl_f', b'\x12', u_tlf) + _entry('tl_i', b'\x1a', u_tli)
+    raw_unpacked = b'\x0a' + proto_wire._encode_varint(len(body)) + body
+    dsts_u = [np.empty_like(d) for d in dsts]
+    self.assertIsNone(proto_wire.parse_records_into(c_schema, (raw_unpacked,), dsts_u, 0, 0))
+    for a, b in zip(dsts_u, dsts, strict=True):
+      np.testing.assert_array_equal(a if a.ndim == 1 else a[:, 1:4], b if b.ndim == 1 else b[:, 1:4])
+
+    # 3. Safety checks: reject invalid flag combinations, undersized dst, or Int64List on DEINTERLEAVE_3.
+    with self.assertRaises(ValueError):
+      proto_wire.compile_c_schema(
+          [(b'xyz', 0, 0, 1, 1, 15, 15, 0, 0, proto_wire.SLOT_FLAG_DEINTERLEAVE_3)],
+          2,  # needs out_idx + 2 < n_outputs
+      )
+    with self.assertRaises(ValueError):
+      proto_wire.compile_c_schema(
+          [(b'xyz', 0, 0, 1, 1, 14, 14, 0, 0, proto_wire.SLOT_FLAG_DEINTERLEAVE_3)],
+          3,  # row_len not divisible by 3
+      )
+    with self.assertRaises(ValueError):
+      small_dsts = [np.empty((4,), dtype=np.float32)] * 3 + dsts[3:]
+      proto_wire.parse_records_into(c_schema, (raw_packed,), small_dsts, 0, 0)
+    bad_i64_xyz = proto_wire.encode_example({'xyz': np.arange(15, dtype=np.int64)})
+    with self.assertRaises(ValueError):
+      proto_wire.parse_records_into(c_schema, (bad_i64_xyz,), dsts, 0, 0)
+
+    # 4. Zero-copy CPU multi-batch immutability across full iteration + GC.
+    cfg = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        data_format=_config.DataFormat.TFRECORD,
+        max_num_objects=32,
+        include_sdc_paths=True,
+        num_paths=test_utils.ROUTE_NUM_PATHS,
+        num_points_per_path=test_utils.ROUTE_NUM_POINTS_PER_PATH,
+        batch_dims=(4,),
+        repeat=1,
+    )
+    batches = list(womd_dataloader.simulator_state_generator(cfg))
+    b0_snap = jax.tree_util.tree_map(lambda x: np.array(x, copy=True), batches[0])
+    del batches[1:]
+    gc.collect()
+    self.assertTrue(
+        jax.tree_util.tree_all(
+            jax.tree_util.tree_map(
+                lambda a, b: bool(np.array_equal(np.asarray(a), b)),
+                batches[0],
+                b0_snap,
+            )
+        )
+    )
+
 
 if __name__ == '__main__':
   unittest.main()

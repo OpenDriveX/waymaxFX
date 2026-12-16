@@ -205,6 +205,46 @@ class UtilsTest(test_utils.TestCase):
         (3,),
     )
 
+  def test_base_and_planning_env_reward_from_metrics_parity(self):
+    """reward_from_metrics and BraxWrapper.step match standalone reward bit-exact."""
+    from waymax.env.wrappers import brax_wrapper
+
+    env_cfg = _config.EnvironmentConfig(
+        init_steps=2,
+        max_num_objects=self.dataset_config.max_num_objects,
+        metrics=_config.MetricsConfig(
+            metrics_to_run=('offroad', 'overlap', 'log_divergence')
+        ),
+    )
+    base_env = _env.BaseEnvironment(dynamics.DeltaGlobal(), env_cfg)
+    st_b = base_env.reset(self.state_t0)
+    act_b = jax.tree.map(
+        lambda x: jnp.zeros(self.batch_dims + x.shape, dtype=x.dtype),
+        base_env.action_spec(),
+    )
+    m_b = base_env.metrics(st_b)
+    self.assertAllClose(
+        base_env.reward_from_metrics(st_b, act_b, raw_metrics=m_b),
+        base_env.reward(st_b, act_b),
+        atol=0.0,
+        rtol=0.0,
+    )
+
+    plan_env = _env.PlanningAgentEnvironment(dynamics.DeltaGlobal(), env_cfg)
+    bw = brax_wrapper.BraxWrapper(plan_env, plan_env.dynamics, env_cfg)
+    ts0 = bw.reset(self.state_t0)
+    act_p = jax.tree.map(
+        lambda x: jnp.zeros(self.batch_dims + x.shape, dtype=x.dtype),
+        bw.action_spec(),
+    )
+    ts1 = bw.step(ts0, act_p)
+    self.assertAllClose(
+        ts1.reward,
+        plan_env.reward(ts0.state, act_p),
+        atol=0.0,
+        rtol=0.0,
+    )
+
 
 if __name__ == '__main__':
   unittest.main()
