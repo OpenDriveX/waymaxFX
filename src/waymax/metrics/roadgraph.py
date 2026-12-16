@@ -619,7 +619,7 @@ def _signed_dist_block_math_exact(
     )
 
   qz = qz_raw * z_stretch
-  use_win = num_pts > _ROAD_EDGE_WINDOW_SIZE
+  use_win = qx.shape[0] > 16 and num_pts > _ROAD_EDGE_WINDOW_SIZE
   if use_win:
     can_win, start = _edge_window_1d(edge_mask)
 
@@ -934,7 +934,7 @@ def _signed_dist_batched_math_exact(
   num_pts = p0x.shape[1]
   qz = qz_raw * z_stretch
   b_idx = jnp.arange(batch_size)[:, jnp.newaxis]
-  use_win = num_pts > _ROAD_EDGE_WINDOW_SIZE
+  use_win = num_q > 16 and num_pts > _ROAD_EDGE_WINDOW_SIZE
   if use_win:
     can_win, start = _edge_window_batched(edge_mask)
 
