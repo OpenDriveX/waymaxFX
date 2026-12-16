@@ -133,10 +133,15 @@ class BraxWrapper:
     next_state = self._wrapped_env.step(timestep.state, action)
     obs = self.observe(next_state)
     metric_dict = self.metrics(timestep.state)
-    if (
+    can_reuse = (
         type(self).reward is BraxWrapper.reward
-        and hasattr(self._wrapped_env, 'reward_from_metrics')
-    ):
+        and type(self).metrics is BraxWrapper.metrics
+        and 'reward' not in self.__dict__
+        and 'metrics' not in self.__dict__
+        and hasattr(self._wrapped_env, '_can_reuse_metrics_for_reward')
+        and self._wrapped_env._can_reuse_metrics_for_reward()
+    )
+    if can_reuse:
       reward = self._wrapped_env.reward_from_metrics(
           timestep.state, action, raw_metrics=metric_dict
       )

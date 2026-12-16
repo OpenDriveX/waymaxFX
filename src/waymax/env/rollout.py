@@ -168,7 +168,11 @@ def rollout(
         actor_state=actor_output.actor_state,
     )
     step_metrics = env.metrics(carry.state)
-    if hasattr(env, 'reward_from_metrics'):
+    can_reuse = (
+        hasattr(env, '_can_reuse_metrics_for_reward')
+        and env._can_reuse_metrics_for_reward()
+    )
+    if can_reuse:
       step_reward = env.reward_from_metrics(
           carry.state, actor_output.action, raw_metrics=step_metrics
       )
@@ -196,7 +200,11 @@ def rollout(
       lambda x: jnp.zeros_like(x[-1]), output.action
   )
   last_metrics = env.metrics(carry.state)
-  if hasattr(env, 'reward_from_metrics'):
+  can_reuse = (
+      hasattr(env, '_can_reuse_metrics_for_reward')
+      and env._can_reuse_metrics_for_reward()
+  )
+  if can_reuse:
     last_reward = env.reward_from_metrics(
         carry.state, padding_action, raw_metrics=last_metrics
     )

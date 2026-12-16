@@ -339,6 +339,18 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
       )
     return metric_dict
 
+  def _can_reuse_metrics_for_reward(self) -> bool:
+    """True only when reward/metrics/reward_from_metrics are unoverridden."""
+    return (
+        type(self).reward is PlanningAgentEnvironment.reward
+        and type(self).metrics is PlanningAgentEnvironment.metrics
+        and type(self).reward_from_metrics
+        is PlanningAgentEnvironment.reward_from_metrics
+        and 'reward' not in self.__dict__
+        and 'metrics' not in self.__dict__
+        and 'reward_from_metrics' not in self.__dict__
+    )
+
   @jax.named_scope('PlanningAgentEnvironment.reward')
   def reward(
       self, state: PlanningAgentSimulatorState, action: datatypes.Action
@@ -369,7 +381,10 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
         # Fast SDC-only path for LinearCombinationReward: avoids computing
         # multi-agent O(N*P) offroad and O(N^2) overlap for all N objects only
         # to discard N-1 objects via select_by_onehot(..., is_sdc).
-        if isinstance(self._reward_function, rewards.LinearCombinationReward):
+        if (
+            type(self._reward_function) is rewards.LinearCombinationReward
+            and 'compute' not in self._reward_function.__dict__
+        ):
           reward_cfg = self._reward_function._config.rewards
           sdc_safe = (
               'offroad',
@@ -449,28 +464,56 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
 
     planning_agent_controlled = state.object_metadata.is_sdc
 
-    # Compute planning-agent dynamics ONLY on the 1 SDC, then broadcast to
-    # (..., num_objects, 1) for masked merge (avoids 127x redundant updates
-    # whether reactive sim agents are active or not).
-    cur_traj = state.current_sim_trajectory
-    sdc_cur_traj = datatypes.select_by_onehot(
-        cur_traj, planning_agent_controlled, keepdims=True
-    )
-    sdc_action = datatypes.Action(
-        data=action.data[..., jnp.newaxis, :],
-        valid=action.valid[..., jnp.newaxis, :],
-    )
-    sdc_update = self._planning_agent_dynamics.wrapped_dynamics.compute_update(
-        sdc_action, sdc_cur_traj
-    )
-    bcast_shape = cur_traj.shape
-    planning_agent_action = jax.tree.map(
-        lambda x: jnp.broadcast_to(x, bcast_shape), sdc_update
-    ).as_action()
-
     # Fast path when no reactive sim agents are present:
-    # skip O(N^2) _initialized_overlap completely.
+    # skip O(N^2) _initialized_overlap and compute built-in pointwise dynamics
+    # only on the single SDC when at most one SDC is active (falling back to
+    # full-object compute_update for multi-SDC masks or custom DynamicsModel).
     if not self._sim_agent_actors:
+      cur_traj = state.current_sim_trajectory
+      wrapped_dyn = self._planning_agent_dynamics.wrapped_dynamics
+      is_builtin_pointwise = (
+          type(self._planning_agent_dynamics) is PlanningAgentDynamics
+          and 'compute_update' not in self._planning_agent_dynamics.__dict__
+          and type(wrapped_dyn)
+          in (
+              _dynamics.StateDynamics,
+              _dynamics.DeltaLocal,
+              _dynamics.DeltaGlobal,
+              _dynamics.InvertibleBicycleModel,
+          )
+          and 'compute_update' not in wrapped_dyn.__dict__
+      )
+
+      def _full_update() -> datatypes.Action:
+        return self._planning_agent_dynamics.compute_update(
+            action, cur_traj
+        ).as_action()
+
+      if is_builtin_pointwise:
+
+        def _sdc_only_update() -> datatypes.Action:
+          sdc_cur_traj = datatypes.select_by_onehot(
+              cur_traj, planning_agent_controlled, keepdims=True
+          )
+          sdc_action = datatypes.Action(
+              data=action.data[..., jnp.newaxis, :],
+              valid=action.valid[..., jnp.newaxis, :],
+          )
+          sdc_update = wrapped_dyn.compute_update(sdc_action, sdc_cur_traj)
+          bcast_shape = cur_traj.shape
+          return jax.tree.map(
+              lambda x: jnp.broadcast_to(x, bcast_shape), sdc_update
+          ).as_action()
+
+        single_sdc = jnp.all(
+            jnp.sum(planning_agent_controlled, axis=-1) <= 1
+        )
+        planning_agent_action = jax.lax.cond(
+            single_sdc, _sdc_only_update, _full_update
+        )
+      else:
+        planning_agent_action = _full_update()
+
       new_traj = self._state_dynamics.forward(  # pytype: disable=wrong-arg-types
           action=planning_agent_action,
           trajectory=state.sim_trajectory,
@@ -484,6 +527,10 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
           timestep=state.timestep + 1,
           sim_agent_actor_states=[],
       )
+
+    planning_agent_action = self._planning_agent_dynamics.compute_update(
+        action, state.current_sim_trajectory
+    ).as_action()
 
     merged_action = planning_agent_action
     merged_controlled = planning_agent_controlled

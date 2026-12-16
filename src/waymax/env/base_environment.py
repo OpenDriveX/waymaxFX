@@ -153,6 +153,18 @@ class BaseEnvironment(abstract_environment.AbstractEnvironment):
       )
       return state.replace(sim_trajectory=new_traj, timestep=state.timestep + 1)
 
+  def _can_reuse_metrics_for_reward(self) -> bool:
+    """True only when reward/metrics/reward_from_metrics are unoverridden."""
+    return (
+        type(self).reward is BaseEnvironment.reward
+        and type(self).metrics is BaseEnvironment.metrics
+        and type(self).reward_from_metrics
+        is BaseEnvironment.reward_from_metrics
+        and 'reward' not in self.__dict__
+        and 'metrics' not in self.__dict__
+        and 'reward_from_metrics' not in self.__dict__
+    )
+
   @jax.named_scope('BaseEnvironment.reward')
   def reward(
       self, state: datatypes.SimulatorState, action: datatypes.Action
@@ -184,9 +196,8 @@ class BaseEnvironment(abstract_environment.AbstractEnvironment):
         )
         if (
             raw_metrics is not None
-            and isinstance(
-                self._reward_function, rewards.LinearCombinationReward
-            )
+            and type(self._reward_function) is rewards.LinearCombinationReward
+            and 'compute' not in self._reward_function.__dict__
         ):
           reward_cfg = self._reward_function._config.rewards
           metric_vals: dict[str, metrics.MetricResult] = {}
