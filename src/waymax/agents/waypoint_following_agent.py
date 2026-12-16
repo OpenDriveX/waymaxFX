@@ -119,8 +119,10 @@ class WaypointFollowingPolicy(sim_agent.SimAgentActor):
     # Shape: (..., num_objects, 1).
     dist_travel = (new_speed + cur_speed) / 2 * dt
 
-    next_x = cur_sim_traj.x + dist_travel * jnp.cos(cur_sim_traj.yaw)
-    next_y = cur_sim_traj.y + dist_travel * jnp.sin(cur_sim_traj.yaw)
+    cos_yaw = jnp.cos(cur_sim_traj.yaw)
+    sin_yaw = jnp.sin(cur_sim_traj.yaw)
+    next_x = cur_sim_traj.x + dist_travel * cos_yaw
+    next_y = cur_sim_traj.y + dist_travel * sin_yaw
 
     # Project onto log_traj, i.e. along the direction of closest point.
     # Shape: (..., num_objects, 1, 2)
@@ -141,12 +143,12 @@ class WaypointFollowingPolicy(sim_agent.SimAgentActor):
     new_vel_x = jnp.where(
         reached_last_waypoint,
         default_x_vel,
-        new_speed * jnp.cos(cur_sim_traj.yaw),
+        new_speed * cos_yaw,
     )
     new_vel_y = jnp.where(
         reached_last_waypoint,
         default_y_vel,
-        new_speed * jnp.sin(cur_sim_traj.yaw),
+        new_speed * sin_yaw,
     )
 
     # Invalidate moving objects that have reached their final waypoint.
@@ -244,54 +246,45 @@ def _project_to_a_trajectory(
     Boolean indicating whether the agent reached the last waypoint
       with shape (..., 1).
   """
+  _wm_checks.assert_equal(xy.shape[-2:], (1, 2))
+  _wm_checks.assert_equal(xy.shape[:-2], traj.shape[:-1])
 
-  def project_point_to_traj(
-      xy: jax.Array, traj: datatypes.Trajectory
-  ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    _wm_checks.assert_shape(xy, (1, 2))
-    _wm_checks.assert_equal(len(traj.shape), 1)
+  # Vectorized scalar projection avoids stacking traj.xy (..., T, 2) 3 times
+  # and avoids nested vmap overhead.
+  qx = xy[..., 0]  # (..., 1)
+  qy = xy[..., 1]  # (..., 1)
+  dx = traj.x - qx
+  dy = traj.y - qy
+  sq_dist = jnp.where(traj.valid, dx * dx + dy * dy, jnp.inf)
+  idx = jnp.argmin(sq_dist, axis=-1, keepdims=True)
+  min_dist = jnp.sqrt(jnp.take_along_axis(sq_dist, idx, axis=-1))
 
-    # Shape: (num_timesteps). Use squared distance for argmin, single sqrt for check.
-    diff_xy = traj.xy - xy
-    sq_dist = jnp.where(traj.valid, jnp.sum(diff_xy * diff_xy, axis=-1), jnp.inf)
-    idx = jnp.argmin(sq_dist, axis=-1)
-    min_dist = jnp.sqrt(sq_dist[idx])
-    # Shape: (2).
-    src_xy = traj.xy[idx]
-    src_yaw = traj.yaw[idx]
-    src_dir = jnp.stack([jnp.cos(src_yaw), jnp.sin(src_yaw)], axis=-1)
+  src_x = jnp.take_along_axis(traj.x, idx, axis=-1)
+  src_y = jnp.take_along_axis(traj.y, idx, axis=-1)
+  src_yaw = jnp.take_along_axis(traj.yaw, idx, axis=-1)
+  src_dx = jnp.cos(src_yaw)
+  src_dy = jnp.sin(src_yaw)
 
-    last_valid_idx = jnp.where(traj.valid, jnp.arange(traj.shape[0]), 0)
-    last_valid_idx = jnp.argmax(last_valid_idx, axis=-1)
-    last_point = traj.xy[last_valid_idx, :]
-    reached_last_point = (
-        jnp.linalg.norm(last_point - src_xy, axis=-1)
-        < _REACHED_END_OF_TRAJECTORY_THRESHOLD
-    )
-    # Secondary detection: If a vehicle strays too far from the traj,
-    # also mark it as reaching the end.
-    reached_last_point = jnp.logical_or(
-        reached_last_point, min_dist > _DISTANCE_TO_REF_THRESHOLD
-    )
+  t_idx = jnp.arange(traj.shape[-1], dtype=jnp.int32)
+  last_valid_idx = jnp.argmax(
+      jnp.where(traj.valid, t_idx, 0), axis=-1, keepdims=True
+  )
+  last_x = jnp.take_along_axis(traj.x, last_valid_idx, axis=-1)
+  last_y = jnp.take_along_axis(traj.y, last_valid_idx, axis=-1)
+  lx = last_x - src_x
+  ly = last_y - src_y
+  reached_last_point = (
+      jnp.sqrt(lx * lx + ly * ly) < _REACHED_END_OF_TRAJECTORY_THRESHOLD
+  ) | (min_dist > _DISTANCE_TO_REF_THRESHOLD)
 
-    # Prevent points from extrapolating beyond traj.
-    if not extrapolate_traj:
-      src_dir = jnp.where(reached_last_point, jnp.zeros_like(src_dir), src_dir)
+  if not extrapolate_traj:
+    src_dx = jnp.where(reached_last_point, 0.0, src_dx)
+    src_dy = jnp.where(reached_last_point, 0.0, src_dy)
 
-    # Shape: (2).
-    proj_xy = src_dir * jnp.inner(src_dir, xy - src_xy) + src_xy
-    return (
-        proj_xy[jnp.newaxis, :],
-        src_yaw[jnp.newaxis],
-        reached_last_point[jnp.newaxis],
-    )
-
-  proj_func = project_point_to_traj
-
-  for _ in range(xy.ndim - 2):
-    proj_func = jax.vmap(proj_func)
-
-  return proj_func(xy, traj)
+  dot = src_dx * (qx - src_x) + src_dy * (qy - src_y)
+  proj_x = src_dx * dot + src_x
+  proj_y = src_dy * dot + src_y
+  return jnp.stack([proj_x, proj_y], axis=-1), src_yaw, reached_last_point
 
 
 def _compute_arclengths(

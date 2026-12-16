@@ -127,70 +127,197 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
     )
     log_waypoints.validate()
     obj_curr_traj.validate()
-    # 1. Find the closest waypoint and slice the future from that waypoint.
-    if self.lookahead_from_current_position:
-      traj = _find_reference_traj_from_log_traj(cur_position, obj_curr_traj, 1)
-      _wm_checks.assert_shape(traj.xyz, prefix_shape + (num_obj, 1, 3))
+    # Fast exact analytic O(N^2) headway SAT for lookahead_from_current_position=True:
+    # all L = M + 1 headway boxes share identical (length, width, yaw) along the
+    # straight ray (x_i + s_k cos(yaw_i), y_i + s_k sin(yaw_i)), so each of the
+    # 4 SAT inequalities defines a 1D interval in s. Intersecting the intervals
+    # yields at most 2 discrete candidate indices (k0, k1) per (i, j) pair,
+    # verified by exact SAT — eliminating 4D (..., N, N, L) allocations.
+    if (
+        self.lookahead_from_current_position
+        and self.additional_lookahead_distance >= 0.0
+    ):
+      x = obj_curr_traj.x[..., 0]
+      y = obj_curr_traj.y[..., 0]
+      hl = 0.5 * jnp.abs(obj_curr_traj.length[..., 0])
+      hw = 0.5 * jnp.abs(obj_curr_traj.width[..., 0])
+      yaw = obj_curr_traj.yaw[..., 0]
+      speed = obj_curr_traj.speed[..., 0]
+      valid = obj_curr_traj.valid[..., 0]
+      c_yaw = jnp.cos(yaw)
+      s_yaw = jnp.sin(yaw)
+
+      num_pts = max(0, int(self.additional_headway_points))
+      dist = float(self.additional_lookahead_distance)
+      spacings = jnp.linspace(0.0, dist, num=num_pts + 1, endpoint=True)
+
+      xa = x[..., :, jnp.newaxis]
+      ya = y[..., :, jnp.newaxis]
+      hla = hl[..., :, jnp.newaxis]
+      hwa = hw[..., :, jnp.newaxis]
+      ca = c_yaw[..., :, jnp.newaxis]
+      sa = s_yaw[..., :, jnp.newaxis]
+      xb = x[..., jnp.newaxis, :]
+      yb = y[..., jnp.newaxis, :]
+      hlb = hl[..., jnp.newaxis, :]
+      hwb = hw[..., jnp.newaxis, :]
+      cb = c_yaw[..., jnp.newaxis, :]
+      sb = s_yaw[..., jnp.newaxis, :]
+
+      self_mask = jnp.eye(num_obj, dtype=jnp.bool_)
+      pair_valid = (
+          valid[..., :, jnp.newaxis] & valid[..., jnp.newaxis, :] & ~self_mask
+      )
+
+      if num_pts > 0 and dist > 0.0:
+        dx0 = xb - xa
+        dy0 = yb - ya
+        alpha = ca * cb + sa * sb
+        beta = -ca * sb + sa * cb
+        r_cc = jnp.abs(alpha)
+        r_cs = jnp.abs(beta)
+
+        ra1 = hla + hlb * r_cc + hwb * r_cs
+        rb1 = hlb + hla * r_cc + hwa * r_cs
+        rb2 = hwb + hla * r_cs + hwa * r_cc
+
+        pa1_0 = dx0 * ca + dy0 * sa
+        pb1_0 = dx0 * cb + dy0 * sb
+        pb2_0 = -dx0 * sb + dy0 * cb
+
+        lo = jnp.maximum(0.0, pa1_0 - ra1)
+
+        nz_a = alpha != 0.0
+        safe_a = jnp.where(nz_a, alpha, 1.0)
+        u1 = (pb1_0 - rb1) / safe_a
+        u2 = (pb1_0 + rb1) / safe_a
+        lo = jnp.maximum(lo, jnp.where(nz_a, jnp.minimum(u1, u2), -jnp.inf))
+
+        nz_b = beta != 0.0
+        safe_b = jnp.where(nz_b, beta, 1.0)
+        v1 = (pb2_0 - rb2) / safe_b
+        v2 = (pb2_0 + rb2) / safe_b
+        lo = jnp.maximum(lo, jnp.where(nz_b, jnp.minimum(v1, v2), -jnp.inf))
+
+        step = dist / num_pts
+        k0 = jnp.clip(jnp.floor(lo / step).astype(jnp.int32), 0, num_pts)
+        k1 = jnp.clip(k0 + 1, 0, num_pts)
+
+        def _sat_at(k_idx: jax.Array) -> jax.Array:
+          sk_p = spacings[k_idx]
+          xk = jnp.where(k_idx == 0, xa, ca * sk_p + xa)
+          yk = jnp.where(k_idx == 0, ya, sa * sk_p + ya)
+          return geometry._sat_overlap_from_precomputed(
+              xk, yk, hla, hwa, ca, sa, xb, yb, hlb, hwb, cb, sb
+          )
+
+        ov0 = pair_valid & _sat_at(k0)
+        ov1 = pair_valid & _sat_at(k1)
+        inf_k = jnp.int32(num_pts + 1)
+        k_first = jnp.where(ov0, k0, jnp.where(ov1, k1, inf_k))
+      else:
+        ov0 = pair_valid & geometry._sat_overlap_from_precomputed(
+            xa, ya, hla, hwa, ca, sa, xb, yb, hlb, hwb, cb, sb
+        )
+        inf_k = jnp.int32(num_pts + 1)
+        k_first = jnp.where(ov0, jnp.int32(0), inf_k)
+
+      k_min = jnp.min(k_first, axis=-1)
+      has_coll = k_min < inf_k
+      is_first = (k_first == k_min[..., jnp.newaxis]) & has_coll[
+          ..., jnp.newaxis
+      ]
+      lead_vel_raw = jnp.min(
+          jnp.where(is_first, speed[..., jnp.newaxis, :], jnp.inf), axis=-1
+      )
+      lead_vel = jnp.where(
+          jnp.isfinite(lead_vel_raw), lead_vel_raw, _DEFAULT_LEAD_VELOCITY
+      )
+
+      k_safe = jnp.minimum(k_min, jnp.int32(num_pts))
+      sk = spacings[k_safe]
+      fx = jnp.where(k_safe == 0, x, c_yaw * sk + x)
+      fy = jnp.where(k_safe == 0, y, s_yaw * sk + y)
+      dx_d = x - fx
+      dy_d = y - fy
+      lead_dist = jnp.where(
+          has_coll, jnp.sqrt(dx_d * dx_d + dy_d * dy_d), _DEFAULT_LEAD_DISTANCE
+      )
     else:
-      traj = _find_reference_traj_from_log_traj(
-          cur_position, log_waypoints, self.max_lookahead
+      # 1. Find the closest waypoint and slice the future from that waypoint.
+      if self.lookahead_from_current_position:
+        traj = _find_reference_traj_from_log_traj(
+            cur_position, obj_curr_traj, 1
+        )
+        _wm_checks.assert_shape(traj.xyz, prefix_shape + (num_obj, 1, 3))
+      else:
+        traj = _find_reference_traj_from_log_traj(
+            cur_position, log_waypoints, self.max_lookahead
+        )
+        _wm_checks.assert_shape(
+            traj.xyz, prefix_shape + (num_obj, self.max_lookahead, 3)
+        )
+
+      if self.additional_headway_points > 0:
+        traj = _add_headway_waypoints(
+            traj,
+            distance=self.additional_lookahead_distance,
+            num_points=self.additional_headway_points,
+        )
+
+      # 2. Computes collision indicator as (..., num_objects, num_objects,
+      # max_lookahead) between traj (..., num_objects, max_lookahead) and
+      # obj_curr_traj (..., num_objects, 1) using O(N*L + N) precomputed SAT.
+      traj_5dof = traj.stack_fields(['x', 'y', 'length', 'width', 'yaw'])
+      obj_curr_5dof = obj_curr_traj.stack_fields(
+          ['x', 'y', 'length', 'width', 'yaw']
       )
-      _wm_checks.assert_shape(
-          traj.xyz, prefix_shape + (num_obj, self.max_lookahead, 3)
+      # collision[..., i, j, t] represents if obj i collides with obj j at time t.
+      collision_pairwise = geometry.compute_pairwise_overlaps_two_sets(
+          traj_5dof, obj_curr_5dof
+      )
+      self_mask = jnp.expand_dims(
+          jnp.eye(num_obj, dtype=jnp.bool_)[..., jnp.newaxis],
+          axis=np.arange(len(prefix_shape)),
+      )
+      collision_valid = (
+          traj.valid[..., jnp.newaxis, :]
+          & obj_curr_traj.valid[..., jnp.newaxis, :, :]
+          & ~self_mask
       )
 
+      # (..., num_objects, num_objects, max_lookahead).
+      collision_pairwise = jnp.where(collision_valid, collision_pairwise, False)
 
-    if self.additional_headway_points > 0:
-      traj = _add_headway_waypoints(
-          traj,
-          distance=self.additional_lookahead_distance,
-          num_points=self.additional_headway_points,
+      # 3. Gets velocity and distance to leading obj without materializing
+      # f32[..., N, N, L] tiled speeds: gather colliding partners at the first
+      # colliding timestep per agent.
+      any_coll_t = jnp.any(collision_pairwise, axis=-2)
+      has_coll = jnp.any(any_coll_t, axis=-1)
+      k_min = jnp.argmax(any_coll_t, axis=-1).astype(jnp.int32)
+      coll_at_kmin = jnp.take_along_axis(
+          collision_pairwise,
+          k_min[..., jnp.newaxis, jnp.newaxis],
+          axis=-1,
+      )[..., 0]
+      cand_vel = jnp.where(
+          coll_at_kmin & obj_curr_traj.valid[..., jnp.newaxis, :, 0],
+          obj_curr_traj.speed[..., jnp.newaxis, :, 0],
+          jnp.inf,
+      )
+      lead_vel_raw = jnp.min(cand_vel, axis=-1)
+      lead_vel = jnp.where(
+          has_coll & jnp.isfinite(lead_vel_raw),
+          lead_vel_raw,
+          _DEFAULT_LEAD_VELOCITY,
       )
 
-    # 2. Computes collision indicator as (..., num_objects, num_objects,
-    # max_lookahead) between traj (..., num_objects, max_lookahead) and
-    # obj_curr_traj (..., num_objects, 1) using O(N*L + N) precomputed SAT.
-    traj_5dof = traj.stack_fields(['x', 'y', 'length', 'width', 'yaw'])
-    obj_curr_5dof = obj_curr_traj.stack_fields(
-        ['x', 'y', 'length', 'width', 'yaw']
-    )
-    # collision[..., i, j, t] represents if obj i collides with obj j at time t.
-    collision_pairwise = geometry.compute_pairwise_overlaps_two_sets(
-        traj_5dof, obj_curr_5dof
-    )
-    self_mask = jnp.expand_dims(
-        jnp.eye(num_obj, dtype=jnp.bool_)[..., jnp.newaxis],
-        axis=np.arange(len(prefix_shape)),
-    )
-    collision_valid = (
-        traj.valid[..., jnp.newaxis, :]
-        & obj_curr_traj.valid[..., jnp.newaxis, :, :]
-        & ~self_mask
-    )
-
-    # (..., num_objects, num_objects, max_lookahead).
-    collision_pairwise = jnp.where(collision_valid, collision_pairwise, False)
-
-    # 3. Gets velocity and distance to leading obj (defined as the one with
-    # collision).
-    # (..., num_objects, 1) -> (..., num_objects, num_objects, max_lookahead).
-    obj_speed_tiled = jnp.broadcast_to(
-        jnp.expand_dims(obj_curr_traj.speed, axis=-3), collision_pairwise.shape
-    )
-    lead_vel = self._compute_lead_velocity(
-        obj_speed_tiled,
-        collision_pairwise,
-        obj_curr_traj.valid[..., jnp.newaxis, :, :],
-    )
-
-    # agent_future Shape: (..., num_objects, max_lookahead, 3).
-    # collision_indicator: (..., num_objects, max_lookahead).
-    lead_dist = self._compute_lead_distance(
-        agent_future=traj.xyz,
-        collision_indicator=collision_pairwise.any(axis=-2),
-        current_position=obj_curr_traj.xyz,
-        agent_future_valid=traj.valid,
-    )
+      lead_dist = self._compute_lead_distance(
+          agent_future=traj.xyz,
+          collision_indicator=any_coll_t,
+          current_position=obj_curr_traj.xyz,
+          agent_future_valid=traj.valid,
+      )
 
     # 4. Compute accel according to IDM formula.
     s_star = self.min_spacing_s0 + jnp.maximum(

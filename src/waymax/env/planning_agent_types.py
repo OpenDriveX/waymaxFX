@@ -160,11 +160,28 @@ def _initialized_overlap(log_trajectory: datatypes.Trajectory) -> jax.Array:
   Returns:
     A [..., objects] boolean tensor of overlap masks.
   """
-  trajectory = datatypes.dynamic_index(
-      log_trajectory, 0, axis=-1, keepdims=False
+  x = log_trajectory.x[..., 0]
+  y = log_trajectory.y[..., 0]
+  hl = 0.5 * jnp.abs(log_trajectory.length[..., 0])
+  hw = 0.5 * jnp.abs(log_trajectory.width[..., 0])
+  yaw = log_trajectory.yaw[..., 0]
+  c = jnp.cos(yaw)
+  s = jnp.sin(yaw)
+  overlaps = geometry._sat_overlap_from_precomputed(
+      x[..., :, jnp.newaxis],
+      y[..., :, jnp.newaxis],
+      hl[..., :, jnp.newaxis],
+      hw[..., :, jnp.newaxis],
+      c[..., :, jnp.newaxis],
+      s[..., :, jnp.newaxis],
+      x[..., jnp.newaxis, :],
+      y[..., jnp.newaxis, :],
+      hl[..., jnp.newaxis, :],
+      hw[..., jnp.newaxis, :],
+      c[..., jnp.newaxis, :],
+      s[..., jnp.newaxis, :],
   )
-  # Shape: (..., num_objects, num_objects).
-  traj_5dof = trajectory.stack_fields(['x', 'y', 'length', 'width', 'yaw'])
-  pairwise_overlaps = geometry.compute_pairwise_overlaps(traj_5dof)
+  self_mask = jnp.eye(log_trajectory.num_objects, dtype=jnp.bool_)
+  pairwise_overlaps = jnp.where(self_mask, False, overlaps)
   # Shape: (..., num_objects).
   return jnp.any(pairwise_overlaps, axis=-1)

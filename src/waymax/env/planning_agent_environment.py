@@ -449,27 +449,30 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
 
     planning_agent_controlled = state.object_metadata.is_sdc
 
+    # Compute planning-agent dynamics ONLY on the 1 SDC, then broadcast to
+    # (..., num_objects, 1) for masked merge (avoids 127x redundant updates
+    # whether reactive sim agents are active or not).
+    cur_traj = state.current_sim_trajectory
+    sdc_cur_traj = datatypes.select_by_onehot(
+        cur_traj, planning_agent_controlled, keepdims=True
+    )
+    sdc_action = datatypes.Action(
+        data=action.data[..., jnp.newaxis, :],
+        valid=action.valid[..., jnp.newaxis, :],
+    )
+    sdc_update = self._planning_agent_dynamics.wrapped_dynamics.compute_update(
+        sdc_action, sdc_cur_traj
+    )
+    bcast_shape = cur_traj.shape
+    planning_agent_action = jax.tree.map(
+        lambda x: jnp.broadcast_to(x, bcast_shape), sdc_update
+    ).as_action()
+
     # Fast path when no reactive sim agents are present:
-    # skip O(N^2) _initialized_overlap and compute dynamics ONLY on the 1 SDC.
+    # skip O(N^2) _initialized_overlap completely.
     if not self._sim_agent_actors:
-      cur_traj = state.current_sim_trajectory
-      sdc_cur_traj = datatypes.select_by_onehot(
-          cur_traj, planning_agent_controlled, keepdims=True
-      )
-      sdc_action = datatypes.Action(
-          data=action.data[..., jnp.newaxis, :],
-          valid=action.valid[..., jnp.newaxis, :],
-      )
-      sdc_update = self._planning_agent_dynamics.wrapped_dynamics.compute_update(
-          sdc_action, sdc_cur_traj
-      )
-      # Broadcast single-SDC update cleanly to (..., num_objects, 1) for masked merge.
-      bcast_shape = cur_traj.shape
-      traj_update = jax.tree.map(
-          lambda x: jnp.broadcast_to(x, bcast_shape), sdc_update
-      )
       new_traj = self._state_dynamics.forward(  # pytype: disable=wrong-arg-types
-          action=traj_update.as_action(),
+          action=planning_agent_action,
           trajectory=state.sim_trajectory,
           reference_trajectory=state.log_trajectory,
           is_controlled=planning_agent_controlled,
@@ -481,10 +484,6 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
           timestep=state.timestep + 1,
           sim_agent_actor_states=[],
       )
-
-    planning_agent_action = self._planning_agent_dynamics.compute_update(
-        action, state.current_sim_trajectory
-    ).as_action()
 
     merged_action = planning_agent_action
     merged_controlled = planning_agent_controlled
