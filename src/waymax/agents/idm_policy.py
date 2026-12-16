@@ -127,16 +127,13 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
     )
     log_waypoints.validate()
     obj_curr_traj.validate()
-    # Fast exact analytic O(N^2) headway SAT for lookahead_from_current_position=True:
-    # all L = M + 1 headway boxes share identical (length, width, yaw) along the
-    # straight ray (x_i + s_k cos(yaw_i), y_i + s_k sin(yaw_i)), so each of the
-    # 4 SAT inequalities defines a 1D interval in s. Intersecting the intervals
-    # yields at most 2 discrete candidate indices (k0, k1) per (i, j) pair,
-    # verified by exact SAT — eliminating 4D (..., N, N, L) allocations.
-    if (
-        self.lookahead_from_current_position
-        and self.additional_lookahead_distance >= 0.0
-    ):
+    # Fast exact O(N^2)-work, O(N)-memory headway SAT for
+    # lookahead_from_current_position=True: precomputes the 4 SAT half-extent
+    # thresholds once per (i, j) pair and checks every discrete step k = 0..M
+    # using the exact upstream FP32 center (c * s_k + x, s * s_k + y), reducing
+    # directly over j via an associative (k_min_dist, k_min_vel, best_vel)
+    # monoid without materializing any 4D (..., N, N, L) or (..., N, N) temps.
+    if self.lookahead_from_current_position:
       x = obj_curr_traj.x[..., 0]
       y = obj_curr_traj.y[..., 0]
       hl = 0.5 * jnp.abs(obj_curr_traj.length[..., 0])
@@ -150,6 +147,7 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
       num_pts = max(0, int(self.additional_headway_points))
       dist = float(self.additional_lookahead_distance)
       spacings = jnp.linspace(0.0, dist, num=num_pts + 1, endpoint=True)
+      inf_k = jnp.int32(num_pts + 1)
 
       xa = x[..., :, jnp.newaxis]
       ya = y[..., :, jnp.newaxis]
@@ -164,77 +162,125 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
       cb = c_yaw[..., jnp.newaxis, :]
       sb = s_yaw[..., jnp.newaxis, :]
 
+      r_cc = jnp.abs(ca * cb + sa * sb)
+      r_cs = jnp.abs(ca * sb - sa * cb)
+      ra1 = hla + hlb * r_cc + hwb * r_cs
+      ra2 = hwa + hlb * r_cs + hwb * r_cc
+      rb1 = hlb + hla * r_cc + hwa * r_cs
+      rb2 = hwb + hla * r_cs + hwa * r_cc
+
       self_mask = jnp.eye(num_obj, dtype=jnp.bool_)
       pair_valid = (
-          valid[..., :, jnp.newaxis] & valid[..., jnp.newaxis, :] & ~self_mask
+          valid[..., :, jnp.newaxis]
+          & valid[..., jnp.newaxis, :]
+          & ~self_mask
+          & (hla > 0.0)
+          & (hwa > 0.0)
+          & (hlb > 0.0)
+          & (hwb > 0.0)
       )
+      sp_b = jnp.broadcast_to(speed[..., jnp.newaxis, :], pair_valid.shape)
 
-      if num_pts > 0 and dist > 0.0:
-        dx0 = xb - xa
-        dy0 = yb - ya
-        alpha = ca * cb + sa * sb
-        beta = -ca * sb + sa * cb
-        r_cc = jnp.abs(alpha)
-        r_cs = jnp.abs(beta)
-
-        ra1 = hla + hlb * r_cc + hwb * r_cs
-        rb1 = hlb + hla * r_cc + hwa * r_cs
-        rb2 = hwb + hla * r_cs + hwa * r_cc
-
-        pa1_0 = dx0 * ca + dy0 * sa
-        pb1_0 = dx0 * cb + dy0 * sb
-        pb2_0 = -dx0 * sb + dy0 * cb
-
-        lo = jnp.maximum(0.0, pa1_0 - ra1)
-
-        nz_a = alpha != 0.0
-        safe_a = jnp.where(nz_a, alpha, 1.0)
-        u1 = (pb1_0 - rb1) / safe_a
-        u2 = (pb1_0 + rb1) / safe_a
-        lo = jnp.maximum(lo, jnp.where(nz_a, jnp.minimum(u1, u2), -jnp.inf))
-
-        nz_b = beta != 0.0
-        safe_b = jnp.where(nz_b, beta, 1.0)
-        v1 = (pb2_0 - rb2) / safe_b
-        v2 = (pb2_0 + rb2) / safe_b
-        lo = jnp.maximum(lo, jnp.where(nz_b, jnp.minimum(v1, v2), -jnp.inf))
-
-        step = dist / num_pts
-        k0 = jnp.clip(jnp.floor(lo / step).astype(jnp.int32), 0, num_pts)
-        k1 = jnp.clip(k0 + 1, 0, num_pts)
-
-        def _sat_at(k_idx: jax.Array) -> jax.Array:
-          sk_p = spacings[k_idx]
-          xk = jnp.where(k_idx == 0, xa, ca * sk_p + xa)
-          yk = jnp.where(k_idx == 0, ya, sa * sk_p + ya)
-          return geometry._sat_overlap_from_precomputed(
-              xk, yk, hla, hwa, ca, sa, xb, yb, hlb, hwb, cb, sb
+      if num_pts <= 32:
+        k_first = jnp.full(pair_valid.shape, inf_k, dtype=jnp.int32)
+        for k in range(num_pts + 1):
+          if k == 0:
+            xk = xa
+            yk = ya
+          else:
+            sk_k = spacings[k]
+            xk = ca * sk_k + xa
+            yk = sa * sk_k + ya
+          dx = xb - xk
+          dy = yb - yk
+          ov = (
+              pair_valid
+              & (jnp.abs(dx * ca + dy * sa) < ra1)
+              & (jnp.abs(-dx * sa + dy * ca) < ra2)
+              & (jnp.abs(dx * cb + dy * sb) < rb1)
+              & (jnp.abs(-dx * sb + dy * cb) < rb2)
           )
+          k_first = jnp.where((k_first == inf_k) & ov, jnp.int32(k), k_first)
 
-        ov0 = pair_valid & _sat_at(k0)
-        ov1 = pair_valid & _sat_at(k1)
-        inf_k = jnp.int32(num_pts + 1)
-        k_first = jnp.where(ov0, k0, jnp.where(ov1, k1, inf_k))
-      else:
-        ov0 = pair_valid & geometry._sat_overlap_from_precomputed(
-            xa, ya, hla, hwa, ca, sa, xb, yb, hlb, hwb, cb, sb
+        # Single associative reduction over partner axis j computing both:
+        #   - k_min_dist: earliest colliding step across all valid partners
+        #   - (k_min_vel, lv_raw): earliest step with finite-speed collision and
+        #     the minimum finite partner speed at that step (matches upstream
+        #     _compute_lead_velocity even when an earlier partner has +inf speed).
+        sp_fin = jnp.isfinite(sp_b)
+        k_vel = jnp.where(sp_fin, k_first, inf_k)
+        v_cand = jnp.where(sp_fin & (k_first < inf_k), sp_b, jnp.inf)
+
+        def _combine_lead(a, b):
+          kd_a, kv_a, v_a = a
+          kd_b, kv_b, v_b = b
+          kd = jax.lax.min(kd_a, kd_b)
+          kv = jax.lax.min(kv_a, kv_b)
+          v = jnp.where(
+              kv_a < kv_b,
+              v_a,
+              jnp.where(kv_b < kv_a, v_b, jax.lax.min(v_a, v_b)),
+          )
+          return kd, kv, v
+
+        k_min_dist, k_min_vel, lead_vel_raw = jax.lax.reduce(
+            (k_first, k_vel, v_cand),
+            (inf_k, inf_k, jnp.float32(jnp.inf)),
+            _combine_lead,
+            (x.ndim,),
         )
-        inf_k = jnp.int32(num_pts + 1)
-        k_first = jnp.where(ov0, jnp.int32(0), inf_k)
+        lead_vel = jnp.where(
+            (k_min_vel < inf_k) & jnp.isfinite(lead_vel_raw),
+            lead_vel_raw,
+            _DEFAULT_LEAD_VELOCITY,
+        )
+      else:
+        # Large-M fallback using lax.scan over k to keep compile times bounded
+        # while maintaining zero 4D allocations and exact FP32 SAT parity.
+        init_k = jnp.full(x.shape, inf_k, dtype=jnp.int32)
+        init_v = jnp.full(x.shape, jnp.inf, dtype=jnp.float32)
 
-      k_min = jnp.min(k_first, axis=-1)
-      has_coll = k_min < inf_k
-      is_first = (k_first == k_min[..., jnp.newaxis]) & has_coll[
-          ..., jnp.newaxis
-      ]
-      lead_vel_raw = jnp.min(
-          jnp.where(is_first, speed[..., jnp.newaxis, :], jnp.inf), axis=-1
-      )
-      lead_vel = jnp.where(
-          jnp.isfinite(lead_vel_raw), lead_vel_raw, _DEFAULT_LEAD_VELOCITY
-      )
+        def _scan_k(carry, ks):
+          best_k, best_v = carry
+          k_idx, sk_k = ks
+          xk = jnp.where(k_idx == 0, xa, ca * sk_k + xa)
+          yk = jnp.where(k_idx == 0, ya, sa * sk_k + ya)
+          dx = xb - xk
+          dy = yb - yk
+          ov = (
+              pair_valid
+              & (jnp.abs(dx * ca + dy * sa) < ra1)
+              & (jnp.abs(-dx * sa + dy * ca) < ra2)
+              & (jnp.abs(dx * cb + dy * sb) < rb1)
+              & (jnp.abs(-dx * sb + dy * cb) < rb2)
+          )
+          vel_k = jnp.where(ov, sp_b, jnp.inf)
+          any_k, min_v_k = jax.lax.reduce(
+              (ov, vel_k),
+              (jnp.bool_(False), jnp.float32(jnp.inf)),
+              lambda a, b: (
+                  jax.lax.bitwise_or(a[0], b[0]),
+                  jax.lax.min(a[1], b[1]),
+              ),
+              (x.ndim,),
+          )
+          best_k = jnp.where((best_k == inf_k) & any_k, k_idx, best_k)
+          best_v = jnp.where(
+              (~jnp.isfinite(best_v)) & jnp.isfinite(min_v_k), min_v_k, best_v
+          )
+          return (best_k, best_v), None
 
-      k_safe = jnp.minimum(k_min, jnp.int32(num_pts))
+        (k_min_dist, lead_vel_raw), _ = jax.lax.scan(
+            _scan_k,
+            (init_k, init_v),
+            (jnp.arange(num_pts + 1, dtype=jnp.int32), spacings),
+        )
+        lead_vel = jnp.where(
+            jnp.isfinite(lead_vel_raw), lead_vel_raw, _DEFAULT_LEAD_VELOCITY
+        )
+
+      has_coll = k_min_dist < inf_k
+      k_safe = jnp.minimum(k_min_dist, jnp.int32(num_pts))
       sk = spacings[k_safe]
       fx = jnp.where(k_safe == 0, x, c_yaw * sk + x)
       fy = jnp.where(k_safe == 0, y, s_yaw * sk + y)
@@ -245,18 +291,12 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
       )
     else:
       # 1. Find the closest waypoint and slice the future from that waypoint.
-      if self.lookahead_from_current_position:
-        traj = _find_reference_traj_from_log_traj(
-            cur_position, obj_curr_traj, 1
-        )
-        _wm_checks.assert_shape(traj.xyz, prefix_shape + (num_obj, 1, 3))
-      else:
-        traj = _find_reference_traj_from_log_traj(
-            cur_position, log_waypoints, self.max_lookahead
-        )
-        _wm_checks.assert_shape(
-            traj.xyz, prefix_shape + (num_obj, self.max_lookahead, 3)
-        )
+      traj = _find_reference_traj_from_log_traj(
+          cur_position, log_waypoints, self.max_lookahead
+      )
+      _wm_checks.assert_shape(
+          traj.xyz, prefix_shape + (num_obj, self.max_lookahead, 3)
+      )
 
       if self.additional_headway_points > 0:
         traj = _add_headway_waypoints(
@@ -291,23 +331,29 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
 
       # 3. Gets velocity and distance to leading obj without materializing
       # f32[..., N, N, L] tiled speeds: gather colliding partners at the first
-      # colliding timestep per agent.
+      # timestep with a finite-speed valid collision (matching upstream
+      # _compute_lead_velocity even if an earlier collision has +inf speed).
       any_coll_t = jnp.any(collision_pairwise, axis=-2)
-      has_coll = jnp.any(any_coll_t, axis=-1)
-      k_min = jnp.argmax(any_coll_t, axis=-1).astype(jnp.int32)
-      coll_at_kmin = jnp.take_along_axis(
-          collision_pairwise,
-          k_min[..., jnp.newaxis, jnp.newaxis],
+      sp_valid_fin = obj_curr_traj.valid[..., jnp.newaxis, :, 0] & jnp.isfinite(
+          obj_curr_traj.speed[..., jnp.newaxis, :, 0]
+      )
+      coll_fin = collision_pairwise & sp_valid_fin[..., jnp.newaxis]
+      any_coll_fin_t = jnp.any(coll_fin, axis=-2)
+      has_coll_fin = jnp.any(any_coll_fin_t, axis=-1)
+      k_min_vel = jnp.argmax(any_coll_fin_t, axis=-1).astype(jnp.int32)
+      coll_at_kmin_vel = jnp.take_along_axis(
+          coll_fin,
+          k_min_vel[..., jnp.newaxis, jnp.newaxis],
           axis=-1,
       )[..., 0]
       cand_vel = jnp.where(
-          coll_at_kmin & obj_curr_traj.valid[..., jnp.newaxis, :, 0],
+          coll_at_kmin_vel,
           obj_curr_traj.speed[..., jnp.newaxis, :, 0],
           jnp.inf,
       )
       lead_vel_raw = jnp.min(cand_vel, axis=-1)
       lead_vel = jnp.where(
-          has_coll & jnp.isfinite(lead_vel_raw),
+          has_coll_fin & jnp.isfinite(lead_vel_raw),
           lead_vel_raw,
           _DEFAULT_LEAD_VELOCITY,
       )
