@@ -167,11 +167,42 @@ class BaseEnvironment(abstract_environment.AbstractEnvironment):
     Returns:
       An array of rewards of shape (..., num_objects).
     """
+    return self.reward_from_metrics(state, action, raw_metrics=None)
+
+  @jax.named_scope('BaseEnvironment.reward_from_metrics')
+  def reward_from_metrics(
+      self,
+      state: datatypes.SimulatorState,
+      action: datatypes.Action,
+      raw_metrics: types.Metrics | None = None,
+  ) -> jax.Array:
+    """Computes multi-agent reward, reusing precomputed metrics when given."""
     with _mode.precision_mode(_mode.get_precision_mode(self.config.precision_mode)):
       if self.config.compute_reward:
         agent_mask = datatypes.get_control_mask(
             state.object_metadata, self.config.controlled_object
         )
+        if (
+            raw_metrics is not None
+            and isinstance(
+                self._reward_function, rewards.LinearCombinationReward
+            )
+        ):
+          reward_cfg = self._reward_function._config.rewards
+          metric_vals: dict[str, metrics.MetricResult] = {}
+          missing: list[str] = []
+          for name in reward_cfg:
+            if name in raw_metrics:
+              metric_vals[name] = raw_metrics[name]
+            else:
+              missing.append(name)
+          if missing:
+            sub_cfg = _config.MetricsConfig(metrics_to_run=tuple(missing))
+            metric_vals.update(metrics.run_metrics(state, sub_cfg))
+          reward = jnp.zeros_like(agent_mask)
+          for name, weight in reward_cfg.items():
+            reward = reward + (metric_vals[name].masked_value() * agent_mask) * weight
+          return reward
         return self._reward_function.compute(state, action, agent_mask)
       reward_spec = _multi_agent_reward_spec(self.config)
       return jnp.zeros(state.shape + reward_spec.shape, dtype=reward_spec.dtype)

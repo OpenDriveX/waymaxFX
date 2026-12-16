@@ -23,6 +23,7 @@ from jax import numpy as jnp
 from waymax import datatypes
 from waymax import mode as _mode
 from waymax.metrics import abstract_metric
+from waymax.metrics import route as _route_metrics
 from waymax.utils import geometry
 
 # Maximum queries per chunk in multi-agent offroad distance calculation.
@@ -30,6 +31,61 @@ from waymax.utils import geometry
 # materializing (Q, P, 3) intermediates; 512 handles standard 128-agent (4-corner)
 # WOMD scenes in a single fused launch while bounding VRAM for larger query sets.
 _QUERY_TILE_SIZE = 512
+
+# Active road-edge span window size. Real WOMD scenes store ~1.2k-6.4k valid
+# road-edge points contiguously inside 30,000 roadgraph points; when the full
+# active span (including one preceding index for algo_exact prior-tangent
+# parity) fits within _ROAD_EDGE_WINDOW_SIZE - 1, scanning only the active
+# window produces exact results while cutting FLOPs and bandwidth by ~3.7x.
+_ROAD_EDGE_WINDOW_SIZE = 8192
+
+
+def _edge_window_1d(edge_mask: jax.Array) -> tuple[jax.Array, jax.Array]:
+  """Active road-edge span window ``(can_win, start)`` for 1D ``(P,)`` mask."""
+  num_pts = edge_mask.shape[0]
+  has_edge = jnp.any(edge_mask)
+  first_edge = jnp.argmax(edge_mask).astype(jnp.int32)
+  last_edge = (num_pts - 1) - jnp.argmax(edge_mask[::-1]).astype(jnp.int32)
+  pad_first = jnp.maximum(first_edge - 1, 0)
+  span_len = jnp.where(has_edge, last_edge - pad_first + 1, jnp.int32(0))
+  # Require span_len <= W - 1 so every valid road-edge vertex k < P - 1 lies
+  # strictly inside [start, start + W - 1); only k = P - 1 can sit at index W - 1,
+  # where the O(Q) last-vertex check handles isolated P - 1 identically.
+  can_win = span_len <= (_ROAD_EDGE_WINDOW_SIZE - 1)
+  start = jnp.where(
+      has_edge,
+      jnp.minimum(pad_first, num_pts - _ROAD_EDGE_WINDOW_SIZE),
+      jnp.int32(0),
+  )
+  return can_win, start
+
+
+def _edge_window_batched(edge_mask: jax.Array) -> tuple[jax.Array, jax.Array]:
+  """Active road-edge span window ``(can_win, start)`` for ``(B, P)`` mask."""
+  num_pts = edge_mask.shape[1]
+  has_edge = jnp.any(edge_mask, axis=-1)
+  first_edge = jnp.argmax(edge_mask, axis=-1).astype(jnp.int32)
+  last_edge = (num_pts - 1) - jnp.argmax(edge_mask[:, ::-1], axis=-1).astype(
+      jnp.int32
+  )
+  pad_first = jnp.maximum(first_edge - 1, 0)
+  span_len = jnp.where(has_edge, last_edge - pad_first + 1, jnp.int32(0))
+  can_win = jnp.max(span_len) <= (_ROAD_EDGE_WINDOW_SIZE - 1)
+  start = jnp.where(
+      has_edge,
+      jnp.minimum(pad_first, num_pts - _ROAD_EDGE_WINDOW_SIZE),
+      jnp.int32(0),
+  )
+  return can_win, start
+
+
+def _slice_win_batched(start: jax.Array, arr: jax.Array) -> jax.Array:
+  """Slices ``(B, _ROAD_EDGE_WINDOW_SIZE)`` windows starting at ``start``."""
+  return jax.vmap(
+      lambda a, s: jax.lax.dynamic_slice_in_dim(
+          a, s, _ROAD_EDGE_WINDOW_SIZE, axis=0
+      )
+  )(arr, start)
 
 
 class WrongWayMetric(abstract_metric.AbstractMetric):
@@ -52,27 +108,10 @@ class WrongWayMetric(abstract_metric.AbstractMetric):
     sdc_y = datatypes.select_by_onehot(cur_y, is_sdc, keepdims=False)
 
     sdc_paths = simulator_state.sdc_paths
-    if _mode.is_math_exact():
-      # Continuous point-to-polyline distance across all valid SDC paths.
-      num_paths = sdc_paths.num_paths
-      qx = jnp.broadcast_to(sdc_x[..., jnp.newaxis], sdc_x.shape + (num_paths,))
-      qy = jnp.broadcast_to(sdc_y[..., jnp.newaxis], sdc_y.shape + (num_paths,))
-      min_sq_per_path, _, _, _ = geometry._project_point_to_polyline_xy(
-          qx, qy, sdc_paths.x, sdc_paths.y, sdc_paths.valid, sdc_paths.ids
-      )
-      return self._compute_from_min_sq(min_sq_per_path)
-
-    # Scalarized squared distance avoids stacking (..., num_paths, P, 2) and
-    # fuses directly into min before a single sqrt.
-    dx = sdc_x[..., jnp.newaxis, jnp.newaxis] - sdc_paths.x
-    dy = sdc_y[..., jnp.newaxis, jnp.newaxis] - sdc_paths.y
-    sq_dist_raw = dx * dx + dy * dy
-    sq_dist = jnp.where(sdc_paths.valid, sq_dist_raw, jnp.inf)
-    min_sq_dist = jnp.min(sq_dist, axis=(-1, -2))
-    min_dist = jnp.sqrt(min_sq_dist)
-    valid = jnp.isfinite(min_dist)
-    value = jnp.where((min_dist < self.WRONG_WAY_THRES) | ~valid, 0.0, min_dist)
-    return abstract_metric.MetricResult.create_and_validate(value, valid)
+    min_sq_per_path = _route_metrics._compute_sdc_paths_min_sq(
+        sdc_x, sdc_y, sdc_paths
+    )
+    return self._compute_from_min_sq(min_sq_per_path)
 
   def _compute_from_min_sq(
       self, min_sq_per_path: jax.Array
@@ -169,13 +208,9 @@ def is_offroad(
           qx, qy, qz, p0x, p0y, p0z, edge_mask, dir_x, dir_y, ids, 2.0
       )
     else:
-      distances = jax.vmap(
-          lambda x, y, z, px, py, pz, em, dx_, dy_, id_: (
-              _signed_dist_block_algo_exact(
-                  x, y, z, px, py, pz, em, dx_, dy_, id_, 2.0
-              )
-          )
-      )(qx, qy, qz, p0x, p0y, p0z, edge_mask, dir_x, dir_y, ids)
+      distances = _signed_dist_batched_algo_exact(
+          qx, qy, qz, p0x, p0y, p0z, edge_mask, dir_x, dir_y, ids, 2.0
+      )
     distances = distances.reshape(*shape_prefix, num_agents, num_points)
     return jnp.any(distances > 0.0, axis=-1)
 
@@ -193,6 +228,24 @@ def is_offroad(
   return jnp.any(distances > 0.0, axis=-1)
 
 
+def _argmin_algo_1d(
+    qx: jax.Array,
+    qy: jax.Array,
+    qz: jax.Array,
+    p0x: jax.Array,
+    p0y: jax.Array,
+    p0z: jax.Array,
+    edge_mask: jax.Array,
+    z_stretch: float,
+) -> jax.Array:
+  dx = p0x[jnp.newaxis, :] - qx[:, jnp.newaxis]
+  dy = p0y[jnp.newaxis, :] - qy[:, jnp.newaxis]
+  dz = (p0z[jnp.newaxis, :] - qz[:, jnp.newaxis]) * z_stretch
+  sq_dist = dx * dx + dy * dy + dz * dz
+  sq_dist = jnp.where(edge_mask[jnp.newaxis, :], sq_dist, jnp.inf)
+  return jnp.argmin(sq_dist, axis=-1).astype(jnp.int32)
+
+
 def _signed_dist_block_algo_exact(
     qx: jax.Array,
     qy: jax.Array,
@@ -207,13 +260,26 @@ def _signed_dist_block_algo_exact(
     z_stretch: float,
 ) -> jax.Array:
   """Exact upstream signed distance for a block of query points ``(Q,)``."""
-  dx = p0x[jnp.newaxis, :] - qx[:, jnp.newaxis]
-  dy = p0y[jnp.newaxis, :] - qy[:, jnp.newaxis]
-  dz = (p0z[jnp.newaxis, :] - qz[:, jnp.newaxis]) * z_stretch
-  sq_dist = dx * dx + dy * dy + dz * dz
-  sq_dist = jnp.where(edge_mask[jnp.newaxis, :], sq_dist, jnp.inf)
+  if qx.shape[0] > 16 and p0x.shape[0] > _ROAD_EDGE_WINDOW_SIZE:
+    can_win, start = _edge_window_1d(edge_mask)
 
-  nearest_indices = jnp.argmin(sq_dist, axis=-1)
+    def _win():
+      wx = jax.lax.dynamic_slice_in_dim(p0x, start, _ROAD_EDGE_WINDOW_SIZE, 0)
+      wy = jax.lax.dynamic_slice_in_dim(p0y, start, _ROAD_EDGE_WINDOW_SIZE, 0)
+      wz = jax.lax.dynamic_slice_in_dim(p0z, start, _ROAD_EDGE_WINDOW_SIZE, 0)
+      wem = jax.lax.dynamic_slice_in_dim(
+          edge_mask, start, _ROAD_EDGE_WINDOW_SIZE, 0
+      )
+      return _argmin_algo_1d(qx, qy, qz, wx, wy, wz, wem, z_stretch) + start
+
+    def _full():
+      return _argmin_algo_1d(qx, qy, qz, p0x, p0y, p0z, edge_mask, z_stretch)
+
+    nearest_indices = jax.lax.cond(can_win, _win, _full)
+  else:
+    nearest_indices = _argmin_algo_1d(
+        qx, qy, qz, p0x, p0y, p0z, edge_mask, z_stretch
+    )
   prior_indices = jnp.maximum(0, nearest_indices - 1)
 
   nearest_x = p0x[nearest_indices]
@@ -228,6 +294,76 @@ def _signed_dist_block_algo_exact(
   cross_product = to_edge_x * nearest_vy - to_edge_y * nearest_vx
   cross_product_prior = to_edge_x * prior_vy - to_edge_y * prior_vx
   prior_same = ids[nearest_indices] == ids[prior_indices]
+  offroad_sign = jnp.sign(
+      jnp.where(
+          prior_same & (cross_product_prior < cross_product),
+          cross_product_prior,
+          cross_product,
+      )
+  )
+  dist_x = nearest_x - qx
+  dist_y = nearest_y - qy
+  return jnp.sqrt(dist_x * dist_x + dist_y * dist_y) * offroad_sign
+
+
+def _signed_dist_batched_algo_exact(
+    qx: jax.Array,
+    qy: jax.Array,
+    qz: jax.Array,
+    p0x: jax.Array,
+    p0y: jax.Array,
+    p0z: jax.Array,
+    edge_mask: jax.Array,
+    dir_x: jax.Array,
+    dir_y: jax.Array,
+    ids: jax.Array,
+    z_stretch: float,
+) -> jax.Array:
+  """Batch-native exact upstream signed distance ``(B, Q)``."""
+  batch_size, num_q = qx.shape
+  num_pts = p0x.shape[1]
+
+  def _argmin_batch(px, py, pz, em):
+    return jax.vmap(
+        lambda x, y, z, a, b, c, e: _argmin_algo_1d(
+            x, y, z, a, b, c, e, z_stretch
+        )
+    )(qx, qy, qz, px, py, pz, em)
+
+  if num_q > 16 and num_pts > _ROAD_EDGE_WINDOW_SIZE:
+    can_win, start = _edge_window_batched(edge_mask)
+
+    def _win():
+      return (
+          _argmin_batch(
+              _slice_win_batched(start, p0x),
+              _slice_win_batched(start, p0y),
+              _slice_win_batched(start, p0z),
+              _slice_win_batched(start, edge_mask),
+          )
+          + start[:, jnp.newaxis]
+      )
+
+    nearest_indices = jax.lax.cond(
+        can_win, _win, lambda: _argmin_batch(p0x, p0y, p0z, edge_mask)
+    )
+  else:
+    nearest_indices = _argmin_batch(p0x, p0y, p0z, edge_mask)
+
+  b_idx = jnp.arange(batch_size)[:, jnp.newaxis]
+  prior_indices = jnp.maximum(0, nearest_indices - 1)
+  nearest_x = p0x[b_idx, nearest_indices]
+  nearest_y = p0y[b_idx, nearest_indices]
+  nearest_vx = dir_x[b_idx, nearest_indices]
+  nearest_vy = dir_y[b_idx, nearest_indices]
+  prior_vx = dir_x[b_idx, prior_indices]
+  prior_vy = dir_y[b_idx, prior_indices]
+  to_edge_x = qx - nearest_x
+  to_edge_y = qy - nearest_y
+
+  cross_product = to_edge_x * nearest_vy - to_edge_y * nearest_vx
+  cross_product_prior = to_edge_x * prior_vy - to_edge_y * prior_vx
+  prior_same = ids[b_idx, nearest_indices] == ids[b_idx, prior_indices]
   offroad_sign = jnp.sign(
       jnp.where(
           prior_same & (cross_product_prior < cross_product),
@@ -388,29 +524,18 @@ def _resolve_ring_wraps_large_q(
   )
 
 
-def _signed_dist_block_math_exact(
+def _argmin_math_1d(
     qx: jax.Array,
     qy: jax.Array,
-    qz_raw: jax.Array,
+    qz: jax.Array,
     p0x: jax.Array,
     p0y: jax.Array,
     p0z_raw: jax.Array,
     edge_mask: jax.Array,
-    dir_x: jax.Array,
-    dir_y: jax.Array,
     ids: jax.Array,
     z_stretch: float,
 ) -> jax.Array:
-  """Continuous point-to-road-edge-segment signed distance for ``(Q,)``."""
-  num_pts = p0x.shape[0]
-  if num_pts <= 1:
-    return _signed_dist_block_algo_exact(
-        qx, qy, qz_raw, p0x, p0y, p0z_raw, edge_mask, dir_x, dir_y, ids, z_stretch
-    )
-
-  # Zero-roll slice pass over the P-1 segments [p_k, p_{k+1}] plus isolated
-  # vertices at k < P-1, avoiding jnp.roll concatenate copies in XLA; the
-  # final vertex P-1 is checked in O(Q) directly after argmin.
+  """Fused segment/isolated-vertex squared-distance argmin for 1D ``(P,)``."""
   p0x_a = p0x[:-1]
   p0y_a = p0y[:-1]
   p0z_a = p0z_raw[:-1] * z_stretch
@@ -431,14 +556,22 @@ def _signed_dist_block_math_exact(
   inv_len_sq = jnp.where(
       seg_valid, 1.0 / jnp.where(seg_valid, seg_s_len_sq, 1.0), 0.0
   )
-
-  qz = qz_raw * z_stretch
+  # Prevent XLA from fusing 1D segment precomputation into the (Q, P-1) loop
+  # and recomputing it Q times when Q > 16.
+  if qx.shape[0] > 16:
+    p0z_a, sx, sy, sz, cand_valid, inv_len_sq = jax.lax.optimization_barrier(
+        (p0z_a, sx, sy, sz, cand_valid, inv_len_sq)
+    )
 
   rx = qx[:, jnp.newaxis] - p0x_a[jnp.newaxis, :]
   ry = qy[:, jnp.newaxis] - p0y_a[jnp.newaxis, :]
   rz = qz[:, jnp.newaxis] - p0z_a[jnp.newaxis, :]
   t = jnp.clip(
-      (rx * sx[jnp.newaxis, :] + ry * sy[jnp.newaxis, :] + rz * sz[jnp.newaxis, :])
+      (
+          rx * sx[jnp.newaxis, :]
+          + ry * sy[jnp.newaxis, :]
+          + rz * sz[jnp.newaxis, :]
+      )
       * inv_len_sq[jnp.newaxis, :],
       0.0,
       1.0,
@@ -449,8 +582,52 @@ def _signed_dist_block_math_exact(
   cand_sq_dist = jnp.where(
       cand_valid[jnp.newaxis, :], dx * dx + dy * dy + dz * dz, jnp.inf
   )
+  return jnp.argmin(cand_sq_dist, axis=-1).astype(jnp.int32)
 
-  best_idx = jnp.argmin(cand_sq_dist, axis=-1)  # (Q,)
+
+def _signed_dist_block_math_exact(
+    qx: jax.Array,
+    qy: jax.Array,
+    qz_raw: jax.Array,
+    p0x: jax.Array,
+    p0y: jax.Array,
+    p0z_raw: jax.Array,
+    edge_mask: jax.Array,
+    dir_x: jax.Array,
+    dir_y: jax.Array,
+    ids: jax.Array,
+    z_stretch: float,
+) -> jax.Array:
+  """Continuous point-to-road-edge-segment signed distance for ``(Q,)``."""
+  num_pts = p0x.shape[0]
+  if num_pts <= 1:
+    return _signed_dist_block_algo_exact(
+        qx, qy, qz_raw, p0x, p0y, p0z_raw, edge_mask, dir_x, dir_y, ids, z_stretch
+    )
+
+  qz = qz_raw * z_stretch
+  use_win = num_pts > _ROAD_EDGE_WINDOW_SIZE
+  if use_win:
+    can_win, start = _edge_window_1d(edge_mask)
+    wx = jax.lax.dynamic_slice_in_dim(p0x, start, _ROAD_EDGE_WINDOW_SIZE, 0)
+    wy = jax.lax.dynamic_slice_in_dim(p0y, start, _ROAD_EDGE_WINDOW_SIZE, 0)
+    wz = jax.lax.dynamic_slice_in_dim(p0z_raw, start, _ROAD_EDGE_WINDOW_SIZE, 0)
+    wem = jax.lax.dynamic_slice_in_dim(
+        edge_mask, start, _ROAD_EDGE_WINDOW_SIZE, 0
+    )
+    wids = jax.lax.dynamic_slice_in_dim(ids, start, _ROAD_EDGE_WINDOW_SIZE, 0)
+    best_idx = jax.lax.cond(
+        can_win,
+        lambda: _argmin_math_1d(qx, qy, qz, wx, wy, wz, wem, wids, z_stretch)
+        + start,
+        lambda: _argmin_math_1d(
+            qx, qy, qz, p0x, p0y, p0z_raw, edge_mask, ids, z_stretch
+        ),
+    )
+  else:
+    best_idx = _argmin_math_1d(
+        qx, qy, qz, p0x, p0y, p0z_raw, edge_mask, ids, z_stretch
+    )
 
   # Recompute winner segment vector, validity & inverse squared length in O(Q)
   # directly from original inputs so none of the (P-1,) arrays above escape.
@@ -546,7 +723,51 @@ def _signed_dist_block_math_exact(
   need_next_wrap = at_end_v & (~has_next_cont)
 
   if qx.shape[0] <= 16:
-    prev_seg, has_prev_raw, next_seg, has_next_raw = _resolve_ring_wraps_small_q(
+    _wrap_fn = _resolve_ring_wraps_small_q
+  else:
+    _wrap_fn = _resolve_ring_wraps_large_q
+
+  def _resolve_1d_wraps():
+    if use_win:
+      def _wrap_win():
+        best_w = jnp.clip(best_idx - start, 0, _ROAD_EDGE_WINDOW_SIZE - 1)
+        end_w = jnp.clip(end_v - start, 0, _ROAD_EDGE_WINDOW_SIZE - 1)
+        prev_cont_w = jnp.maximum(0, best_w - 1)
+        ps_w, hp, ns_w, hn = _wrap_fn(
+            wx,
+            wy,
+            wem,
+            wids,
+            best_w,
+            end_w,
+            prev_cont_w,
+            has_prev_cont,
+            has_next_cont,
+            need_prev_wrap,
+            need_next_wrap,
+        )
+        ps = jnp.where(hp & (~has_prev_cont), ps_w + start, prev_cont)
+        ns = jnp.where(hn & (~has_next_cont), ns_w + start, end_v)
+        return ps, hp, ns, hn
+
+      return jax.lax.cond(
+          can_win,
+          _wrap_win,
+          lambda: _wrap_fn(
+              p0x,
+              p0y,
+              edge_mask,
+              ids,
+              best_idx,
+              end_v,
+              prev_cont,
+              has_prev_cont,
+              has_next_cont,
+              need_prev_wrap,
+              need_next_wrap,
+          ),
+      )
+    return _wrap_fn(
         p0x,
         p0y,
         edge_mask,
@@ -559,22 +780,13 @@ def _signed_dist_block_math_exact(
         need_prev_wrap,
         need_next_wrap,
     )
+
+  if qx.shape[0] <= 16:
+    prev_seg, has_prev_raw, next_seg, has_next_raw = _resolve_1d_wraps()
   else:
     prev_seg, has_prev_raw, next_seg, has_next_raw = jax.lax.cond(
         jnp.any(need_prev_wrap | need_next_wrap),
-        lambda: _resolve_ring_wraps_large_q(
-            p0x,
-            p0y,
-            edge_mask,
-            ids,
-            best_idx,
-            end_v,
-            prev_cont,
-            has_prev_cont,
-            has_next_cont,
-            need_prev_wrap,
-            need_next_wrap,
-        ),
+        _resolve_1d_wraps,
         lambda: (prev_cont, has_prev_cont, end_v, has_next_cont),
     )
 
@@ -607,22 +819,19 @@ def _signed_dist_block_math_exact(
   return dist_2d * jnp.sign(signed_dot)
 
 
-def _signed_dist_batched_math_exact(
+def _argmin_math_batched(
     qx: jax.Array,
     qy: jax.Array,
-    qz_raw: jax.Array,
+    qz: jax.Array,
     p0x: jax.Array,
     p0y: jax.Array,
     p0z_raw: jax.Array,
     edge_mask: jax.Array,
-    dir_x: jax.Array,
-    dir_y: jax.Array,
     ids: jax.Array,
     z_stretch: float,
 ) -> jax.Array:
-  """Batch-native math_exact signed distance ``(B, Q)`` with batch-level wrap skip."""
+  """Fused segment/isolated-vertex squared-distance argmin for ``(B, P)``."""
   batch_size, num_q = qx.shape
-  num_pts = p0x.shape[1]
   p0x_a = p0x[:, :-1]
   p0y_a = p0y[:, :-1]
   p0z_a = p0z_raw[:, :-1] * z_stretch
@@ -645,8 +854,13 @@ def _signed_dist_batched_math_exact(
   inv_len_sq = jnp.where(
       seg_valid, 1.0 / jnp.where(seg_valid, seg_s_len_sq, 1.0), 0.0
   )
+  # Prevent XLA from fusing (B, P-1) segment precomputation into the (B, Q, P-1)
+  # argmin loop and recomputing it Q times (128x-512x) on CPU.
+  if num_q > 16:
+    p0z_a, sx, sy, sz, cand_valid, inv_len_sq = jax.lax.optimization_barrier(
+        (p0z_a, sx, sy, sz, cand_valid, inv_len_sq)
+    )
 
-  qz = qz_raw * z_stretch
   rx = qx[:, :, jnp.newaxis] - p0x_a[:, jnp.newaxis, :]
   ry = qy[:, :, jnp.newaxis] - p0y_a[:, jnp.newaxis, :]
   rz = qz[:, :, jnp.newaxis] - p0z_a[:, jnp.newaxis, :]
@@ -666,8 +880,70 @@ def _signed_dist_batched_math_exact(
   cand_sq_dist = jnp.where(
       cand_valid[:, jnp.newaxis, :], dx * dx + dy * dy + dz * dz, jnp.inf
   )
+  return jnp.argmin(cand_sq_dist, axis=-1).astype(jnp.int32)
 
-  best_idx = jnp.argmin(cand_sq_dist, axis=-1)  # (B, Q)
+
+def _signed_dist_batched_math_exact(
+    qx: jax.Array,
+    qy: jax.Array,
+    qz_raw: jax.Array,
+    p0x: jax.Array,
+    p0y: jax.Array,
+    p0z_raw: jax.Array,
+    edge_mask: jax.Array,
+    dir_x: jax.Array,
+    dir_y: jax.Array,
+    ids: jax.Array,
+    z_stretch: float,
+) -> jax.Array:
+  """Batch-native math_exact signed distance ``(B, Q)`` with batch-level wrap skip."""
+  batch_size, num_q = qx.shape
+  num_pts = p0x.shape[1]
+  qz = qz_raw * z_stretch
+  use_win = num_pts > _ROAD_EDGE_WINDOW_SIZE
+  if use_win:
+    can_win, start = _edge_window_batched(edge_mask)
+    if num_q <= 16:
+      # Slice outside lax.cond for small-Q (SDC) so XLA LICM hoists the
+      # loop-invariant road-edge window out of multi-step lax.scan rollouts.
+      wx = _slice_win_batched(start, p0x)
+      wy = _slice_win_batched(start, p0y)
+      wz = _slice_win_batched(start, p0z_raw)
+      wem = _slice_win_batched(start, edge_mask)
+      wids = _slice_win_batched(start, ids)
+      best_idx = jax.lax.cond(
+          can_win,
+          lambda: _argmin_math_batched(
+              qx, qy, qz, wx, wy, wz, wem, wids, z_stretch
+          )
+          + start[:, jnp.newaxis],
+          lambda: _argmin_math_batched(
+              qx, qy, qz, p0x, p0y, p0z_raw, edge_mask, ids, z_stretch
+          ),
+      )
+    else:
+      best_idx = jax.lax.cond(
+          can_win,
+          lambda: _argmin_math_batched(
+              qx,
+              qy,
+              qz,
+              _slice_win_batched(start, p0x),
+              _slice_win_batched(start, p0y),
+              _slice_win_batched(start, p0z_raw),
+              _slice_win_batched(start, edge_mask),
+              _slice_win_batched(start, ids),
+              z_stretch,
+          )
+          + start[:, jnp.newaxis],
+          lambda: _argmin_math_batched(
+              qx, qy, qz, p0x, p0y, p0z_raw, edge_mask, ids, z_stretch
+          ),
+      )
+  else:
+    best_idx = _argmin_math_batched(
+        qx, qy, qz, p0x, p0y, p0z_raw, edge_mask, ids, z_stretch
+    )
   b_idx = jnp.arange(batch_size)[:, jnp.newaxis]
 
   # Recompute winner & neighbor segment properties in O(B*Q) directly from
@@ -781,36 +1057,73 @@ def _signed_dist_batched_math_exact(
   )
   need_next_ring = need_next_wrap & edge_mask[b_idx, end_v] & (~next_is_same)
 
-  if num_q <= 16:
-    def _resolve_batch_wraps():
-      return jax.vmap(_resolve_ring_wraps_small_q)(
-          p0x,
-          p0y,
-          edge_mask,
-          ids,
-          best_idx,
-          end_v,
-          prev_cont,
-          has_prev_cont,
-          has_next_cont,
-          need_prev_ring,
-          need_next_ring,
+  _wrap_vmap = jax.vmap(
+      _resolve_ring_wraps_small_q
+      if num_q <= 16
+      else _resolve_ring_wraps_large_q
+  )
+
+  def _resolve_batch_wraps():
+    if use_win:
+      def _wrap_win():
+        start_col = start[:, jnp.newaxis]
+        best_w = jnp.clip(best_idx - start_col, 0, _ROAD_EDGE_WINDOW_SIZE - 1)
+        end_w = jnp.clip(end_v - start_col, 0, _ROAD_EDGE_WINDOW_SIZE - 1)
+        prev_cont_w = jnp.maximum(0, best_w - 1)
+        if num_q <= 16:
+          w_px, w_py, w_em, w_ids = wx, wy, wem, wids
+        else:
+          w_px = _slice_win_batched(start, p0x)
+          w_py = _slice_win_batched(start, p0y)
+          w_em = _slice_win_batched(start, edge_mask)
+          w_ids = _slice_win_batched(start, ids)
+        ps_w, hp, ns_w, hn = _wrap_vmap(
+            w_px,
+            w_py,
+            w_em,
+            w_ids,
+            best_w,
+            end_w,
+            prev_cont_w,
+            has_prev_cont,
+            has_next_cont,
+            need_prev_ring,
+            need_next_ring,
+        )
+        ps = jnp.where(hp & (~has_prev_cont), ps_w + start_col, prev_cont)
+        ns = jnp.where(hn & (~has_next_cont), ns_w + start_col, end_v)
+        return ps, hp, ns, hn
+
+      return jax.lax.cond(
+          can_win,
+          _wrap_win,
+          lambda: _wrap_vmap(
+              p0x,
+              p0y,
+              edge_mask,
+              ids,
+              best_idx,
+              end_v,
+              prev_cont,
+              has_prev_cont,
+              has_next_cont,
+              need_prev_ring,
+              need_next_ring,
+          ),
       )
-  else:
-    def _resolve_batch_wraps():
-      return jax.vmap(_resolve_ring_wraps_large_q)(
-          p0x,
-          p0y,
-          edge_mask,
-          ids,
-          best_idx,
-          end_v,
-          prev_cont,
-          has_prev_cont,
-          has_next_cont,
-          need_prev_ring,
-          need_next_ring,
-      )
+    return _wrap_vmap(
+        p0x,
+        p0y,
+        edge_mask,
+        ids,
+        best_idx,
+        end_v,
+        prev_cont,
+        has_prev_cont,
+        has_next_cont,
+        need_prev_ring,
+        need_next_ring,
+    )
 
   prev_seg, has_prev_raw, next_seg, has_next_raw = jax.lax.cond(
       jnp.any(need_prev_ring | need_next_ring),

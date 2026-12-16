@@ -46,7 +46,16 @@ def _compute_sdc_paths_min_sq(
     return min_sq_per_path
   dx = sdc_paths.x - jnp.expand_dims(sdc_x, axis=(-1, -2))
   dy = sdc_paths.y - jnp.expand_dims(sdc_y, axis=(-1, -2))
-  return jnp.min(jnp.where(sdc_paths.valid, dx * dx + dy * dy, jnp.inf), axis=-1)
+  sq = jnp.where(sdc_paths.valid, dx * dx + dy * dy, jnp.inf)
+  # Use argmin + O(num_paths) gather so XLA fuses sq directly into the
+  # index reduction without materializing f32[..., num_paths, P] temps.
+  best_idx = jnp.argmin(sq, axis=-1, keepdims=True)
+  bx = jnp.take_along_axis(sdc_paths.x, best_idx, axis=-1)[..., 0]
+  by = jnp.take_along_axis(sdc_paths.y, best_idx, axis=-1)[..., 0]
+  bv = jnp.take_along_axis(sdc_paths.valid, best_idx, axis=-1)[..., 0]
+  bdx = bx - sdc_x[..., jnp.newaxis]
+  bdy = by - sdc_y[..., jnp.newaxis]
+  return jnp.where(bv, bdx * bdx + bdy * bdy, jnp.inf)
 
 
 class ProgressionMetric(abstract_metric.AbstractMetric):
@@ -138,20 +147,27 @@ class ProgressionMetric(abstract_metric.AbstractMetric):
           ..., 0, :
       ]
       num_pts = sdc_paths.num_points_per_path
-
-      def get_arclength_continuous(qx: jax.Array, qy: jax.Array) -> jax.Array:
-        _, seg_idx, t, use_seg = geometry._project_point_to_polyline_xy(
-            qx, qy, ref_x, ref_y, ref_valid, poly_ids=ref_ids
-        )
-        idx0 = seg_idx[..., jnp.newaxis]
-        idx1 = jnp.minimum(seg_idx + 1, num_pts - 1)[..., jnp.newaxis]
-        s0 = jnp.take_along_axis(ref_arc, indices=idx0, axis=-1)[..., 0]
-        s1 = jnp.take_along_axis(ref_arc, indices=idx1, axis=-1)[..., 0]
-        return jnp.where(use_seg, s0 + t * (s1 - s0), s0)
-
-      start_dist = get_arclength_continuous(sdc_x_start, sdc_y_start)
-      end_dist = get_arclength_continuous(sdc_x_end, sdc_y_end)
-      curr_dist = get_arclength_continuous(sdc_x, sdc_y)
+      # Batch (start, end, curr) projections against the single reference path
+      # so segment vectors & inverse lengths are computed once instead of 3x.
+      q3x = jnp.stack((sdc_x_start, sdc_x_end, sdc_x), axis=-1)
+      q3y = jnp.stack((sdc_y_start, sdc_y_end, sdc_y), axis=-1)
+      _, seg_idx3, t3, use_seg3 = geometry._project_point_to_polyline_xy(
+          q3x,
+          q3y,
+          ref_x[..., jnp.newaxis, :],
+          ref_y[..., jnp.newaxis, :],
+          ref_valid[..., jnp.newaxis, :],
+          poly_ids=ref_ids[..., jnp.newaxis, :],
+      )
+      idx0 = seg_idx3[..., jnp.newaxis]
+      idx1 = jnp.minimum(seg_idx3 + 1, num_pts - 1)[..., jnp.newaxis]
+      ref_arc_b = ref_arc[..., jnp.newaxis, :]
+      s0 = jnp.take_along_axis(ref_arc_b, indices=idx0, axis=-1)[..., 0]
+      s1 = jnp.take_along_axis(ref_arc_b, indices=idx1, axis=-1)[..., 0]
+      dists3 = jnp.where(use_seg3, s0 + t3 * (s1 - s0), s0)
+      start_dist = dists3[..., 0]
+      end_dist = dists3[..., 1]
+      curr_dist = dists3[..., 2]
     else:
 
       def get_arclength_for_pts(qx: jax.Array, qy: jax.Array) -> jax.Array:

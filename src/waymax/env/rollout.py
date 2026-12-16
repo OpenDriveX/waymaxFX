@@ -167,12 +167,19 @@ def rollout(
         rng=rng,
         actor_state=actor_output.actor_state,
     )
+    step_metrics = env.metrics(carry.state)
+    if hasattr(env, 'reward_from_metrics'):
+      step_reward = env.reward_from_metrics(
+          carry.state, actor_output.action, raw_metrics=step_metrics
+      )
+    else:
+      step_reward = env.reward(carry.state, actor_output.action)
     return next_carry, RolloutOutput(
         action=actor_output.action,
         state=carry.state,
         observation=carry.observation,
-        metrics=env.metrics(carry.state),
-        reward=env.reward(carry.state, actor_output.action),
+        metrics=step_metrics,
+        reward=step_reward,
     )
 
   init_carry = RolloutCarry(
@@ -188,12 +195,19 @@ def rollout(
   padding_action = jax.tree_util.tree_map(
       lambda x: jnp.zeros_like(x[-1]), output.action
   )
+  last_metrics = env.metrics(carry.state)
+  if hasattr(env, 'reward_from_metrics'):
+    last_reward = env.reward_from_metrics(
+        carry.state, padding_action, raw_metrics=last_metrics
+    )
+  else:
+    last_reward = env.reward(carry.state, padding_action)
   last_output = RolloutOutput(
       action=padding_action,
       state=carry.state,
       observation=carry.observation,
-      metrics=env.metrics(carry.state),
-      reward=env.reward(carry.state, padding_action),
+      metrics=last_metrics,
+      reward=last_reward,
   )
 
   output = jax.tree_util.tree_map(

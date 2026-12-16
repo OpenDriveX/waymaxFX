@@ -132,12 +132,20 @@ class BraxWrapper:
     """
     next_state = self._wrapped_env.step(timestep.state, action)
     obs = self.observe(next_state)
-    reward = self.reward(timestep.state, action)
+    metric_dict = self.metrics(timestep.state)
+    if (
+        type(self).reward is BraxWrapper.reward
+        and hasattr(self._wrapped_env, 'reward_from_metrics')
+    ):
+      reward = self._wrapped_env.reward_from_metrics(
+          timestep.state, action, raw_metrics=metric_dict
+      )
+    else:
+      reward = self.reward(timestep.state, action)
     termination = self.termination(next_state)
     truncation = self.truncation(next_state)
     done = jnp.logical_or(termination, truncation)
     discount = jnp.logical_not(termination).astype(jnp.float32)
-    metric_dict = self.metrics(timestep.state)
     return TimeStep(
         state=next_state,
         reward=reward,
