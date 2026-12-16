@@ -440,6 +440,136 @@ class WomdDataloaderTest(test_utils.TestCase):
       with self.assertRaises(ValueError):
         proto_wire.parse_records_into(c_schema, (bad_ex,), dst_bad, 0, 0)
 
+  def test_c_fused_yaw_wrap_bit_exact(self):
+    """C SLOT_FLAG_WRAP_YAW matches NumPy float32 wrap bit-for-bit."""
+    self.assertTrue(proto_wire.HAS_C_ACCELERATOR)
+    pi = np.float32(np.pi)
+    two_pi = np.float32(2.0 * np.pi)
+    rng = np.random.default_rng(0)
+    specials = np.array(
+        [
+            0.0,
+            -0.0,
+            pi,
+            -pi,
+            two_pi,
+            -two_pi,
+            np.nextafter(pi, np.float32(0.0)),
+            np.nextafter(pi, np.float32(10.0)),
+            np.nextafter(-pi, np.float32(0.0)),
+            np.nextafter(-pi, np.float32(-10.0)),
+            1e-7,
+            -1e-7,
+            1e6,
+            -1e6,
+            np.nan,
+        ],
+        dtype=np.float32,
+    )
+    vals = np.concatenate([
+        specials,
+        rng.uniform(-100.0, 100.0, size=1009).astype(np.float32),
+    ])
+    raw_ex = tfrecord.encode_example({'y': vals})
+    c_schema = proto_wire.compile_c_schema(
+        [(b'y', 0, 0, 1, 1, vals.size, vals.size, 0, 0, proto_wire.SLOT_FLAG_WRAP_YAW)],
+        1,
+    )
+    dst = [np.empty((vals.size,), dtype=np.float32)]
+    missing = proto_wire.parse_records_into(c_schema, (raw_ex,), dst, 0, 0)
+    self.assertIsNone(missing)
+    expected = (vals + pi) % two_pi - pi
+    fin = np.isfinite(vals)
+    np.testing.assert_array_equal(
+        dst[0][fin].view(np.uint32), expected[fin].view(np.uint32)
+    )
+    self.assertTrue(np.all(np.isnan(dst[0][~fin])))
+
+  def test_c_swar_and_neg1_run_varint_decoding(self):
+    """SWAR 1-byte runs and consecutive -1 runs match Python parser exactly."""
+    self.assertTrue(proto_wire.HAS_C_ACCELERATOR)
+    vals = np.array(
+        [0] * 17
+        + [1] * 19
+        + list(range(128))
+        + [128, 255, 1024, 16383, 16384]
+        + [-1] * 25
+        + [0, 1, -1, 42, -1, -1, 7, 2**31 - 1, -(2**31)],
+        dtype=np.int64,
+    )
+    raw_ex = tfrecord.encode_example({
+        'b': (vals != 0).astype(np.int64),
+        'b_neg': vals,
+        'i32': vals,
+        'i64': vals,
+    })
+    specs = {
+        'b': proto_wire.FixedLenFeature([vals.size], np.bool_),
+        'b_neg': proto_wire.FixedLenFeature([vals.size], np.bool_),
+        'i32': proto_wire.FixedLenFeature([vals.size], np.int32),
+        'i64': proto_wire.FixedLenFeature([vals.size], np.int64),
+    }
+    res_c = proto_wire.parse_example(raw_ex, specs)
+    res_py = proto_wire._parse_example_py(raw_ex, specs)
+    for k in specs:
+      np.testing.assert_array_equal(res_c[k], res_py[k])
+
+  def test_multidim_batch_dims_and_mmap_shuffle_parity(self):
+    """Flattened multi-dim batch_dims and mmap-shuffle match Python fallback bit-exact."""
+    self.assertTrue(proto_wire.HAS_C_ACCELERATOR)
+    for bdims in ((4, 1), (2, 2)):
+      for shuffle_seed in (None, 17):
+        cfg = _config.DatasetConfig(
+            path=test_utils.ROUTE_DATA_PATH,
+            data_format=_config.DataFormat.TFRECORD,
+            max_num_objects=32,
+            include_sdc_paths=True,
+            num_paths=test_utils.ROUTE_NUM_PATHS,
+            num_points_per_path=test_utils.ROUTE_NUM_POINTS_PER_PATH,
+            batch_dims=bdims,
+            shuffle_seed=shuffle_seed,
+            shuffle_buffer_size=7,
+            repeat=1,
+            drop_remainder=True,
+        )
+        fast_batches = list(womd_dataloader.simulator_state_generator(cfg))
+        orig_c = proto_wire._proto_wire_c
+        orig_has = proto_wire.HAS_C_ACCELERATOR
+        proto_wire._proto_wire_c = None
+        proto_wire.HAS_C_ACCELERATOR = False
+        try:
+          ref_batches = list(womd_dataloader.simulator_state_generator(cfg))
+        finally:
+          proto_wire._proto_wire_c = orig_c
+          proto_wire.HAS_C_ACCELERATOR = orig_has
+        self.assertEqual(len(fast_batches), len(ref_batches))
+        for a, b in zip(fast_batches, ref_batches, strict=True):
+          self.assertEqual(a.batch_dims, bdims)
+          ok = jax.tree_util.tree_all(
+              jax.tree_util.tree_map(
+                  lambda x, y: bool(
+                      np.array_equal(np.asarray(x), np.asarray(y))
+                  ),
+                  a,
+                  b,
+              )
+          )
+          self.assertTrue(ok)
+
+    # Early close on shuffled mmap stream releases all handles cleanly.
+    cfg_shuf = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        data_format=_config.DataFormat.TFRECORD,
+        max_num_objects=32,
+        batch_dims=(4, 1),
+        shuffle_seed=99,
+        shuffle_buffer_size=7,
+        repeat=None,
+    )
+    gen = womd_dataloader.simulator_state_generator(cfg_shuf)
+    _ = next(gen)
+    gen.close()
+
 
 if __name__ == '__main__':
   unittest.main()

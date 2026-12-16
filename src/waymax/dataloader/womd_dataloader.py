@@ -20,6 +20,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import math
+import queue
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -160,7 +161,7 @@ def _make_sim_state_preprocess_fn(config: _config.DatasetConfig):
     out_names: list[str] = []
     out_shapes: list[tuple[int, ...]] = []
     out_dtypes: list[np.dtype] = []
-    slot_specs: list[tuple[bytes, int, int, int, int, int, int, int, int]] = []
+    slot_specs: list[tuple[int | bytes, ...]] = []
     # Metadata per slot for rare missing-key default filling:
     # (key_str, out_idx, default_value, kind, slice_a, slice_b)
     slot_meta: list[tuple[str, int, Any, str, int, int]] = []
@@ -218,6 +219,11 @@ def _make_sim_state_preprocess_fn(config: _config.DatasetConfig):
       out_names.append(f'state/all/{sf}')
       out_shapes.append((copy_rows, t_all))
       out_dtypes.append(dt)
+      slot_flag = (
+          proto_wire.SLOT_FLAG_WRAP_YAW
+          if sf == 'bbox_yaw'
+          else proto_wire.SLOT_FLAG_NONE
+      )
       for seg_name, seg_spec, seg_len, col_off in (
           (f'state/past/{sf}', sp, t_past, 0),
           (f'state/current/{sf}', sc, t_curr, t_past),
@@ -233,6 +239,7 @@ def _make_sim_state_preprocess_fn(config: _config.DatasetConfig):
             t_all,
             col_off,
             0,
+            slot_flag,
         ))
         slot_meta.append((
             seg_name,
@@ -288,6 +295,11 @@ def _make_sim_state_preprocess_fn(config: _config.DatasetConfig):
     out_dtypes_t = tuple(out_dtypes)
     slot_meta_t = tuple(slot_meta)
 
+    def _wrap_yaw_inplace(yaw: np.ndarray) -> None:
+      np.add(yaw, _PI_F32, out=yaw)
+      np.remainder(yaw, _TWO_PI_F32, out=yaw)
+      np.subtract(yaw, _PI_F32, out=yaw)
+
     def _fill_missing(
         dsts: list[np.ndarray],
         missing: list[tuple[int, int]],
@@ -304,26 +316,41 @@ def _make_sim_state_preprocess_fn(config: _config.DatasetConfig):
         arr = dsts[o_idx][start_idx + rec_off] if batched else dsts[o_idx]
         if kind == 'full':
           arr[...] = dv
+          if o_idx == yaw_out_idx:
+            _wrap_yaw_inplace(arr)
         elif kind == 'state_col':
           arr[:, a:b] = dv
+          if o_idx == yaw_out_idx:
+            _wrap_yaw_inplace(arr[:, a:b])
         else:
           arr[a:b, :] = dv
 
-    def _wrap_yaw_inplace(yaw: np.ndarray) -> None:
-      np.add(yaw, _PI_F32, out=yaw)
-      np.remainder(yaw, _TWO_PI_F32, out=yaw)
-      np.subtract(yaw, _PI_F32, out=yaw)
+    def _acquire_dsts(
+        bs: int, buffer_pool: queue.SimpleQueue[list[np.ndarray]] | None
+    ) -> list[np.ndarray]:
+      if buffer_pool is not None:
+        while True:
+          try:
+            cached = buffer_pool.get_nowait()
+          except queue.Empty:
+            break
+          if len(cached) == len(out_shapes_t) and cached[0].shape[0] == bs:
+            return cached
+      return [
+          np.empty((bs, *sh), dtype=dt)
+          for sh, dt in zip(out_shapes_t, out_dtypes_t, strict=True)
+      ]
 
     def _batch_filler(
         records: Sequence[bytes | memoryview],
         pool: ThreadPoolExecutor | None = None,
         num_workers: int = 1,
-    ) -> dict[str, np.ndarray]:
+        buffer_pool: queue.SimpleQueue[list[np.ndarray]] | None = None,
+        target_batch_dims: tuple[int, ...] = (),
+        return_raw_dsts: bool = False,
+    ) -> Any:
       bs = len(records)
-      dsts = [
-          np.empty((bs, *sh), dtype=dt)
-          for sh, dt in zip(out_shapes_t, out_dtypes_t, strict=True)
-      ]
+      dsts = _acquire_dsts(bs, buffer_pool)
       if pool is not None and num_workers > 1 and bs >= 2:
         n_chunks = min(num_workers, bs)
         base, rem = divmod(bs, n_chunks)
@@ -361,8 +388,18 @@ def _make_sim_state_preprocess_fn(config: _config.DatasetConfig):
         missing = proto_wire.parse_records_into(c_schema, records, dsts, 0, bs)
         if missing is not None:
           _fill_missing(dsts, missing, 0, batched=True)
-      _wrap_yaw_inplace(dsts[yaw_out_idx])
-      return dict(zip(out_names_t, dsts, strict=True))
+      if target_batch_dims:
+        out_dict = {
+            name: arr.reshape((*target_batch_dims, *sh))
+            for name, arr, sh in zip(
+                out_names_t, dsts, out_shapes_t, strict=True
+            )
+        }
+      else:
+        out_dict = dict(zip(out_names_t, dsts, strict=True))
+      if return_raw_dsts:
+        return out_dict, dsts
+      return out_dict
 
     def _parse_and_aggregate_c(
         serialized: bytes | memoryview,
@@ -376,7 +413,6 @@ def _make_sim_state_preprocess_fn(config: _config.DatasetConfig):
       )
       if missing is not None:
         _fill_missing(dsts, missing, 0, batched=False)
-      _wrap_yaw_inplace(dsts[yaw_out_idx])
       return dict(zip(out_names_t, dsts, strict=True))
 
     _parse_and_aggregate_c._accepts_memoryview = True  # type: ignore[attr-defined]
@@ -460,6 +496,10 @@ def _sim_state_without_paths(example):
   return womd_factories.simulator_state_from_womd_dict(
       example, include_sdc_paths=False
   )
+
+
+_sim_state_with_paths._mode_invariant = True  # type: ignore[attr-defined]
+_sim_state_without_paths._mode_invariant = True  # type: ignore[attr-defined]
 
 
 def simulator_state_generator(

@@ -17,11 +17,15 @@
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import math
 import os
+import queue
 import random
+import threading
 from collections.abc import Callable, Iterator, Sequence
+from typing import Any
 
 import jax
 import numpy as np
@@ -110,7 +114,10 @@ def tf_examples_dataset(
     folded_key = jax.random.fold_in(jax.random.key(shuffle_seed), proc_index)
     local_seed = int(jax.random.key_data(folded_key).ravel()[0])
 
-  default_workers = 4 if proto_wire.HAS_C_ACCELERATOR else 1
+  cpu_cnt = os.cpu_count() or 4
+  default_workers = (
+      min(16, max(4, cpu_cnt // 2)) if proto_wire.HAS_C_ACCELERATOR else 1
+  )
   return tfrecord.ExamplesDataset(
       files=files_to_load,
       preprocess_fn=preprocess_fn,
@@ -120,7 +127,7 @@ def tf_examples_dataset(
       batch_dims=batch_dims,
       drop_remainder=drop_remainder,
       batch_by_scenario=batch_by_scenario,
-      num_workers=max(default_workers, min(num_shards, 8)),
+      num_workers=max(default_workers, min(num_shards, 16)),
   )
 
 
@@ -153,8 +160,7 @@ def get_data_generator[T](
   )
 
   if postprocess_fn is None:
-    for example in dataset.as_numpy_iterator():
-      yield example  # type: ignore[misc]
+    yield from dataset.as_numpy_iterator()  # type: ignore[misc]
   else:
     if config.distributed:
       devices = tuple(jax.local_devices())
@@ -172,13 +178,121 @@ def get_data_generator[T](
             in_shardings=sharding,
             out_shardings=sharding,
         )
-      for example in dataset.as_numpy_iterator():
-        sharded = jax.device_put(example, sharding)
-        yield postprocess_jit(sharded)
+
+      def _run_postprocess(ex):
+        return postprocess_jit(jax.device_put(ex, sharding))
+
     else:
       try:
         postprocess_jit = _cached_postprocess_jit(postprocess_fn)
       except TypeError:
         postprocess_jit = _mode.mode_aware_jit(postprocess_fn)
-      for example in dataset.as_numpy_iterator():
-        yield postprocess_jit(example)
+
+      def _run_postprocess(ex):
+        return postprocess_jit(ex)
+
+    # Reuse pre-faulted host NumPy batch buffers safely once JAX has completed
+    # transferring/converting them, and lazily overlap H2D + postprocess_jit
+    # with downstream accelerator compute after the first batch.
+    recycle_pool: queue.SimpleQueue[list[np.ndarray]] = queue.SimpleQueue()
+    dataset._recycle_pool = recycle_pool
+    max_pooled = 6
+
+    def _recycle(raw_dsts: list[np.ndarray] | None) -> None:
+      if raw_dsts is not None and recycle_pool.qsize() < max_pooled:
+        recycle_pool.put(raw_dsts)
+
+    src_iter = dataset._iter_with_recycle()
+    use_async_postprocess = bool(getattr(postprocess_fn, '_mode_invariant', False))
+    worker: threading.Thread | None = None
+    try:
+      if not use_async_postprocess:
+        prev_out: Any = None
+        prev_raw: list[np.ndarray] | None = None
+        for ex, raw_dsts in src_iter:
+          out = _run_postprocess(ex)
+          if prev_raw is not None:
+            jax.block_until_ready(prev_out)
+            _recycle(prev_raw)
+          prev_out = out
+          prev_raw = raw_dsts
+          yield out
+        if prev_raw is not None:
+          jax.block_until_ready(prev_out)
+          _recycle(prev_raw)
+        return
+
+      try:
+        ex0, raw0 = next(src_iter)
+      except StopIteration:
+        return
+      out0 = _run_postprocess(ex0)
+      yield out0
+
+      # Only start background H2D/postprocess prefetch once consumer requests
+      # a second batch, avoiding extra work on single-batch next(gen) calls.
+      out_q: queue.Queue[Any] = queue.Queue(maxsize=2)
+      stop_event = threading.Event()
+      sentinel = object()
+      ctx = contextvars.copy_context()
+
+      def _put_or_stop(obj: Any) -> bool:
+        while not stop_event.is_set():
+          try:
+            out_q.put(obj, timeout=0.05)
+            return True
+          except queue.Full:
+            continue
+        return False
+
+      def _device_prefetch_worker() -> None:
+        prev_out: Any = out0
+        prev_raw: list[np.ndarray] | None = raw0
+        try:
+          for ex, raw_dsts in src_iter:
+            if stop_event.is_set():
+              break
+            res = _run_postprocess(ex)
+            if not _put_or_stop(res):
+              break
+            if prev_raw is not None:
+              jax.block_until_ready(prev_out)
+              _recycle(prev_raw)
+            prev_out = res
+            prev_raw = raw_dsts
+          if prev_raw is not None and not stop_event.is_set():
+            jax.block_until_ready(prev_out)
+            _recycle(prev_raw)
+        except BaseException as exc:  # noqa: BLE001 - propagate worker errors to consumer
+          _put_or_stop(exc)
+        finally:
+          _put_or_stop(sentinel)
+
+      worker = threading.Thread(
+          target=ctx.run, args=(_device_prefetch_worker,), daemon=True
+      )
+      worker.start()
+      try:
+        while True:
+          item = out_q.get()
+          if item is sentinel:
+            break
+          if isinstance(item, BaseException):
+            raise item
+          yield item
+      finally:
+        stop_event.set()
+        while not out_q.empty():
+          try:
+            out_q.get_nowait()
+          except queue.Empty:
+            break
+        worker.join(timeout=2.0)
+    finally:
+      if (worker is None or not worker.is_alive()) and hasattr(src_iter, 'close'):
+        src_iter.close()
+      while not recycle_pool.empty():
+        try:
+          recycle_pool.get_nowait()
+        except queue.Empty:
+          break

@@ -32,6 +32,9 @@ except ImportError:
 
 HAS_C_ACCELERATOR: bool = _proto_wire_c is not None
 
+SLOT_FLAG_NONE: int = 0
+SLOT_FLAG_WRAP_YAW: int = 1
+
 _DTYPE_TO_C_CODE: dict[np.dtype, int] = {
     np.dtype(np.float32): 0,
     np.dtype(np.int64): 1,
@@ -359,7 +362,7 @@ def _cached_c_single_schema(
 
 
 def compile_c_schema(
-    slot_specs: Sequence[tuple[bytes, int, int, int, int, int, int, int, int]],
+    slot_specs: Sequence[tuple[int | bytes, ...]],
     n_outputs: int,
 ) -> Any:
   """Compiles a low-level C99 schema capsule for ``parse_records_into``."""
