@@ -46,16 +46,7 @@ def _compute_sdc_paths_min_sq(
     return min_sq_per_path
   dx = sdc_paths.x - jnp.expand_dims(sdc_x, axis=(-1, -2))
   dy = sdc_paths.y - jnp.expand_dims(sdc_y, axis=(-1, -2))
-  sq = jnp.where(sdc_paths.valid, dx * dx + dy * dy, jnp.inf)
-  # Use argmin + O(num_paths) gather so XLA fuses sq directly into the
-  # index reduction without materializing f32[..., num_paths, P] temps.
-  best_idx = jnp.argmin(sq, axis=-1, keepdims=True)
-  bx = jnp.take_along_axis(sdc_paths.x, best_idx, axis=-1)[..., 0]
-  by = jnp.take_along_axis(sdc_paths.y, best_idx, axis=-1)[..., 0]
-  bv = jnp.take_along_axis(sdc_paths.valid, best_idx, axis=-1)[..., 0]
-  bdx = bx - sdc_x[..., jnp.newaxis]
-  bdy = by - sdc_y[..., jnp.newaxis]
-  return jnp.where(bv, bdx * bdx + bdy * bdy, jnp.inf)
+  return jnp.min(jnp.where(sdc_paths.valid, dx * dx + dy * dy, jnp.inf), axis=-1)
 
 
 class ProgressionMetric(abstract_metric.AbstractMetric):
