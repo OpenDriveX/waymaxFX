@@ -238,23 +238,19 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
         if isinstance(m_obj, _imitation_metrics.LogDivergenceMetric):
           sdc_x, sdc_y, sdc_v = _get_sdc_cur_xy_valid()
           log_t = state.log_trajectory
+          log_rows = (
+              _gather_sdc_traj_field(log_t.x),
+              _gather_sdc_traj_field(log_t.y),
+              _gather_sdc_traj_field(log_t.valid),
+          )
           log_x, log_y, log_v = datatypes.dynamic_slice(
-              (log_t.x, log_t.y, log_t.valid), state.timestep, 1, axis=-1
+              log_rows, state.timestep, 1, axis=-1
           )
-          sdc_lx = datatypes.select_by_onehot(
-              log_x[..., 0], is_sdc, keepdims=False
-          )
-          sdc_ly = datatypes.select_by_onehot(
-              log_y[..., 0], is_sdc, keepdims=False
-          )
-          sdc_lv = datatypes.select_by_onehot(
-              log_v[..., 0], is_sdc, keepdims=False
-          )
-          dx = sdc_x - sdc_lx
-          dy = sdc_y - sdc_ly
+          dx = sdc_x - log_x[..., 0]
+          dy = sdc_y - log_y[..., 0]
           val = jnp.sqrt(dx * dx + dy * dy)
           metric_dict['log_divergence'] = (
-              metrics.MetricResult.create_and_validate(val, sdc_v & sdc_lv)
+              metrics.MetricResult.create_and_validate(val, sdc_v & log_v[..., 0])
           )
           continue
       elif metric_name == 'kinematic_infeasibility':
@@ -290,8 +286,21 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
         m_obj = _metric_factory._METRICS_REGISTRY.get('sdc_progression')
         if isinstance(m_obj, _route_metrics.ProgressionMetric):
           sdc_x, sdc_y, sdc_v = _get_sdc_cur_xy_valid()
+          log_t = state.log_trajectory
+          log_x_row = _gather_sdc_traj_field(log_t.x)
+          log_y_row = _gather_sdc_traj_field(log_t.y)
           metric_dict['sdc_progression'] = m_obj._compute_from_min_sq(
-              state, sdc_x, sdc_y, sdc_v, _get_sdc_paths_min_sq()
+              state,
+              sdc_x,
+              sdc_y,
+              sdc_v,
+              _get_sdc_paths_min_sq(),
+              sdc_start_end_xy=(
+                  log_x_row[..., 0],
+                  log_y_row[..., 0],
+                  log_x_row[..., -1],
+                  log_y_row[..., -1],
+              ),
           )
           continue
       elif metric_name == 'sdc_off_route':

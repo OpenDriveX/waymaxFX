@@ -252,6 +252,61 @@ class PlanningAgentEnvironmentTest(test_utils.TestCase):
           self.assertAllClose(fused[mname].value, standalone.value, atol=0.0, rtol=0.0)
           self.assertAllEqual(fused[mname].valid, standalone.valid)
 
+  def test_multi_sdc_mask_log_divergence_and_progression_selector_consistency(
+      self,
+  ):
+    """Multi-SDC masks must use consistent argmax selection for sim and log trajectories."""
+    from waymax import dataloader
+
+    route_cfg = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        data_format=_config.DataFormat.TFRECORD,
+        max_num_objects=32,
+        include_sdc_paths=True,
+        num_paths=test_utils.ROUTE_NUM_PATHS,
+        num_points_per_path=test_utils.ROUTE_NUM_POINTS_PER_PATH,
+        batch_dims=(),
+        repeat=1,
+    )
+    gen = dataloader.simulator_state_generator(route_cfg)
+    state = next(gen)
+    gen.close()
+
+    # Construct a state with sim_trajectory == log_trajectory and TWO True entries in is_sdc.
+    sdc_idx = int(jnp.argmax(state.object_metadata.is_sdc))
+    other_idx = sdc_idx + 1 if sdc_idx + 1 < state.num_objects else 0
+    multi_is_sdc = state.object_metadata.is_sdc.at[other_idx].set(True)
+    first_sdc_mask = jnp.arange(state.num_objects) == int(
+        jnp.argmax(multi_is_sdc)
+    )
+    state_single = state.replace(
+        sim_trajectory=state.log_trajectory,
+        object_metadata=state.object_metadata.replace(is_sdc=first_sdc_mask),
+    )
+    state_multi = state_single.replace(
+        object_metadata=state.object_metadata.replace(is_sdc=multi_is_sdc)
+    )
+
+    m_cfg = _config.MetricsConfig(
+        metrics_to_run=('log_divergence', 'sdc_progression')
+    )
+    env_cfg = _config.EnvironmentConfig(
+        max_num_objects=state.num_objects,
+        metrics=m_cfg,
+    )
+    penv = planning_agent_environment.PlanningAgentEnvironment(
+        dynamics_model=dynamics.InvertibleBicycleModel(), config=env_cfg
+    )
+    m_single = penv.metrics(state_single)
+    m_multi = penv.metrics(state_multi)
+    # With sim == log, log_divergence must be 0.0 even under multi-SDC mask.
+    self.assertAllClose(m_multi['log_divergence'].value, 0.0, atol=1e-6)
+    self.assertAllClose(
+        m_multi['sdc_progression'].value,
+        m_single['sdc_progression'].value,
+        atol=1e-6,
+    )
+
 
 class ConstantSimAgentActor(sim_agent.SimAgentActor):
   """Sim agent actor that always returns the same output."""

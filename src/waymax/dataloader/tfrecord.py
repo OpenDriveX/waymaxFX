@@ -229,6 +229,7 @@ class ExamplesDataset:
       batch_filler: Callable[..., Any],
       target_batch_dims: tuple[int, ...] = (),
       yield_raw_dsts: bool = False,
+      stop_event: threading.Event | None = None,
   ) -> Iterator[Any]:
     """Zero-copy mmap reader parsing directly into owned batch arrays via C99."""
     rec_buf: list[memoryview | bytes] = []
@@ -274,6 +275,8 @@ class ExamplesDataset:
       epoch = 0
       while self._repeat is None or epoch < self._repeat:
         for path in self._files:
+          if stop_event is not None and stop_event.is_set():
+            return
           mm: mmap.mmap | None = None
           fsize = 0
           with open(path, 'rb') as f:
@@ -305,6 +308,8 @@ class ExamplesDataset:
           cur_res = (mm, mv_file)
           pos = 0
           while pos < fsize:
+            if stop_event is not None and stop_event.is_set():
+              return
             if pos + 12 > fsize:
               raise EOFError(f'Truncated TFRecord header in {path!r}')
             length = struct.unpack_from('<Q', mm, pos)[0]
@@ -345,6 +350,7 @@ class ExamplesDataset:
       batch_filler: Callable[..., Any],
       target_batch_dims: tuple[int, ...] = (),
       yield_raw_dsts: bool = False,
+      stop_event: threading.Event | None = None,
   ) -> Iterator[Any]:
     """Shuffled reader parsing directly into owned batch arrays.
 
@@ -365,6 +371,8 @@ class ExamplesDataset:
       raw_buf: list[bytes] = []
       try:
         for raw in self._shuffled_raw_stream():
+          if stop_event is not None and stop_event.is_set():
+            return
           raw_buf.append(raw)
           if len(raw_buf) == bs:
             batch = batch_filler(
@@ -445,6 +453,8 @@ class ExamplesDataset:
       epoch = 0
       while self._repeat is None or epoch < self._repeat:
         for path in self._files:
+          if stop_event is not None and stop_event.is_set():
+            return
           mm: mmap.mmap | None = None
           fsize = 0
           if len(active_handles) < max_open_mmaps:
@@ -499,6 +509,12 @@ class ExamplesDataset:
     rec_iter = _iter_mmap_records()
     try:
       for item in rec_iter:
+        if stop_event is not None and stop_event.is_set():
+          if isinstance(item[0], memoryview):
+            item[0].release()
+          if item[1] is not None:
+            _decref(item[1])
+          return
         if not do_shuffle:
           batch_items.append(item)
         elif len(shuf_buf) < buf_size:
@@ -517,6 +533,8 @@ class ExamplesDataset:
         rng.shuffle(shuf_buf)
         shuf_buf.reverse()
         while shuf_buf:
+          if stop_event is not None and stop_event.is_set():
+            return
           batch_items.append(shuf_buf.pop())
           if len(batch_items) == bs:
             yield _emit_batch(is_full=True)
@@ -538,7 +556,11 @@ class ExamplesDataset:
             for h in list(active_handles.values()):
               _close_handle(h)
 
-  def _mmap_inner_batched_stream(self, bs: int) -> Iterator[dict[str, np.ndarray]]:
+  def _mmap_inner_batched_stream(
+      self,
+      bs: int,
+      stop_event: threading.Event | None = None,
+  ) -> Iterator[dict[str, np.ndarray]]:
     """Zero-copy mmap TFRecord reader feeding innermost batch dimension ``bs``.
 
     ``_stack_batch`` copies all zero-copy ``np.frombuffer`` views into owned
@@ -547,7 +569,9 @@ class ExamplesDataset:
     """
     batch_filler = getattr(self._preprocess_fn, '_batch_filler', None)
     if batch_filler is not None:
-      yield from self._mmap_direct_batched_stream(bs, batch_filler)
+      yield from self._mmap_direct_batched_stream(
+          bs, batch_filler, stop_event=stop_event
+      )
       return
 
     buf: list[dict[str, np.ndarray]] = []
@@ -569,6 +593,8 @@ class ExamplesDataset:
       epoch = 0
       while self._repeat is None or epoch < self._repeat:
         for path in self._files:
+          if stop_event is not None and stop_event.is_set():
+            return
           mm: mmap.mmap | None = None
           fsize = 0
           with open(path, 'rb') as f:
@@ -598,6 +624,8 @@ class ExamplesDataset:
           cur_res = (mm, mv_file)
           pos = 0
           while pos < fsize:
+            if stop_event is not None and stop_event.is_set():
+              return
             if pos + 12 > fsize:
               raise EOFError(f'Truncated TFRecord header in {path!r}')
             length = struct.unpack_from('<Q', mm, pos)[0]
@@ -636,7 +664,10 @@ class ExamplesDataset:
         _close_res(cur_res)
 
   def _batched_stream(
-      self, *, yield_raw_dsts: bool = False
+      self,
+      *,
+      yield_raw_dsts: bool = False,
+      stop_event: threading.Event | None = None,
   ) -> Iterator[Any]:
     batch_filler = getattr(self._preprocess_fn, '_batch_filler', None)
     can_flatten = (
@@ -657,6 +688,7 @@ class ExamplesDataset:
             batch_filler,
             target_batch_dims=target_dims,
             yield_raw_dsts=yield_raw_dsts,
+            stop_event=stop_event,
         )
       else:
         yield from self._shuffled_direct_batched_stream(
@@ -664,6 +696,7 @@ class ExamplesDataset:
             batch_filler,
             target_batch_dims=target_dims,
             yield_raw_dsts=yield_raw_dsts,
+            stop_event=stop_event,
         )
       return
 
@@ -675,7 +708,7 @@ class ExamplesDataset:
     )
     if use_mmap:
       stream: Iterator[dict[str, np.ndarray]] = self._mmap_inner_batched_stream(
-          self._batch_dims[-1]
+          self._batch_dims[-1], stop_event=stop_event
       )
       outer_dims = reversed(self._batch_dims[:-1])
     elif (
@@ -684,7 +717,7 @@ class ExamplesDataset:
         and len(self._batch_dims) > 0
     ):
       stream = self._shuffled_direct_batched_stream(
-          self._batch_dims[-1], batch_filler
+          self._batch_dims[-1], batch_filler, stop_event=stop_event
       )
       outer_dims = reversed(self._batch_dims[:-1])
     else:
@@ -737,10 +770,11 @@ class ExamplesDataset:
       return False
 
     def _producer() -> None:
+      stream_iter = self._batched_stream(
+          yield_raw_dsts=yield_raw_dsts, stop_event=stop_event
+      )
       try:
-        for i, item in enumerate(
-            self._batched_stream(yield_raw_dsts=yield_raw_dsts)
-        ):
+        for i, item in enumerate(stream_iter):
           if stop_event.is_set():
             break
           if self._take_count is not None and i >= self._take_count:
@@ -750,6 +784,8 @@ class ExamplesDataset:
       except BaseException as exc:  # noqa: BLE001 - propagate worker errors to consumer thread
         _put_or_stop(exc)
       finally:
+        if hasattr(stream_iter, 'close'):
+          stream_iter.close()
         _put_or_stop(sentinel)
 
     t = threading.Thread(target=_producer, daemon=True)
@@ -764,6 +800,15 @@ class ExamplesDataset:
         yield item
     finally:
       stop_event.set()
+      # Wake producer if blocked on q.put and wait until all mmaps and pools
+      # are deterministically closed before close() returns.
+      while t.is_alive():
+        while not q.empty():
+          try:
+            q.get_nowait()
+          except queue.Empty:
+            break
+        t.join(timeout=0.05)
       while not q.empty():
         try:
           q.get_nowait()

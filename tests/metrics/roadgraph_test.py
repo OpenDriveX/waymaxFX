@@ -445,6 +445,77 @@ class RoadgraphTest(test_utils.TestCase):
       self.assertAllClose(batched_small, ref_sdf, atol=1e-6, rtol=0.0)
       self.assertAllClose(batched_large, ref_sdf, atol=1e-6, rtol=0.0)
 
+  def test_math_exact_non_pow2_z_stretch_winner_parity(self):
+    """Winner segment sz_b uses the exact same z_stretch rounding as pass 1."""
+    px = jnp.array([0.0, 5.0, 10.0, 20.0], dtype=jnp.float32)
+    py = jnp.array([0.0, 0.0, 5.0, 5.0], dtype=jnp.float32)
+    pz = jnp.array([0.1, 1.3, 2.7, 3.9], dtype=jnp.float32)
+    dx = jnp.array([1.0, 0.70710677, 1.0, 1.0], dtype=jnp.float32)
+    dy = jnp.array([0.0, 0.70710677, 0.0, 0.0], dtype=jnp.float32)
+    ids = jnp.array([1, 1, 1, 2], dtype=jnp.int32)
+    edge_mask = jnp.array([True, True, True, True], dtype=jnp.bool_)
+
+    rng = np.random.default_rng(7)
+    queries = jnp.asarray(
+        np.stack(
+            [
+                rng.uniform(-2.0, 22.0, size=24),
+                rng.uniform(-4.0, 9.0, size=24),
+                rng.uniform(-0.5, 4.5, size=24),
+            ],
+            axis=-1,
+        ),
+        dtype=jnp.float32,
+    )
+    for z_stretch in (0.3, 1.7, 3.0):
+      s1d = roadgraph._signed_dist_block_math_exact(
+          queries[:, 0],
+          queries[:, 1],
+          queries[:, 2],
+          px,
+          py,
+          pz,
+          edge_mask,
+          dx,
+          dy,
+          ids,
+          z_stretch,
+      )
+      s1d_small = jnp.concatenate(
+          [
+              roadgraph._signed_dist_block_math_exact(
+                  queries[i : i + 4, 0],
+                  queries[i : i + 4, 1],
+                  queries[i : i + 4, 2],
+                  px,
+                  py,
+                  pz,
+                  edge_mask,
+                  dx,
+                  dy,
+                  ids,
+                  z_stretch,
+              )
+              for i in range(0, 24, 4)
+          ],
+          axis=0,
+      )
+      sbat = roadgraph._signed_dist_batched_math_exact(
+          queries[None, :, 0],
+          queries[None, :, 1],
+          queries[None, :, 2],
+          px[None, :],
+          py[None, :],
+          pz[None, :],
+          edge_mask[None, :],
+          dx[None, :],
+          dy[None, :],
+          ids[None, :],
+          z_stretch,
+      )[0]
+      self.assertAllClose(s1d, s1d_small, atol=0.0, rtol=0.0)
+      self.assertAllClose(s1d, sbat, atol=0.0, rtol=0.0)
+
 
 if __name__ == '__main__':
   unittest.main()

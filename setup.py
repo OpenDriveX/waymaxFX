@@ -15,6 +15,7 @@ from setuptools import Extension, setup
 
 extra_compile_args: list[str] = []
 extra_link_args: list[str] = []
+libraries: list[str] = []
 if sys.platform != 'win32':
   repo_root = os.path.dirname(os.path.abspath(__file__))
   extra_compile_args = [
@@ -24,6 +25,7 @@ if sys.platform != 'win32':
       '-fvisibility=hidden',
       f'-ffile-prefix-map={repo_root}=.',
   ]
+  libraries = ['m']
   if sys.platform.startswith('linux'):
     extra_link_args = ['-Wl,-s']
 
@@ -33,6 +35,7 @@ setup(
             'waymax.dataloader._proto_wire_c',
             sources=['src/waymax/dataloader/_proto_wire_c.c'],
             optional=True,
+            libraries=libraries,
             extra_compile_args=extra_compile_args,
             extra_link_args=extra_link_args,
         )

@@ -180,7 +180,8 @@ def get_data_generator[T](
         )
 
       def _run_postprocess(ex):
-        return postprocess_jit(jax.device_put(ex, sharding))
+        sharded = jax.device_put(ex, sharding)
+        return postprocess_jit(sharded), sharded
 
     else:
       try:
@@ -189,7 +190,21 @@ def get_data_generator[T](
         postprocess_jit = _mode.mode_aware_jit(postprocess_fn)
 
       def _run_postprocess(ex):
-        return postprocess_jit(ex)
+        return postprocess_jit(ex), None
+
+    use_async_postprocess = bool(getattr(postprocess_fn, '_mode_invariant', False))
+    if not use_async_postprocess:
+      # Custom postprocess_fn may drop arbitrary input keys, so skip host
+      # buffer recycling to avoid any async H2D write-after-read race.
+      src_iter_plain = dataset.as_numpy_iterator()
+      try:
+        for ex in src_iter_plain:
+          out, _ = _run_postprocess(ex)
+          yield out
+      finally:
+        if hasattr(src_iter_plain, 'close'):
+          src_iter_plain.close()
+      return
 
     # Reuse pre-faulted host NumPy batch buffers safely once JAX has completed
     # transferring/converting them, and lazily overlap H2D + postprocess_jit
@@ -202,31 +217,24 @@ def get_data_generator[T](
       if raw_dsts is not None and recycle_pool.qsize() < max_pooled:
         recycle_pool.put(raw_dsts)
 
+    def _sync_and_recycle(
+        prev_out: Any, prev_sync: Any, prev_raw: list[np.ndarray] | None
+    ) -> None:
+      if prev_raw is None:
+        return
+      if prev_sync is not None:
+        jax.block_until_ready(prev_sync)
+      jax.block_until_ready(prev_out)
+      _recycle(prev_raw)
+
     src_iter = dataset._iter_with_recycle()
-    use_async_postprocess = bool(getattr(postprocess_fn, '_mode_invariant', False))
     worker: threading.Thread | None = None
     try:
-      if not use_async_postprocess:
-        prev_out: Any = None
-        prev_raw: list[np.ndarray] | None = None
-        for ex, raw_dsts in src_iter:
-          out = _run_postprocess(ex)
-          if prev_raw is not None:
-            jax.block_until_ready(prev_out)
-            _recycle(prev_raw)
-          prev_out = out
-          prev_raw = raw_dsts
-          yield out
-        if prev_raw is not None:
-          jax.block_until_ready(prev_out)
-          _recycle(prev_raw)
-        return
-
       try:
         ex0, raw0 = next(src_iter)
       except StopIteration:
         return
-      out0 = _run_postprocess(ex0)
+      out0, sync0 = _run_postprocess(ex0)
       yield out0
 
       # Only start background H2D/postprocess prefetch once consumer requests
@@ -247,25 +255,26 @@ def get_data_generator[T](
 
       def _device_prefetch_worker() -> None:
         prev_out: Any = out0
+        prev_sync: Any = sync0
         prev_raw: list[np.ndarray] | None = raw0
         try:
           for ex, raw_dsts in src_iter:
             if stop_event.is_set():
               break
-            res = _run_postprocess(ex)
+            res, sync_h = _run_postprocess(ex)
             if not _put_or_stop(res):
               break
-            if prev_raw is not None:
-              jax.block_until_ready(prev_out)
-              _recycle(prev_raw)
+            _sync_and_recycle(prev_out, prev_sync, prev_raw)
             prev_out = res
+            prev_sync = sync_h
             prev_raw = raw_dsts
-          if prev_raw is not None and not stop_event.is_set():
-            jax.block_until_ready(prev_out)
-            _recycle(prev_raw)
+          if not stop_event.is_set():
+            _sync_and_recycle(prev_out, prev_sync, prev_raw)
         except BaseException as exc:  # noqa: BLE001 - propagate worker errors to consumer
           _put_or_stop(exc)
         finally:
+          if hasattr(src_iter, 'close'):
+            src_iter.close()
           _put_or_stop(sentinel)
 
       worker = threading.Thread(
@@ -282,12 +291,18 @@ def get_data_generator[T](
           yield item
       finally:
         stop_event.set()
+        while worker.is_alive():
+          while not out_q.empty():
+            try:
+              out_q.get_nowait()
+            except queue.Empty:
+              break
+          worker.join(timeout=0.05)
         while not out_q.empty():
           try:
             out_q.get_nowait()
           except queue.Empty:
             break
-        worker.join(timeout=2.0)
     finally:
       if (worker is None or not worker.is_alive()) and hasattr(src_iter, 'close'):
         src_iter.close()

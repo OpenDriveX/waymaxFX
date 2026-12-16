@@ -92,6 +92,8 @@ class ProgressionMetric(abstract_metric.AbstractMetric):
       sdc_y: jax.Array,
       sdc_valid: jax.Array,
       min_sq_per_path: jax.Array,
+      sdc_start_end_xy: tuple[jax.Array, jax.Array, jax.Array, jax.Array]
+      | None = None,
   ) -> abstract_metric.MetricResult:
     sdc_paths = simulator_state.sdc_paths
     if sdc_paths is None:
@@ -99,20 +101,23 @@ class ProgressionMetric(abstract_metric.AbstractMetric):
           'SimulatorState.sdc_paths required to compute the route progression '
           'metric.'
       )
-    is_sdc = simulator_state.object_metadata.is_sdc
-    log_traj = simulator_state.log_trajectory
-    sdc_x_start = datatypes.select_by_onehot(
-        log_traj.x[..., 0], is_sdc, keepdims=False
-    )
-    sdc_y_start = datatypes.select_by_onehot(
-        log_traj.y[..., 0], is_sdc, keepdims=False
-    )
-    sdc_x_end = datatypes.select_by_onehot(
-        log_traj.x[..., -1], is_sdc, keepdims=False
-    )
-    sdc_y_end = datatypes.select_by_onehot(
-        log_traj.y[..., -1], is_sdc, keepdims=False
-    )
+    if sdc_start_end_xy is not None:
+      sdc_x_start, sdc_y_start, sdc_x_end, sdc_y_end = sdc_start_end_xy
+    else:
+      is_sdc = simulator_state.object_metadata.is_sdc
+      log_traj = simulator_state.log_trajectory
+      sdc_x_start = datatypes.select_by_onehot(
+          log_traj.x[..., 0], is_sdc, keepdims=False
+      )
+      sdc_y_start = datatypes.select_by_onehot(
+          log_traj.y[..., 0], is_sdc, keepdims=False
+      )
+      sdc_x_end = datatypes.select_by_onehot(
+          log_traj.x[..., -1], is_sdc, keepdims=False
+      )
+      sdc_y_end = datatypes.select_by_onehot(
+          log_traj.y[..., -1], is_sdc, keepdims=False
+      )
 
     on_route_path = sdc_paths.on_route[..., 0] & sdc_valid[..., jnp.newaxis]
     sq_dist_path = jnp.where(on_route_path, min_sq_per_path, jnp.inf)

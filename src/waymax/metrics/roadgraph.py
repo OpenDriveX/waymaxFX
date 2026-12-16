@@ -470,7 +470,9 @@ def _signed_dist_block_math_exact(
     return s_x, s_y, xy_sq, sv, nl, idx1
 
   sx_b, sy_b, xy_sq_b, is_seg_winner, nl_b, idx1_b = _seg_vec_and_valid(best_idx)
-  sz_b = jnp.where(nl_b, (p0z_raw[idx1_b] - p0z_raw[best_idx]) * z_stretch, 0.0)
+  sz_b = jnp.where(
+      nl_b, p0z_raw[idx1_b] * z_stretch - p0z_raw[best_idx] * z_stretch, 0.0
+  )
   s_sq_b = xy_sq_b + sz_b * sz_b
   inv_b = jnp.where(
       is_seg_winner, 1.0 / jnp.where(is_seg_winner, s_sq_b, 1.0), 0.0
@@ -687,7 +689,9 @@ def _signed_dist_batched_math_exact(
 
   sx_b, sy_b, xy_sq_b, is_seg_winner, nl_b, idx1_b = _seg_vec_and_valid(best_idx)
   sz_b = jnp.where(
-      nl_b, (p0z_raw[b_idx, idx1_b] - p0z_raw[b_idx, best_idx]) * z_stretch, 0.0
+      nl_b,
+      p0z_raw[b_idx, idx1_b] * z_stretch - p0z_raw[b_idx, best_idx] * z_stretch,
+      0.0,
   )
   s_sq_b = xy_sq_b + sz_b * sz_b
   inv_b = jnp.where(
