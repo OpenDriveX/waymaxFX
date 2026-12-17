@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import functools
 import math
@@ -33,7 +34,7 @@ import numpy as np
 from waymax import config as _config
 from waymax import hardware as _hardware
 from waymax import mode as _mode
-from waymax.dataloader import tfrecord
+from waymax.dataloader import _pinned_host, tfrecord
 
 AUTOTUNE = -1
 
@@ -271,9 +272,17 @@ def get_data_generator[T](
     dataset._recycle_pool = recycle_pool
     max_pooled = max(4, dataset._prefetch_size + 4)
 
+    def _release_raw_to_global_pool(raw_dsts: Any) -> None:
+      if isinstance(raw_dsts, tuple) and len(raw_dsts) == 2:
+        _pinned_host.release_pinned_slabs(raw_dsts[1])
+
     def _recycle(raw_dsts: Any) -> None:
-      if raw_dsts is not None and recycle_pool.qsize() < max_pooled:
+      if raw_dsts is None:
+        return
+      if recycle_pool.qsize() < max_pooled:
         recycle_pool.put(raw_dsts)
+      else:
+        _release_raw_to_global_pool(raw_dsts)
 
     def _sync_and_recycle(
         prev_out: Any, prev_sync: Any, prev_raw: Any
@@ -290,12 +299,17 @@ def get_data_generator[T](
 
     src_iter = dataset._iter_with_recycle()
     worker: threading.Thread | None = None
+    first_raw_pending = False
+    out0: Any = None
+    sync0: Any = None
+    raw0: Any = None
     try:
       try:
         ex0, raw0 = next(src_iter)
       except StopIteration:
         return
       out0, sync0 = _run_postprocess(ex0)
+      first_raw_pending = raw0 is not None
       yield out0
 
       # Only start background H2D/postprocess prefetch once consumer requests
@@ -321,26 +335,34 @@ def get_data_generator[T](
         try:
           for ex, raw_dsts in src_iter:
             if stop_event.is_set():
+              _recycle(raw_dsts)
               break
-            res, sync_h = _run_postprocess(ex)
-            _sync_and_recycle(prev_out, prev_sync, prev_raw)
-            prev_out = res
-            prev_sync = sync_h
-            prev_raw = raw_dsts
+            try:
+              res, sync_h = _run_postprocess(ex)
+            except BaseException:
+              _recycle(raw_dsts)
+              raise
+            old_out, old_sync, old_raw = prev_out, prev_sync, prev_raw
+            prev_out, prev_sync, prev_raw = res, sync_h, raw_dsts
+            _sync_and_recycle(old_out, old_sync, old_raw)
             if not _put_or_stop(res):
               break
-          if not stop_event.is_set():
-            _sync_and_recycle(prev_out, prev_sync, prev_raw)
         except BaseException as exc:  # noqa: BLE001 - propagate worker errors to consumer
           _put_or_stop(exc)
         finally:
-          if hasattr(src_iter, 'close'):
-            src_iter.close()
-          _put_or_stop(sentinel)
+          try:
+            # Always await the last in-flight H2D before releasing pinned slabs.
+            with contextlib.suppress(Exception):
+              _sync_and_recycle(prev_out, prev_sync, prev_raw)
+          finally:
+            if hasattr(src_iter, 'close'):
+              src_iter.close()
+            _put_or_stop(sentinel)
 
       worker = threading.Thread(
           target=ctx.run, args=(_device_prefetch_worker,), daemon=True
       )
+      first_raw_pending = False
       worker.start()
       try:
         while True:
@@ -365,10 +387,14 @@ def get_data_generator[T](
           except queue.Empty:
             break
     finally:
+      if first_raw_pending and raw0 is not None:
+        # Single-batch generator closed before starting worker: await H2D of
+        # batch 0 before returning pinned slabs to the global pool.
+        _sync_and_recycle(out0, sync0, raw0)
       if (worker is None or not worker.is_alive()) and hasattr(src_iter, 'close'):
         src_iter.close()
       while not recycle_pool.empty():
         try:
-          recycle_pool.get_nowait()
+          _release_raw_to_global_pool(recycle_pool.get_nowait())
         except queue.Empty:
           break

@@ -769,6 +769,16 @@ class ExamplesDataset:
           continue
       return False
 
+    def _return_unused_raw(obj: Any) -> None:
+      if (
+          yield_raw_dsts
+          and self._recycle_pool is not None
+          and isinstance(obj, tuple)
+          and len(obj) == 2
+          and obj[1] is not None
+      ):
+        self._recycle_pool.put(obj[1])
+
     def _producer() -> None:
       stream_iter = self._batched_stream(
           yield_raw_dsts=yield_raw_dsts, stop_event=stop_event
@@ -776,10 +786,13 @@ class ExamplesDataset:
       try:
         for i, item in enumerate(stream_iter):
           if stop_event.is_set():
+            _return_unused_raw(item)
             break
           if self._take_count is not None and i >= self._take_count:
+            _return_unused_raw(item)
             break
           if not _put_or_stop(item):
+            _return_unused_raw(item)
             break
       except BaseException as exc:  # noqa: BLE001 - propagate worker errors to consumer thread
         _put_or_stop(exc)
@@ -805,13 +818,13 @@ class ExamplesDataset:
       while t.is_alive():
         while not q.empty():
           try:
-            q.get_nowait()
+            _return_unused_raw(q.get_nowait())
           except queue.Empty:
             break
         t.join(timeout=0.05)
       while not q.empty():
         try:
-          q.get_nowait()
+          _return_unused_raw(q.get_nowait())
         except queue.Empty:
           break
 

@@ -885,9 +885,12 @@ def _recommend_num_workers(
   if eff_cores <= 1:
     return 1
   if backend == 'gpu':
-    # 50-70% of effective physical cores, leaving >=1 core for host dispatch,
-    # capped at 16 to avoid thread/mmap contention.
-    target = math.floor(eff_cores * 0.70)
+    # Reserve 1 dedicated core for host dispatch & async H2D prefetch on compact
+    # allocations (<= 8 physical cores -> up to 7 workers), and scale at ~75%
+    # on larger hosts (capped at 16) to avoid thread/mmap contention.
+    target = (
+        eff_cores - 1 if eff_cores <= 8 else max(7, math.floor(eff_cores * 0.75))
+    )
     return max(1, min(_MAX_AUTO_GPU_WORKERS, eff_cores - 1, target))
   # CPU-only: share cores conservatively with XLA CPU compute threads.
   target = math.floor(eff_cores * 0.50)

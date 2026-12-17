@@ -728,6 +728,126 @@ class RoadgraphTest(test_utils.TestCase):
       for out in (a_1d, a_bat, m_1d, m_bat):
         self.assertAllEqual(jnp.sign(out), exp_sign)
 
+  def test_two_tier_window_16384_and_4corner_math_exact_parity(self):
+    """2-tier 8192/16384 window & 4-corner 1-pass math_exact match unwindowed ref."""
+    num_pts = 20000
+    rng = np.random.default_rng(2026)
+    queries = jnp.asarray(
+        np.concatenate(
+            [
+                rng.uniform(-10.0, 20.0, size=(24, 2)).astype(np.float32),
+                rng.uniform(-2.0, 2.0, size=(24, 1)).astype(np.float32),
+            ],
+            axis=-1,
+        )
+    )
+
+    def _build_scene(span_kind: str):
+      px = np.zeros(num_pts, dtype=np.float32)
+      py = np.zeros(num_pts, dtype=np.float32)
+      pz = np.zeros(num_pts, dtype=np.float32)
+      dx = np.zeros(num_pts, dtype=np.float32)
+      dy = np.zeros(num_pts, dtype=np.float32)
+      ids = np.arange(num_pts, dtype=np.int32)
+      em = np.zeros(num_pts, dtype=bool)
+      if span_kind == 'tier1_compact':
+        # Active span = 2000 (<= 8191 -> hits 8192 tier).
+        s0, s1 = 1000, 3000
+      elif span_kind == 'tier2_large_womd':
+        # Active span = 14002 (8192 <= span <= 16383 -> hits 16384 tier).
+        s0, s1 = 1500, 15500
+      else:
+        # Active span = 18502 (> 16383 -> hits full-array fallback).
+        s0, s1 = 500, 19000
+      # Place two valid road-edge segments at the endpoints of [s0, s1].
+      px[s0 : s0 + 3] = [0.0, 10.0, 10.0]
+      py[s0 : s0 + 3] = [0.0, 0.0, 10.0]
+      pz[s0 : s0 + 3] = [0.5, 0.5, 0.5]
+      dx[s0 : s0 + 3] = [1.0, 0.0, 0.0]
+      dy[s0 : s0 + 3] = [0.0, 1.0, 1.0]
+      ids[s0 : s0 + 3] = 77
+      em[s0 : s0 + 3] = True
+
+      px[s1 : s1 + 2] = [-5.0, -5.0]
+      py[s1 : s1 + 2] = [0.0, 15.0]
+      pz[s1 : s1 + 2] = [-0.25, -0.25]
+      dx[s1 : s1 + 2] = [0.0, 0.0]
+      dy[s1 : s1 + 2] = [1.0, 1.0]
+      ids[s1 : s1 + 2] = 88
+      em[s1 : s1 + 2] = True
+      return tuple(jnp.asarray(a) for a in (px, py, pz, em, dx, dy, ids))
+
+    for kind in ('tier1_compact', 'tier2_large_womd', 'tier3_overflow'):
+      p0x, p0y, p0z, em, dx_, dy_, ids = _build_scene(kind)
+      # Unwindowed references for both algo_exact and math_exact (bypassing 4-corner fast path).
+      ref_algo_idx = roadgraph._argmin_algo_1d(
+          queries[:, 0], queries[:, 1], queries[:, 2], p0x, p0y, p0z, em, 2.0
+      )
+      ref_math_idx = roadgraph._argmin_math_1d(
+          queries[:, 0], queries[:, 1], queries[:, 2] * 2.0,
+          p0x, p0y, p0z, em, ids, 2.0,
+      )
+      got_math_4_1d = roadgraph._argmin_math_1d(
+          queries[:4, 0], queries[:4, 1], queries[:4, 2] * 2.0,
+          p0x, p0y, p0z, em, ids, 2.0,
+      )
+      got_math_4_bat = roadgraph._argmin_math_batched(
+          queries[None, :4, 0], queries[None, :4, 1], queries[None, :4, 2] * 2.0,
+          p0x[None, :], p0y[None, :], p0z[None, :], em[None, :], ids[None, :], 2.0,
+      )[0]
+      self.assertAllEqual(got_math_4_1d, ref_math_idx[:4])
+      self.assertAllEqual(got_math_4_bat, ref_math_idx[:4])
+      self.assertEqual(ref_algo_idx.shape, (24,))
+
+      # Full signed distances: 1D == batched, and Q=4 == Q=24[:4] bit-exact across all tiers!
+      for q_slice in (queries[:4], queries):
+        a_1d = roadgraph._signed_dist_block_algo_exact(
+            q_slice[:, 0], q_slice[:, 1], q_slice[:, 2],
+            p0x, p0y, p0z, em, dx_, dy_, ids, 2.0,
+        )
+        a_bat = roadgraph._signed_dist_batched_algo_exact(
+            q_slice[None, :, 0], q_slice[None, :, 1], q_slice[None, :, 2],
+            p0x[None, :], p0y[None, :], p0z[None, :], em[None, :],
+            dx_[None, :], dy_[None, :], ids[None, :], 2.0,
+        )[0]
+        m_1d = roadgraph._signed_dist_block_math_exact(
+            q_slice[:, 0], q_slice[:, 1], q_slice[:, 2],
+            p0x, p0y, p0z, em, dx_, dy_, ids, 2.0,
+        )
+        m_bat = roadgraph._signed_dist_batched_math_exact(
+            q_slice[None, :, 0], q_slice[None, :, 1], q_slice[None, :, 2],
+            p0x[None, :], p0y[None, :], p0z[None, :], em[None, :],
+            dx_[None, :], dy_[None, :], ids[None, :], 2.0,
+        )[0]
+        self.assertAllClose(a_1d, a_bat, atol=0.0, rtol=0.0)
+        self.assertAllClose(m_1d, m_bat, atol=0.0, rtol=0.0)
+        if q_slice.shape[0] == 4:
+          m_full_24 = roadgraph._signed_dist_block_math_exact(
+              queries[:, 0], queries[:, 1], queries[:, 2],
+              p0x, p0y, p0z, em, dx_, dy_, ids, 2.0,
+          )
+          self.assertAllClose(m_1d, m_full_24[:4], atol=0.0, rtol=0.0)
+          self.assertAllClose(m_bat, m_full_24[:4], atol=0.0, rtol=0.0)
+
+    # NaN query parity in 4-corner _argmin_4way_reducer (NaN wins identically to jnp.argmin).
+    p0x, p0y, p0z, em, dx_, dy_, ids = _build_scene('tier1_compact')
+    q_nan = queries[:4].at[2, 0].set(jnp.nan)
+    q_nan_24 = queries.at[2, 0].set(jnp.nan)
+    ref_nan = roadgraph._argmin_math_1d(
+        q_nan_24[:, 0], q_nan_24[:, 1], q_nan_24[:, 2] * 2.0,
+        p0x, p0y, p0z, em, ids, 2.0,
+    )[:4]
+    got_nan_1d = roadgraph._argmin_math_1d(
+        q_nan[:, 0], q_nan[:, 1], q_nan[:, 2] * 2.0,
+        p0x, p0y, p0z, em, ids, 2.0,
+    )
+    got_nan_bat = roadgraph._argmin_math_batched(
+        q_nan[None, :, 0], q_nan[None, :, 1], q_nan[None, :, 2] * 2.0,
+        p0x[None, :], p0y[None, :], p0z[None, :], em[None, :], ids[None, :], 2.0,
+    )[0]
+    self.assertAllEqual(got_nan_1d, ref_nan)
+    self.assertAllEqual(got_nan_bat, ref_nan)
+
 
 if __name__ == '__main__':
   unittest.main()

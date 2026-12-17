@@ -262,6 +262,30 @@ class RoadgraphTest(test_utils.TestCase):
     self.assertNotIn(5, np.asarray(idx_256_jit[0]).tolist())
     self.assertNotIn(17, np.asarray(idx_256_jit[0]).tolist())
 
+  def test_topk_backend_dispatch_gpu_vs_cpu_parity(self):
+    """GPU direct top_k and CPU sort_key_val paths return identical indices."""
+    from unittest import mock
+
+    import numpy as np
+
+    rng = np.random.default_rng(99)
+    d = rng.choice(np.linspace(0.0, 50.0, 20, dtype=np.float32), size=(2, 600))
+    d[0, 3] = np.uint32(0xFFC00000).view(np.float32)  # -NaN
+    d[0, 9] = np.uint32(0x7FC00000).view(np.float32)  # +NaN
+    d[1, 12] = np.float32(np.inf)
+    d_j = jnp.asarray(d)
+
+    for k in (64, 255, 256, 400):
+      with mock.patch.object(jax, 'default_backend', return_value='cpu'):
+        idx_cpu = jax.jit(
+            functools.partial(roadgraph._topk_smallest_indices, topk=k)
+        )(d_j)
+      with mock.patch.object(jax, 'default_backend', return_value='gpu'):
+        idx_gpu = jax.jit(
+            functools.partial(roadgraph._topk_smallest_indices, topk=k)
+        )(d_j)
+      self.assertAllEqual(idx_cpu, idx_gpu)
+
 
 if __name__ == '__main__':
   unittest.main()

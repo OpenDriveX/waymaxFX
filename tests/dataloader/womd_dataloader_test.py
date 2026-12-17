@@ -910,6 +910,126 @@ class WomdDataloaderTest(test_utils.TestCase):
       ):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
+  def test_pinned_host_pool_lifecycle_auto_return_eviction_and_fallbacks(self):
+    """Pinned slab pool guards non-CUDA devices, auto-returns on drop, and falls back."""
+    import gc
+
+    from waymax.dataloader import _pinned_host as ph
+
+    # 1. is_cuda_gpu_active strictly rejects CPU, mocks, Metal, ROCm, TPU.
+    self.assertFalse(ph.is_cuda_gpu_active([]))
+    self.assertFalse(ph.is_cuda_gpu_active(jax.devices()))
+    mock_gpu = mock.MagicMock()
+    mock_gpu.platform = 'gpu'
+    self.assertFalse(ph.is_cuda_gpu_active([mock_gpu]))
+
+    class _FakeClient:
+      def __init__(self, pv: str):
+        self.platform_version = pv
+
+    FakeJaxDev = type(
+        '_FakeJaxDev',
+        (),
+        {'__module__': 'jaxlib._jax', 'platform': 'gpu', 'client': _FakeClient('cuda 13.0')},
+    )
+    FakeRocmDev = type(
+        '_FakeRocmDev',
+        (),
+        {'__module__': 'jaxlib._jax', 'platform': 'gpu', 'client': _FakeClient('rocm 6.2')},
+    )
+    FakeTpuDev = type(
+        '_FakeTpuDev',
+        (),
+        {'__module__': 'jaxlib._jax', 'platform': 'tpu', 'client': _FakeClient('tpu v5')},
+    )
+    self.assertTrue(ph.is_cuda_gpu_active([FakeJaxDev()]))
+    self.assertFalse(ph.is_cuda_gpu_active([FakeRocmDev()]))
+    self.assertFalse(ph.is_cuda_gpu_active([FakeTpuDev()]))
+
+    # 2. Mocked cudart: auto-return on drop reuses pinned slots without re-registering,
+    #    handles partial registration failure rollback, and unregisters cleanly on clear.
+    reg_calls: list[tuple[int, int]] = []
+    unreg_calls: list[int] = []
+    fail_on_call: list[int] = []
+
+    class _FakeCudart:
+      def cudaHostRegister(self, ptr, sz, flags):
+        del flags
+        if fail_on_call and len(reg_calls) == fail_on_call[0]:
+          return 1  # non-fatal error code
+        reg_calls.append((int(ptr.value), int(sz.value)))
+        return 0
+
+      def cudaHostUnregister(self, ptr):
+        unreg_calls.append(int(ptr.value))
+        return 0
+
+    dts = (np.dtype(np.float32), np.dtype(np.int32), np.dtype(np.bool_))
+    orig_disabled = ph._PINNING_DISABLED
+    orig_shut = ph._SHUTTING_DOWN
+    try:
+      ph.clear_pinned_slab_pool()
+      ph._PINNING_DISABLED = False
+      ph._SHUTTING_DOWN = False
+      with mock.patch.object(ph, '_load_cudart', return_value=_FakeCudart()):
+        holder = None
+        for _ in range(10):
+          slabs = ph.acquire_pinned_slabs((1024, 512, 256), dts)
+          self.assertIsNotNone(slabs)
+          self.assertTrue(ph.is_pinned_slabs(slabs))
+          for s in slabs:
+            self.assertIs(type(s), np.ndarray)
+            self.assertEqual(s.ctypes.data % ph._PAGE_ALIGN, 0)
+          holder = slabs
+        del holder, slabs, s
+        gc.collect()
+        # Ping-ponging across 10 iterations only registers 2 triples (6 slots), 0 unregisters.
+        self.assertEqual(len(reg_calls), 6)
+        self.assertEqual(len(unreg_calls), 0)
+        self.assertEqual(len(ph._IDLE_ORDER), 6)
+
+        ph.clear_pinned_slab_pool()
+        self.assertEqual(len(unreg_calls), 6)
+        self.assertEqual(ph._LIVE_BYTES, 0)
+
+        # Partial failure on slot 1 rolls back slot 0 into idle pool and returns None.
+        reg_calls.clear()
+        unreg_calls.clear()
+        fail_on_call.append(1)
+        res_fail = ph.acquire_pinned_slabs((2048, 1024, 512), dts)
+        self.assertIsNone(res_fail)
+        self.assertEqual(len(reg_calls), 1)
+        ph.clear_pinned_slab_pool()
+        self.assertEqual(len(unreg_calls), 1)
+        self.assertEqual(ph._LIVE_BYTES, 0)
+    finally:
+      ph.clear_pinned_slab_pool()
+      ph._PINNING_DISABLED = orig_disabled
+      ph._SHUTTING_DOWN = orig_shut
+
+    # 3. Unpinned slab size guard falls back to 38-array above MAX_UNPINNED_SLAB_BYTES.
+    raw_recs = list(womd_dataloader.tfrecord.iter_tfrecord_bytes([test_utils.ROUTE_DATA_PATH]))
+    cfg = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        max_num_objects=32,
+        max_num_rg_points=30000,
+        include_sdc_paths=True,
+        num_paths=test_utils.ROUTE_NUM_PATHS,
+        num_points_per_path=test_utils.ROUTE_NUM_POINTS_PER_PATH,
+        batch_dims=(2,),
+        repeat=None,
+    )
+    fn_unpin = womd_dataloader._make_sim_state_preprocess_fn(
+        cfg, soa_direct=True, use_slabs=True, pin_slabs=False
+    )
+    ex_small = fn_unpin._batch_filler(raw_recs[:2], target_batch_dims=(2,))
+    self.assertIsNotNone(getattr(ex_small, '_slabs', None))
+    with mock.patch.object(ph, 'MAX_UNPINNED_SLAB_BYTES', 1024):
+      ex_large = fn_unpin._batch_filler(raw_recs[:2], target_batch_dims=(2,))
+      self.assertIsNone(getattr(ex_large, '_slabs', None))
+      for k in ex_small:
+        np.testing.assert_array_equal(ex_large[k], ex_small[k])
+
 
 if __name__ == '__main__':
   unittest.main()

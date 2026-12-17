@@ -186,10 +186,15 @@ def _squared_l2_2d(
 def _topk_smallest_indices(
     valid_distances: jax.Array, topk: int
 ) -> jax.Array:
-  """Returns indices of the ``topk`` smallest distances with stable tie order."""
-  if topk < _SORT_TOPK_THRESHOLD:
+  """Returns indices of the ``topk`` smallest distances with stable tie order.
+
+  Uses ``sort_key_val`` for ``topk >= 256`` only on CPU (where XLA lowers
+  ``top_k`` to a slow single-threaded heap). On GPU/TPU, ``jax.lax.top_k``
+  fuses directly into a fast device selection kernel across all practical ``k``.
+  """
+  if topk < _SORT_TOPK_THRESHOLD or jax.default_backend() != 'cpu':
     # Canonicalize -NaN to +NaN so negating valid_distances places all NaNs last,
-    # matching sort_key_val ordering on the topk >= _SORT_TOPK_THRESHOLD path.
+    # matching sort_key_val ordering on the CPU sort path.
     canon_dist = jnp.where(
         jnp.isnan(valid_distances),
         jnp.asarray(jnp.nan, dtype=valid_distances.dtype),

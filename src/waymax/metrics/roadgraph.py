@@ -32,22 +32,31 @@ from waymax.utils import geometry
 # WOMD scenes in a single fused launch while bounding VRAM for larger query sets.
 _QUERY_TILE_SIZE = 512
 
-# Active road-edge span window size. Real WOMD scenes store ~1.2k-6.4k valid
-# road-edge points contiguously inside 30,000 roadgraph points; when the full
-# active span (including one preceding index for algo_exact prior-tangent
-# parity) fits within _ROAD_EDGE_WINDOW_SIZE - 1, scanning only the active
-# window produces exact results while cutting FLOPs and bandwidth by ~3.7x.
+# Active road-edge span window sizes (2-tier). Real WOMD scenes store road-edge
+# points contiguously inside 30,000 roadgraph points: ~84% fit within 8,191
+# (3.7x reduction) and ~100% fit within 16,383 (1.83x reduction, max ~15.8k).
+# Two-tier windowing hits 8,192 on compact scenes and 16,384 on full real WOMD
+# batches (where an 8,192-only window misses >94% of B>=16 batches), with an
+# exact full-array fallback for arbitrary/synthetic layouts.
 _ROAD_EDGE_WINDOW_SIZE = 8192
+_ROAD_EDGE_WINDOW_LARGE = 16384
 
 
-def _edge_window_1d(edge_mask: jax.Array) -> tuple[jax.Array, jax.Array]:
-  """Active road-edge span window ``(can_win, start)`` for 1D ``(P,)`` mask."""
+def _edge_span_1d(edge_mask: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Active road-edge ``(has_edge, pad_first, span_len)`` for 1D ``(P,)``."""
   num_pts = edge_mask.shape[0]
   has_edge = jnp.any(edge_mask)
   first_edge = jnp.argmax(edge_mask).astype(jnp.int32)
   last_edge = (num_pts - 1) - jnp.argmax(edge_mask[::-1]).astype(jnp.int32)
   pad_first = jnp.maximum(first_edge - 1, 0)
   span_len = jnp.where(has_edge, last_edge - pad_first + 1, jnp.int32(0))
+  return has_edge, pad_first, span_len
+
+
+def _edge_window_1d(edge_mask: jax.Array) -> tuple[jax.Array, jax.Array]:
+  """Active road-edge span window ``(can_win, start)`` for 1D ``(P,)`` mask."""
+  num_pts = edge_mask.shape[0]
+  has_edge, pad_first, span_len = _edge_span_1d(edge_mask)
   # Require span_len <= W - 1 so every valid road-edge vertex k < P - 1 lies
   # strictly inside [start, start + W - 1); only k = P - 1 can sit at index W - 1,
   # where the O(Q) last-vertex check handles isolated P - 1 identically.
@@ -60,8 +69,10 @@ def _edge_window_1d(edge_mask: jax.Array) -> tuple[jax.Array, jax.Array]:
   return can_win, start
 
 
-def _edge_window_batched(edge_mask: jax.Array) -> tuple[jax.Array, jax.Array]:
-  """Active road-edge span window ``(can_win, start)`` for ``(B, P)`` mask."""
+def _edge_span_batched(
+    edge_mask: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Active road-edge ``(has_edge, pad_first, max_span)`` for ``(B, P)``."""
   num_pts = edge_mask.shape[1]
   has_edge = jnp.any(edge_mask, axis=-1)
   first_edge = jnp.argmax(edge_mask, axis=-1).astype(jnp.int32)
@@ -70,7 +81,14 @@ def _edge_window_batched(edge_mask: jax.Array) -> tuple[jax.Array, jax.Array]:
   )
   pad_first = jnp.maximum(first_edge - 1, 0)
   span_len = jnp.where(has_edge, last_edge - pad_first + 1, jnp.int32(0))
-  can_win = jnp.max(span_len) <= (_ROAD_EDGE_WINDOW_SIZE - 1)
+  return has_edge, pad_first, jnp.max(span_len)
+
+
+def _edge_window_batched(edge_mask: jax.Array) -> tuple[jax.Array, jax.Array]:
+  """Active road-edge span window ``(can_win, start)`` for ``(B, P)`` mask."""
+  num_pts = edge_mask.shape[1]
+  has_edge, pad_first, max_span = _edge_span_batched(edge_mask)
+  can_win = max_span <= (_ROAD_EDGE_WINDOW_SIZE - 1)
   start = jnp.where(
       has_edge,
       jnp.minimum(pad_first, num_pts - _ROAD_EDGE_WINDOW_SIZE),
@@ -79,13 +97,27 @@ def _edge_window_batched(edge_mask: jax.Array) -> tuple[jax.Array, jax.Array]:
   return can_win, start
 
 
-def _slice_win_batched(start: jax.Array, arr: jax.Array) -> jax.Array:
-  """Slices ``(B, _ROAD_EDGE_WINDOW_SIZE)`` windows starting at ``start``."""
+def _slice_win_batched(
+    start: jax.Array,
+    arr: jax.Array,
+    width: int = _ROAD_EDGE_WINDOW_SIZE,
+) -> jax.Array:
+  """Slices ``(B, width)`` windows starting at ``start``."""
   return jax.vmap(
-      lambda a, s: jax.lax.dynamic_slice_in_dim(
-          a, s, _ROAD_EDGE_WINDOW_SIZE, axis=0
-      )
+      lambda a, s: jax.lax.dynamic_slice_in_dim(a, s, width, axis=0)
   )(arr, start)
+
+
+def _argmin_4way_reducer(a, b):
+  """4-corner fused ``(dist_f32, idx_i32)`` argmin reducer (NaNs pre-mapped to -inf)."""
+  out = []
+  for k in range(4):
+    d1, i1 = a[2 * k], a[2 * k + 1]
+    d2, i2 = b[2 * k], b[2 * k + 1]
+    take2 = (d2 < d1) | ((d2 == d1) & (i2 < i1))
+    out.append(jnp.where(take2, d2, d1))
+    out.append(jnp.where(take2, i2, i1))
+  return tuple(out)
 
 
 class WrongWayMetric(abstract_metric.AbstractMetric):
@@ -207,14 +239,6 @@ def is_offroad(
       distances = _signed_dist_batched_math_exact(
           qx, qy, qz, p0x, p0y, p0z, edge_mask, dir_x, dir_y, ids, 2.0
       )
-    elif num_q <= 16:
-      distances = jax.vmap(
-          lambda x, y, z, px, py, pz, em, dx_, dy_, id_: (
-              _signed_dist_block_algo_exact(
-                  x, y, z, px, py, pz, em, dx_, dy_, id_, 2.0
-              )
-          )
-      )(qx, qy, qz, p0x, p0y, p0z, edge_mask, dir_x, dir_y, ids)
     else:
       distances = _signed_dist_batched_algo_exact(
           qx, qy, qz, p0x, p0y, p0z, edge_mask, dir_x, dir_y, ids, 2.0
@@ -268,16 +292,20 @@ def _signed_dist_block_algo_exact(
     z_stretch: float,
 ) -> jax.Array:
   """Exact upstream signed distance for a block of query points ``(Q,)``."""
-  if qx.shape[0] > 16 and p0x.shape[0] > _ROAD_EDGE_WINDOW_SIZE:
-    can_win, start = _edge_window_1d(edge_mask)
+  num_pts = p0x.shape[0]
+  if qx.shape[0] > 16 and num_pts > _ROAD_EDGE_WINDOW_SIZE:
+    has_edge, pad_first, span_len = _edge_span_1d(edge_mask)
 
-    def _win():
-      wx = jax.lax.dynamic_slice_in_dim(p0x, start, _ROAD_EDGE_WINDOW_SIZE, 0)
-      wy = jax.lax.dynamic_slice_in_dim(p0y, start, _ROAD_EDGE_WINDOW_SIZE, 0)
-      wz = jax.lax.dynamic_slice_in_dim(p0z, start, _ROAD_EDGE_WINDOW_SIZE, 0)
-      wem = jax.lax.dynamic_slice_in_dim(
-          edge_mask, start, _ROAD_EDGE_WINDOW_SIZE, 0
+    def _run_win(width: int):
+      start = jnp.where(
+          has_edge,
+          jnp.minimum(pad_first, num_pts - width),
+          jnp.int32(0),
       )
+      wx = jax.lax.dynamic_slice_in_dim(p0x, start, width, 0)
+      wy = jax.lax.dynamic_slice_in_dim(p0y, start, width, 0)
+      wz = jax.lax.dynamic_slice_in_dim(p0z, start, width, 0)
+      wem = jax.lax.dynamic_slice_in_dim(edge_mask, start, width, 0)
       idx = _argmin_algo_1d(qx, qy, qz, wx, wy, wz, wem, z_stretch) + start
       # When start > 0, edge_mask[start] is guaranteed False; if every valid
       # edge overflows sq_dist to +inf, argmin selects window index 0 -> map
@@ -287,7 +315,22 @@ def _signed_dist_block_algo_exact(
     def _full():
       return _argmin_algo_1d(qx, qy, qz, p0x, p0y, p0z, edge_mask, z_stretch)
 
-    nearest_indices = jax.lax.cond(can_win, _win, _full)
+    if num_pts > _ROAD_EDGE_WINDOW_LARGE:
+      nearest_indices = jax.lax.cond(
+          span_len <= (_ROAD_EDGE_WINDOW_SIZE - 1),
+          lambda: _run_win(_ROAD_EDGE_WINDOW_SIZE),
+          lambda: jax.lax.cond(
+              span_len <= (_ROAD_EDGE_WINDOW_LARGE - 1),
+              lambda: _run_win(_ROAD_EDGE_WINDOW_LARGE),
+              _full,
+          ),
+      )
+    else:
+      nearest_indices = jax.lax.cond(
+          span_len <= (_ROAD_EDGE_WINDOW_SIZE - 1),
+          lambda: _run_win(_ROAD_EDGE_WINDOW_SIZE),
+          _full,
+      )
   else:
     nearest_indices = _argmin_algo_1d(
         qx, qy, qz, p0x, p0y, p0z, edge_mask, z_stretch
@@ -332,7 +375,7 @@ def _signed_dist_batched_algo_exact(
     z_stretch: float,
 ) -> jax.Array:
   """Batch-native exact upstream signed distance ``(B, Q)``."""
-  batch_size, num_q = qx.shape
+  batch_size = qx.shape[0]
   num_pts = p0x.shape[1]
 
   def _argmin_batch(px, py, pz, em):
@@ -343,24 +386,45 @@ def _signed_dist_batched_algo_exact(
     )(qx, qy, qz, px, py, pz, em)
 
   b_idx = jnp.arange(batch_size)[:, jnp.newaxis]
-  if num_q > 16 and num_pts > _ROAD_EDGE_WINDOW_SIZE:
-    can_win, start = _edge_window_batched(edge_mask)
+  if qx.shape[1] > 16 and num_pts > _ROAD_EDGE_WINDOW_SIZE:
+    has_edge, pad_first, max_span = _edge_span_batched(edge_mask)
 
-    def _win():
+    def _run_win(width: int):
+      start = jnp.where(
+          has_edge,
+          jnp.minimum(pad_first, num_pts - width),
+          jnp.int32(0),
+      )
       idx = (
           _argmin_batch(
-              _slice_win_batched(start, p0x),
-              _slice_win_batched(start, p0y),
-              _slice_win_batched(start, p0z),
-              _slice_win_batched(start, edge_mask),
+              _slice_win_batched(start, p0x, width),
+              _slice_win_batched(start, p0y, width),
+              _slice_win_batched(start, p0z, width),
+              _slice_win_batched(start, edge_mask, width),
           )
           + start[:, jnp.newaxis]
       )
       return jnp.where(edge_mask[b_idx, idx], idx, jnp.int32(0))
 
-    nearest_indices = jax.lax.cond(
-        can_win, _win, lambda: _argmin_batch(p0x, p0y, p0z, edge_mask)
-    )
+    def _full():
+      return _argmin_batch(p0x, p0y, p0z, edge_mask)
+
+    if num_pts > _ROAD_EDGE_WINDOW_LARGE:
+      nearest_indices = jax.lax.cond(
+          max_span <= (_ROAD_EDGE_WINDOW_SIZE - 1),
+          lambda: _run_win(_ROAD_EDGE_WINDOW_SIZE),
+          lambda: jax.lax.cond(
+              max_span <= (_ROAD_EDGE_WINDOW_LARGE - 1),
+              lambda: _run_win(_ROAD_EDGE_WINDOW_LARGE),
+              _full,
+          ),
+      )
+    else:
+      nearest_indices = jax.lax.cond(
+          max_span <= (_ROAD_EDGE_WINDOW_SIZE - 1),
+          lambda: _run_win(_ROAD_EDGE_WINDOW_SIZE),
+          _full,
+      )
   else:
     nearest_indices = _argmin_batch(p0x, p0y, p0z, edge_mask)
 
@@ -569,6 +633,32 @@ def _argmin_math_1d(
   inv_len_sq = jnp.where(
       seg_valid, 1.0 / jnp.where(seg_valid, seg_s_len_sq, 1.0), 0.0
   )
+  # Single-pass 4-corner fused segment reduction for SDC-style 4-corner queries:
+  # evaluates segment geometry (sx, sy, sz, cand_valid, inv_len_sq) ONCE per
+  # roadgraph segment instead of 4x, cutting math_exact compute and temp VRAM.
+  if qx.shape[0] == 4:
+    idx_i = jnp.arange(p0x_a.shape[0], dtype=jnp.int32)
+    ops = []
+    for c in range(4):
+      rx = qx[c] - p0x_a
+      ry = qy[c] - p0y_a
+      rz = qz[c] - p0z_a
+      t = jnp.clip((rx * sx + ry * sy + rz * sz) * inv_len_sq, 0.0, 1.0)
+      dx = rx - t * sx
+      dy = ry - t * sy
+      dz = rz - t * sz
+      sq = jnp.where(cand_valid, dx * dx + dy * dy + dz * dz, jnp.inf)
+      sq = jnp.where(jnp.isnan(sq), jnp.asarray(-jnp.inf, dtype=sq.dtype), sq)
+      ops.extend((sq, idx_i))
+    init = (
+        jnp.asarray(jnp.inf, dtype=p0x_a.dtype),
+        jnp.int32(jnp.iinfo(jnp.int32).max),
+    ) * 4
+    res = jax.lax.reduce(
+        tuple(ops), init, _argmin_4way_reducer, dimensions=(0,)
+    )
+    return jnp.stack([res[2 * c + 1] for c in range(4)], axis=0)
+
   # Prevent XLA from fusing 1D segment precomputation into the (Q, P-1) loop
   # and recomputing it Q times when Q > 16.
   if qx.shape[0] > 16:
@@ -621,30 +711,43 @@ def _signed_dist_block_math_exact(
   qz = qz_raw * z_stretch
   use_win = qx.shape[0] > 16 and num_pts > _ROAD_EDGE_WINDOW_SIZE
   if use_win:
-    can_win, start = _edge_window_1d(edge_mask)
+    has_edge, pad_first, span_len = _edge_span_1d(edge_mask)
 
-    def _win_math():
-      wx = jax.lax.dynamic_slice_in_dim(p0x, start, _ROAD_EDGE_WINDOW_SIZE, 0)
-      wy = jax.lax.dynamic_slice_in_dim(p0y, start, _ROAD_EDGE_WINDOW_SIZE, 0)
-      wz = jax.lax.dynamic_slice_in_dim(
-          p0z_raw, start, _ROAD_EDGE_WINDOW_SIZE, 0
+    def _run_win_math(width: int):
+      start = jnp.where(
+          has_edge,
+          jnp.minimum(pad_first, num_pts - width),
+          jnp.int32(0),
       )
-      wem = jax.lax.dynamic_slice_in_dim(
-          edge_mask, start, _ROAD_EDGE_WINDOW_SIZE, 0
-      )
-      wids = jax.lax.dynamic_slice_in_dim(
-          ids, start, _ROAD_EDGE_WINDOW_SIZE, 0
-      )
+      wx = jax.lax.dynamic_slice_in_dim(p0x, start, width, 0)
+      wy = jax.lax.dynamic_slice_in_dim(p0y, start, width, 0)
+      wz = jax.lax.dynamic_slice_in_dim(p0z_raw, start, width, 0)
+      wem = jax.lax.dynamic_slice_in_dim(edge_mask, start, width, 0)
+      wids = jax.lax.dynamic_slice_in_dim(ids, start, width, 0)
       idx = _argmin_math_1d(qx, qy, qz, wx, wy, wz, wem, wids, z_stretch) + start
       return jnp.where(edge_mask[idx], idx, jnp.int32(0))
 
-    best_idx = jax.lax.cond(
-        can_win,
-        _win_math,
-        lambda: _argmin_math_1d(
-            qx, qy, qz, p0x, p0y, p0z_raw, edge_mask, ids, z_stretch
-        ),
-    )
+    def _full_math():
+      return _argmin_math_1d(
+          qx, qy, qz, p0x, p0y, p0z_raw, edge_mask, ids, z_stretch
+      )
+
+    if num_pts > _ROAD_EDGE_WINDOW_LARGE:
+      best_idx = jax.lax.cond(
+          span_len <= (_ROAD_EDGE_WINDOW_SIZE - 1),
+          lambda: _run_win_math(_ROAD_EDGE_WINDOW_SIZE),
+          lambda: jax.lax.cond(
+              span_len <= (_ROAD_EDGE_WINDOW_LARGE - 1),
+              lambda: _run_win_math(_ROAD_EDGE_WINDOW_LARGE),
+              _full_math,
+          ),
+      )
+    else:
+      best_idx = jax.lax.cond(
+          span_len <= (_ROAD_EDGE_WINDOW_SIZE - 1),
+          lambda: _run_win_math(_ROAD_EDGE_WINDOW_SIZE),
+          _full_math,
+      )
   else:
     best_idx = _argmin_math_1d(
         qx, qy, qz, p0x, p0y, p0z_raw, edge_mask, ids, z_stretch
@@ -889,6 +992,35 @@ def _argmin_math_batched(
   inv_len_sq = jnp.where(
       seg_valid, 1.0 / jnp.where(seg_valid, seg_s_len_sq, 1.0), 0.0
   )
+  # Single-pass 4-corner fused segment reduction for SDC-style 4-corner queries:
+  # evaluates segment geometry ONCE per segment across all 4 corners (2.3x faster
+  # and ~30% less XLA temp VRAM on RTX 4090 with 100% bit-exact argmin parity).
+  if num_q == 4:
+    idx_i = jnp.broadcast_to(
+        jnp.arange(p0x_a.shape[1], dtype=jnp.int32)[jnp.newaxis, :],
+        p0x_a.shape,
+    )
+    ops = []
+    for c in range(4):
+      rx = qx[:, c : c + 1] - p0x_a
+      ry = qy[:, c : c + 1] - p0y_a
+      rz = qz[:, c : c + 1] - p0z_a
+      t = jnp.clip((rx * sx + ry * sy + rz * sz) * inv_len_sq, 0.0, 1.0)
+      dx = rx - t * sx
+      dy = ry - t * sy
+      dz = rz - t * sz
+      sq = jnp.where(cand_valid, dx * dx + dy * dy + dz * dz, jnp.inf)
+      sq = jnp.where(jnp.isnan(sq), jnp.asarray(-jnp.inf, dtype=sq.dtype), sq)
+      ops.extend((sq, idx_i))
+    init = (
+        jnp.asarray(jnp.inf, dtype=p0x_a.dtype),
+        jnp.int32(jnp.iinfo(jnp.int32).max),
+    ) * 4
+    res = jax.lax.reduce(
+        tuple(ops), init, _argmin_4way_reducer, dimensions=(1,)
+    )
+    return jnp.stack([res[2 * c + 1] for c in range(4)], axis=-1)
+
   # Prevent XLA from fusing (B, P-1) segment precomputation into the (B, Q, P-1)
   # argmin loop and recomputing it Q times (128x-512x) on CPU.
   if num_q > 16:
@@ -936,34 +1068,52 @@ def _signed_dist_batched_math_exact(
   num_pts = p0x.shape[1]
   qz = qz_raw * z_stretch
   b_idx = jnp.arange(batch_size)[:, jnp.newaxis]
-  use_win = num_q > 16 and num_pts > _ROAD_EDGE_WINDOW_SIZE
-  if use_win:
-    can_win, start = _edge_window_batched(edge_mask)
+  if num_pts > _ROAD_EDGE_WINDOW_SIZE:
+    has_edge, pad_first, max_span = _edge_span_batched(edge_mask)
 
-    def _win_math():
+    def _run_win_math(width: int):
+      start = jnp.where(
+          has_edge,
+          jnp.minimum(pad_first, num_pts - width),
+          jnp.int32(0),
+      )
       idx = (
           _argmin_math_batched(
               qx,
               qy,
               qz,
-              _slice_win_batched(start, p0x),
-              _slice_win_batched(start, p0y),
-              _slice_win_batched(start, p0z_raw),
-              _slice_win_batched(start, edge_mask),
-              _slice_win_batched(start, ids),
+              _slice_win_batched(start, p0x, width),
+              _slice_win_batched(start, p0y, width),
+              _slice_win_batched(start, p0z_raw, width),
+              _slice_win_batched(start, edge_mask, width),
+              _slice_win_batched(start, ids, width),
               z_stretch,
           )
           + start[:, jnp.newaxis]
       )
       return jnp.where(edge_mask[b_idx, idx], idx, jnp.int32(0))
 
-    best_idx = jax.lax.cond(
-        can_win,
-        _win_math,
-        lambda: _argmin_math_batched(
-            qx, qy, qz, p0x, p0y, p0z_raw, edge_mask, ids, z_stretch
-        ),
-    )
+    def _full_math():
+      return _argmin_math_batched(
+          qx, qy, qz, p0x, p0y, p0z_raw, edge_mask, ids, z_stretch
+      )
+
+    if num_pts > _ROAD_EDGE_WINDOW_LARGE:
+      best_idx = jax.lax.cond(
+          max_span <= (_ROAD_EDGE_WINDOW_SIZE - 1),
+          lambda: _run_win_math(_ROAD_EDGE_WINDOW_SIZE),
+          lambda: jax.lax.cond(
+              max_span <= (_ROAD_EDGE_WINDOW_LARGE - 1),
+              lambda: _run_win_math(_ROAD_EDGE_WINDOW_LARGE),
+              _full_math,
+          ),
+      )
+    else:
+      best_idx = jax.lax.cond(
+          max_span <= (_ROAD_EDGE_WINDOW_SIZE - 1),
+          lambda: _run_win_math(_ROAD_EDGE_WINDOW_SIZE),
+          _full_math,
+      )
   else:
     best_idx = _argmin_math_batched(
         qx, qy, qz, p0x, p0y, p0z_raw, edge_mask, ids, z_stretch

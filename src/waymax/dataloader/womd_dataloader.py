@@ -29,6 +29,7 @@ import numpy as np
 
 from waymax import config as _config
 from waymax.dataloader import (
+    _pinned_host,
     dataloader_utils,
     proto_wire,
     tfrecord,
@@ -154,6 +155,7 @@ def _make_sim_state_preprocess_fn(
     *,
     soa_direct: bool = False,
     use_slabs: bool = False,
+    pin_slabs: bool | None = None,
 ):
   """Builds a compact zero-copy-compatible parser for ``simulator_state_generator``.
 
@@ -407,6 +409,11 @@ def _make_sim_state_preprocess_fn(
         and use_slabs
         and all(dt in _SLAB_DTYPE_TO_IDX for dt in out_dtypes_t)
     )
+    if use_slabs and pin_slabs is None:
+      pin_slabs = _pinned_host.is_cuda_gpu_active(
+          dataloader_utils.jax.devices()
+      )
+    pin_slabs_eff = bool(use_slabs and pin_slabs)
     out_slab_indices_t = (
         tuple(_SLAB_DTYPE_TO_IDX[dt] for dt in out_dtypes_t)
         if use_slabs
@@ -445,13 +452,32 @@ def _make_sim_state_preprocess_fn(
 
     def _alloc_slabs_and_dsts(
         bs: int,
-    ) -> tuple[list[np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    ) -> tuple[
+        list[np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray] | None
+    ]:
       totals, raw_slices, _ = _slab_layout(bs)
-      slabs = (
-          _empty_aligned64((totals[0],), _SLAB_DTYPES[0]),
-          _empty_aligned64((totals[1],), _SLAB_DTYPES[1]),
-          _empty_aligned64((totals[2],), _SLAB_DTYPES[2]),
-      )
+      slabs: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+      if pin_slabs_eff:
+        slabs = _pinned_host.acquire_pinned_slabs(totals, _SLAB_DTYPES)
+      if slabs is None:
+        slab_bytes = sum(
+            int(n) * int(dt.itemsize)
+            for n, dt in zip(totals, _SLAB_DTYPES, strict=True)
+        )
+        # Unpinned >40 MiB slabs stall PJRT pageable bounce copies (2x-2.4x
+        # slower than per-field arrays at B=64/128). Fall back cleanly to
+        # per-field 64B-aligned arrays whenever pinning is unavailable.
+        if slab_bytes > _pinned_host.MAX_UNPINNED_SLAB_BYTES:
+          shape_prefix = (bs,) if bs > 0 else ()
+          return [
+              _empty_aligned64((*shape_prefix, *sh), dt)
+              for sh, dt in zip(out_shapes_t, out_dtypes_t, strict=True)
+          ], None
+        slabs = (
+            _empty_aligned64((totals[0],), _SLAB_DTYPES[0]),
+            _empty_aligned64((totals[1],), _SLAB_DTYPES[1]),
+            _empty_aligned64((totals[2],), _SLAB_DTYPES[2]),
+        )
       dsts = [
           slabs[si][st:en].reshape((bs, *sh) if bs > 0 else sh)
           for (si, st, en), sh in zip(raw_slices, out_shapes_t, strict=True)
@@ -526,6 +552,12 @@ def _make_sim_state_preprocess_fn(
                 and cached[0][0].shape[0] == bs
             ):
               return cached[0], cached[1]
+            if (
+                isinstance(cached, list)
+                and len(cached) == len(out_shapes_t)
+                and cached[0].shape[0] == bs
+            ):
+              return cached, None
           elif (
               isinstance(cached, list)
               and len(cached) == len(out_shapes_t)
@@ -754,18 +786,24 @@ def simulator_state_generator(
       config.aggregate_timesteps and proto_wire.HAS_C_ACCELERATOR
   )
   # Pack SoA fields into 3 contiguous typed slabs on single-device discrete
-  # accelerators (GPU/TPU), cutting H2D transfers from 38 -> 3 with pre-faulted
-  # buffer recycling. On CPU and unified-memory backends, keep per-field
-  # 64B-aligned arrays so buffers are never recycled out from under zero-copy
-  # views or mmap/munmap-faulted as a >200 MiB slab per batch.
+  # accelerators (GPU/TPU), using process-wide cached CUDA-pinned host memory
+  # for zero-bounce PCIe DMA when available (and falling back to per-field
+  # arrays above 40 MiB when unpinned). On CPU and unified-memory backends,
+  # keep per-field 64B-aligned arrays for zero-copy DLPack without recycling.
+  active_devices = dataloader_utils.jax.devices() if use_soa_direct else ()
   use_slabs = (
       use_soa_direct
       and not config.distributed
-      and dataloader_utils.jax.devices()[0].platform in ('gpu', 'tpu')
+      and bool(active_devices)
+      and active_devices[0].platform in ('gpu', 'tpu')
   )
+  pin_slabs = use_slabs and _pinned_host.is_cuda_gpu_active(active_devices)
   if config.aggregate_timesteps:
     parse_and_preprocess = _make_sim_state_preprocess_fn(
-        config, soa_direct=use_soa_direct, use_slabs=use_slabs
+        config,
+        soa_direct=use_soa_direct,
+        use_slabs=use_slabs,
+        pin_slabs=pin_slabs,
     )
   else:
     parse_and_preprocess = functools.partial(

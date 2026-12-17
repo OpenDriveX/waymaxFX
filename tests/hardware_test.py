@@ -121,6 +121,16 @@ class HardwareAdaptiveTest(test_utils.TestCase):
       self.assertEqual(rec.prefetch_size, 4)
       prev_bs = rec.batch_size
 
+    # GPU worker scaling leaves >=1 dedicated dispatch core and caps at 16.
+    for cores, expected_nw in ((1, 1), (2, 1), (4, 3), (8, 7), (12, 9), (16, 12), (32, 16)):
+      hw_c = _make_hw(
+          physical_cores=cores,
+          available_ram_gib=128.0,
+          gpus=(_gpu(0, 24.0, 23.0, 'RTX 4090'),),
+      )
+      rec_c = hardware.recommend_runtime_config(hardware=hw_c)
+      self.assertEqual(rec_c.num_workers, expected_nw, msg=f'cores={cores}')
+
   def test_xla_mem_fraction_and_low_free_vram_safeguards(self):
     """Respects XLA_PYTHON_CLIENT_MEM_FRACTION and falls back when GPU is crowded."""
     hw_frac = _make_hw(
