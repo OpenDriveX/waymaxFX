@@ -36,6 +36,16 @@ static int g_has_avx2 = 0;
 #define WAYMAX_LITTLE_ENDIAN 0
 #endif
 
+#if defined(_MSC_VER)
+#define WAYMAX_RESTRICT __restrict
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
+#define WAYMAX_RESTRICT restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define WAYMAX_RESTRICT __restrict__
+#else
+#define WAYMAX_RESTRICT
+#endif
+
 /* Dtype codes matching waymax.dataloader.proto_wire */
 #define DT_FLOAT32 0
 #define DT_INT64   1
@@ -195,11 +205,18 @@ static inline void store_float_at(void *dst, int dtype_code, Py_ssize_t idx, flo
   }
 }
 
+static inline int ranges_disjoint(
+    const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
+  uintptr_t a0 = (uintptr_t)a;
+  uintptr_t b0 = (uintptr_t)b;
+  return (a0 <= b0) ? (b0 - a0 >= a_bytes) : (a0 - b0 >= b_bytes);
+}
+
 static inline void deinterleave_3_f32_scalar(
-    const uint8_t * restrict src,
-    float * restrict d0,
-    float * restrict d1,
-    float * restrict d2,
+    const uint8_t * WAYMAX_RESTRICT src,
+    float * WAYMAX_RESTRICT d0,
+    float * WAYMAX_RESTRICT d1,
+    float * WAYMAX_RESTRICT d2,
     Py_ssize_t n_triples) {
   Py_ssize_t i = 0;
   for (; i + 4 <= n_triples; i += 4) {
@@ -224,10 +241,10 @@ static inline void deinterleave_3_f32_scalar(
 #if WAYMAX_HAVE_X86_AVX2_DISPATCH
 __attribute__((target("avx2")))
 static void deinterleave_3_f32_avx2(
-    const uint8_t * restrict src,
-    float * restrict d0,
-    float * restrict d1,
-    float * restrict d2,
+    const uint8_t * WAYMAX_RESTRICT src,
+    float * WAYMAX_RESTRICT d0,
+    float * WAYMAX_RESTRICT d1,
+    float * WAYMAX_RESTRICT d2,
     Py_ssize_t n_triples) {
   Py_ssize_t i = 0;
   for (; i + 8 <= n_triples; i += 8) {
@@ -265,7 +282,17 @@ static void deinterleave_3_f32_avx2(
 
 static inline void deinterleave_3_f32(
     const uint8_t *src, float *d0, float *d1, float *d2, Py_ssize_t n_triples) {
-  if (d0 != d1 && d1 != d2 && d0 != d2) {
+  if (n_triples <= 0) {
+    return;
+  }
+  size_t dst_bytes = (size_t)n_triples * sizeof(float);
+  size_t src_bytes = (size_t)n_triples * 3 * sizeof(float);
+  if (ranges_disjoint(d0, dst_bytes, d1, dst_bytes) &&
+      ranges_disjoint(d1, dst_bytes, d2, dst_bytes) &&
+      ranges_disjoint(d0, dst_bytes, d2, dst_bytes) &&
+      ranges_disjoint(src, src_bytes, d0, dst_bytes) &&
+      ranges_disjoint(src, src_bytes, d1, dst_bytes) &&
+      ranges_disjoint(src, src_bytes, d2, dst_bytes)) {
 #if WAYMAX_HAVE_X86_AVX2_DISPATCH
     if (g_has_avx2 && n_triples >= 8) {
       deinterleave_3_f32_avx2(src, d0, d1, d2, n_triples);

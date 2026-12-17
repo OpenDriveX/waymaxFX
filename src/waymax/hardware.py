@@ -314,6 +314,14 @@ def _detect_physical_cores(
   return max(1, len(affinity_cpus))
 
 
+def _is_dir_safe(path: Path) -> bool:
+  """Returns True if ``path`` is an accessible directory, ignoring OSError."""
+  try:
+    return path.is_dir()
+  except OSError:
+    return False
+
+
 def _ancestor_dirs(base: Path, relpath: str) -> list[Path]:
   """Returns existing cgroup directories from leaf up to ``base`` (inclusive)."""
   dirs: list[Path] = []
@@ -321,13 +329,13 @@ def _ancestor_dirs(base: Path, relpath: str) -> list[Path]:
   cur = (base / clean) if clean else base
   seen: set[Path] = set()
   while True:
-    if cur not in seen and cur.is_dir():
+    if cur not in seen and _is_dir_safe(cur):
       seen.add(cur)
       dirs.append(cur)
     if cur == base or cur.parent == cur:
       break
     cur = cur.parent
-  if base not in seen and base.is_dir():
+  if base not in seen and _is_dir_safe(base):
     dirs.append(base)
   return dirs
 
@@ -383,7 +391,7 @@ def _detect_cgroup_limits(
           v1_mem_specs.append((controllers, relpath))
 
   # Always inspect root cgroup v2 files even if /proc/self/cgroup is absent.
-  if not v2_relpaths and root.is_dir():
+  if not v2_relpaths and _is_dir_safe(root):
     v2_relpaths.append('/')
 
   def _update_cpu(val: float) -> None:
@@ -631,7 +639,12 @@ def _parse_nvidia_smi_output(stdout: str) -> tuple[GpuDeviceInfo, ...]:
       free_mib = float(parts[4])
     except ValueError:
       continue
-    if total_mib <= 0 or free_mib < 0:
+    if (
+        not math.isfinite(total_mib)
+        or not math.isfinite(free_mib)
+        or total_mib <= 0
+        or free_mib < 0
+    ):
       continue
     devices.append(
         GpuDeviceInfo(
@@ -1021,8 +1034,17 @@ def recommend_runtime_config(
         overrides.append('batch_size')
       resolved_batch_dims: tuple[int, ...] = (resolved_batch_size,)
     else:
+      if isinstance(batch_dims, (bytes, bytearray)) or not isinstance(
+          batch_dims, Sequence
+      ):
+        raise ValueError(  # noqa: TRY004
+            f'batch_dims must be a tuple of positive ints or {AUTO!r}, '
+            f'got {batch_dims!r}.'
+        )
       dims_list = list(batch_dims)
-      auto_positions = [i for i, d in enumerate(dims_list) if is_auto(d)]
+      auto_positions = [
+          i for i, d in enumerate(dims_list) if isinstance(d, str) and is_auto(d)
+      ]
       if len(auto_positions) > 1:
         raise ValueError(
             f"batch_dims may contain at most one 'auto' entry, got {batch_dims!r}."
@@ -1036,7 +1058,7 @@ def recommend_runtime_config(
         )
         if not is_auto(batch_size):
           explicit_bs = _validate_positive_int('batch_size', batch_size)
-          if resolved_batch_dims and explicit_bs != resolved_batch_size:
+          if explicit_bs != resolved_batch_size:
             raise ValueError(
                 f'Conflicting explicit batch_dims={resolved_batch_dims!r} '
                 f'and batch_size={explicit_bs!r}.'
@@ -1158,8 +1180,15 @@ def resolve_batch_dims(
 ) -> tuple[int, ...]:
   """Resolves ``batch_dims`` when ``'auto'`` is present; preserves explicit tuples."""
   if not isinstance(batch_dims, str):
+    if isinstance(batch_dims, (bytes, bytearray)) or not isinstance(
+        batch_dims, Sequence
+    ):
+      raise ValueError(  # noqa: TRY004
+          f'batch_dims must be a tuple of positive ints or {AUTO!r}, '
+          f'got {batch_dims!r}.'
+      )
     dims_t = tuple(batch_dims)
-    if not any(is_auto(d) for d in dims_t):
+    if not any(isinstance(d, str) and is_auto(d) for d in dims_t):
       return tuple(_validate_positive_int('batch_dims entry', d) for d in dims_t)
   rec = recommend_runtime_config(
       hardware=hardware,

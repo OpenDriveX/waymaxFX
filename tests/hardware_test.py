@@ -631,17 +631,102 @@ class HardwareAdaptiveTest(test_utils.TestCase):
           float(jnp.max(jnp.abs(m_ref[k].value - m_auto[k].value))), 0.0
       )
 
+  def test_cgroup_unreadable_ancestor_dir_does_not_crash(self):
+    """Unreadable (chmod 000) intermediate cgroup directories never raise."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      root = Path(tmpdir) / 'cgroup_v2'
+      restricted = root / 'restricted.slice'
+      leaf = restricted / 'leaf.scope'
+      leaf.mkdir(parents=True)
+      (root / 'cpu.max').write_text('400000 100000\n', encoding='utf-8')
+      proc_cg = Path(tmpdir) / 'proc_cgroup'
+      proc_cg.write_text('0::/restricted.slice/leaf.scope\n', encoding='utf-8')
+      restricted.chmod(0o000)
+      try:
+        dirs = hardware._ancestor_dirs(root, '/restricted.slice/leaf.scope')
+        self.assertIn(root, dirs)
+        cpu_lim, mem_lim, mem_avail = hardware._detect_cgroup_limits(
+            proc_cgroup_path=proc_cg,
+            cgroup_root=root,
+        )
+        self.assertAlmostEqual(cpu_lim, 4.0)
+        self.assertIsNone(mem_lim)
+        self.assertIsNone(mem_avail)
+      finally:
+        restricted.chmod(0o700)
+
+    # Also verify explicit PermissionError from Path.is_dir() is caught even if
+    # running as root (where chmod 000 remains traversable).
+    with mock.patch.object(Path, 'is_dir', side_effect=PermissionError('denied')):
+      self.assertEqual(hardware._ancestor_dirs(Path('/sys/fs/cgroup'), '/a/b'), [])
+
+  def test_nvidia_smi_non_finite_vram_ignored(self):
+    """Non-finite VRAM values (nan/inf/-inf) are skipped cleanly."""
+    sample = (
+        '0, GPU-a, RTX 4090, nan, 1000\n'
+        '1, GPU-b, RTX 4090, 24576, inf\n'
+        '2, GPU-c, RTX 4090, -inf, 100\n'
+        '3, GPU-d, RTX 4090, 24576, -nan\n'
+        '4, GPU-e, RTX 4090, 24576, 20000\n'
+    )
+    gpus = hardware._parse_nvidia_smi_output(sample)
+    self.assertEqual(len(gpus), 1)
+    self.assertEqual(gpus[0].index, 4)
+    self.assertEqual(gpus[0].total_vram_bytes, 24576 * hardware.MIB)
+    self.assertEqual(gpus[0].free_vram_bytes, 20000 * hardware.MIB)
+
+  def test_batch_dims_validation_consistency(self):
+    """Consistent ValueError checks for None, (None,), and batch_dims=() conflicts."""
+    hw = _make_hw(gpus=(_gpu(0, 24.0, 23.0, 'RTX 4090'),))
+
+    for bad in (None, (None,), (2, None), b'auto', 123):
+      with self.assertRaises(ValueError):
+        _config.DatasetConfig(path='x', batch_dims=bad)  # type: ignore[arg-type]
+      with self.assertRaises(ValueError):
+        hardware.resolve_batch_dims(bad, hardware=hw)  # type: ignore[arg-type]
+
+    for bad_seq in ((None,), (2, None), b'auto', 123):
+      with self.assertRaises(ValueError):
+        hardware.recommend_runtime_config(
+            hardware=hw, batch_dims=bad_seq  # type: ignore[arg-type]
+        )
+
+    # Empty batch_dims=() implies unbatched (effective batch_size=1), so
+    # explicit batch_size != 1 must raise ValueError.
+    with self.assertRaises(ValueError):
+      hardware.recommend_runtime_config(
+          hardware=hw, batch_dims=(), batch_size=8
+      )
+    rec_unbatched = hardware.recommend_runtime_config(
+        hardware=hw, batch_dims=(), batch_size=1
+    )
+    self.assertEqual(rec_unbatched.batch_dims, ())
+    self.assertEqual(rec_unbatched.batch_size, 1)
+
   def test_env_respected_on_current_cpu_test_harness(self):
-    """Live detect_hardware() succeeds cleanly under CPU-only test environment."""
-    self.assertEqual(os.environ.get('JAX_PLATFORMS', '').lower(), 'cpu')
-    hw = hardware.detect_hardware()
-    self.assertGreaterEqual(hw.physical_cores, 1)
-    self.assertGreaterEqual(hw.logical_cpus, hw.physical_cores)
-    self.assertGreater(hw.total_ram_bytes, 0)
-    self.assertGreater(hw.available_ram_bytes, 0)
-    self.assertEqual(hw.gpus, ())
-    self.assertFalse(hw.has_compliant_gpu)
-    self.assertEqual(hw.preferred_backend, 'cpu')
+    """detect_hardware() respects CPU-forced env and works under ambient env."""
+    with mock.patch.dict(
+        os.environ, {'CUDA_VISIBLE_DEVICES': '', 'JAX_PLATFORMS': 'cpu'}
+    ):
+      hw_cpu = hardware.detect_hardware()
+      self.assertGreaterEqual(hw_cpu.physical_cores, 1)
+      self.assertGreaterEqual(hw_cpu.logical_cpus, hw_cpu.physical_cores)
+      self.assertGreater(hw_cpu.total_ram_bytes, 0)
+      self.assertGreater(hw_cpu.available_ram_bytes, 0)
+      self.assertEqual(hw_cpu.gpus, ())
+      self.assertFalse(hw_cpu.has_compliant_gpu)
+      self.assertEqual(hw_cpu.preferred_backend, 'cpu')
+
+    # Ambient environment check (does not require JAX_PLATFORMS=cpu to be set).
+    hw_live = hardware.detect_hardware()
+    self.assertGreaterEqual(hw_live.physical_cores, 1)
+    self.assertGreaterEqual(hw_live.logical_cpus, hw_live.physical_cores)
+    self.assertGreater(hw_live.total_ram_bytes, 0)
+    self.assertGreater(hw_live.available_ram_bytes, 0)
+    self.assertIn(hw_live.preferred_backend, ('cpu', 'gpu'))
+    if os.environ.get('JAX_PLATFORMS', '').strip().lower() == 'cpu':
+      self.assertEqual(hw_live.gpus, ())
+      self.assertEqual(hw_live.preferred_backend, 'cpu')
 
 
 if __name__ == '__main__':

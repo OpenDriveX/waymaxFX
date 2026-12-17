@@ -689,6 +689,28 @@ class WomdDataloaderTest(test_utils.TestCase):
       for ch in range(3):
         np.testing.assert_array_equal(dsts[ch], xyz[:, ch])
 
+    # 1b. Partially overlapping destination slices must fall back cleanly
+    # instead of entering restrict-qualified AVX2/scalar helpers.
+    n_ov = 17
+    xyz_ov = rng.standard_normal((n_ov, 3)).astype(np.float32)
+    raw_ov = proto_wire.encode_example({'xyz': xyz_ov.reshape(-1)})
+    sc_ov = proto_wire.compile_c_schema(
+        [(b'xyz', 0, 0, 1, 1, n_ov * 3, n_ov * 3, 0, 0,
+          proto_wire.SLOT_FLAG_DEINTERLEAVE_3)],
+        3,
+    )
+    backing = np.full((n_ov + 4,), -99.0, dtype=np.float32)
+    ov_dsts = [backing[0:n_ov], backing[2:n_ov + 2], backing[4:n_ov + 4]]
+    self.assertIsNone(
+        proto_wire.parse_records_into(sc_ov, (raw_ov,), ov_dsts, 0, 0)
+    )
+    ref_backing = np.full((n_ov + 4,), -99.0, dtype=np.float32)
+    for i in range(n_ov):
+      ref_backing[i] = xyz_ov[i, 0]
+      ref_backing[i + 2] = xyz_ov[i, 1]
+      ref_backing[i + 4] = xyz_ov[i, 2]
+    np.testing.assert_array_equal(backing, ref_backing)
+
     # 2. Mixed 1B, 2B (4x SWAR + tail), 3B, 4B, 8B timestamps, and 10B (-1 runs).
     vals_i64 = np.array(
         [0, 1, 127]
@@ -718,6 +740,15 @@ class WomdDataloaderTest(test_utils.TestCase):
     """3-slab H2D unpack+derive and async recycling match CPU zero-copy bit-exact."""
     fake_dev = mock.MagicMock()
     fake_dev.platform = 'gpu'
+    real_device_put = jax.device_put
+
+    def _copying_device_put(x, *args, **kwargs):
+      # Discrete GPU/TPU H2D copies host memory to device VRAM/HBM; mimic that
+      # on the CPU JAX test backend so recycled host slabs do not alias.
+      copied = jax.tree_util.tree_map(
+          lambda v: v.copy() if isinstance(v, np.ndarray) else v, x
+      )
+      return real_device_put(copied, *args, **kwargs)
 
     for include_paths in (True, False):
       for batch_dims in ((), (2,), (2, 2)):
@@ -743,6 +774,9 @@ class WomdDataloaderTest(test_utils.TestCase):
                 'devices',
                 return_value=[fake_dev],
             ),
+            mock.patch.object(
+                jax, 'device_put', side_effect=_copying_device_put
+            ),
         ):
           st_slab = next(
               womd_dataloader.simulator_state_generator(cfg, num_workers=2)
@@ -756,7 +790,8 @@ class WomdDataloaderTest(test_utils.TestCase):
           self.assertEqual(a.dtype, b.dtype)
           np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
-    # Multi-batch async recycle + early close + trailing partial batch.
+    # Multi-batch async recycle + early close + trailing partial batch
+    # across both moderate and higher concurrency settings.
     cfg_multi = _config.DatasetConfig(
         path=test_utils.ROUTE_DATA_PATH,
         data_format=_config.DataFormat.TFRECORD,
@@ -784,24 +819,92 @@ class WomdDataloaderTest(test_utils.TestCase):
             'devices',
             return_value=[fake_dev],
         ),
+        mock.patch.object(jax, 'device_put', side_effect=_copying_device_put),
     ):
-      slab_batches = list(
-          womd_dataloader.simulator_state_generator(
-              cfg_multi, num_workers=2, prefetch_size=2
-          )
-      )
+      for workers, prefetch in ((2, 2), (4, 4)):
+        slab_batches = list(
+            womd_dataloader.simulator_state_generator(
+                cfg_multi, num_workers=workers, prefetch_size=prefetch
+            )
+        )
+        self.assertEqual(len(slab_batches), len(cpu_batches))
+        for sb, cb in zip(slab_batches, cpu_batches, strict=True):
+          for a, b in zip(
+              jax.tree_util.tree_leaves(sb),
+              jax.tree_util.tree_leaves(cb),
+              strict=True,
+          ):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
       # Also verify clean early close while async worker is active.
       gen_early = womd_dataloader.simulator_state_generator(
-          cfg_multi, num_workers=2, prefetch_size=2
+          cfg_multi, num_workers=4, prefetch_size=4
       )
       _ = next(gen_early)
       _ = next(gen_early)
       gen_early.close()
 
-    self.assertEqual(len(slab_batches), len(cpu_batches))
-    for sb, cb in zip(slab_batches, cpu_batches, strict=True):
+  def test_unified_memory_non_cpu_backend_skips_slab_and_recycle(self):
+    """Non-GPU/TPU backends (e.g. Metal) skip 3-slab packing and host recycling."""
+    fake_metal = mock.MagicMock()
+    fake_metal.platform = 'metal'
+
+    cfg = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        data_format=_config.DataFormat.TFRECORD,
+        max_num_objects=32,
+        include_sdc_paths=True,
+        num_paths=test_utils.ROUTE_NUM_PATHS,
+        num_points_per_path=test_utils.ROUTE_NUM_POINTS_PER_PATH,
+        batch_dims=(3,),
+        drop_remainder=False,
+        repeat=2,
+    )
+    cpu_batches = list(
+        womd_dataloader.simulator_state_generator(
+            cfg, num_workers=2, prefetch_size=2
+        )
+    )
+    orig_assemble = womd_dataloader.womd_factories._assemble_sim_state_from_soa
+    seen_slabs: list[bool] = []
+    seen_syncs: list[object] = []
+
+    def _spy_assemble(example, **kwargs):
+      seen_slabs.append(getattr(example, '_slabs', None) is not None)
+      out, sync_obj = orig_assemble(example, **kwargs)
+      seen_syncs.append(sync_obj)
+      return out, sync_obj
+
+    with (
+        mock.patch.object(
+            womd_dataloader.womd_factories.jax,
+            'devices',
+            return_value=[fake_metal],
+        ),
+        mock.patch.object(
+            womd_dataloader.dataloader_utils.jax,
+            'devices',
+            return_value=[fake_metal],
+        ),
+        mock.patch.object(
+            womd_dataloader.womd_factories,
+            '_assemble_sim_state_from_soa',
+            side_effect=_spy_assemble,
+        ),
+    ):
+      metal_batches = list(
+          womd_dataloader.simulator_state_generator(
+              cfg, num_workers=4, prefetch_size=4
+          )
+      )
+
+    self.assertTrue(seen_slabs)
+    self.assertFalse(any(seen_slabs))
+    self.assertTrue(all(s is None for s in seen_syncs))
+    self.assertEqual(len(metal_batches), len(cpu_batches))
+    for mb, cb in zip(metal_batches, cpu_batches, strict=True):
       for a, b in zip(
-          jax.tree_util.tree_leaves(sb),
+          jax.tree_util.tree_leaves(mb),
           jax.tree_util.tree_leaves(cb),
           strict=True,
       ):

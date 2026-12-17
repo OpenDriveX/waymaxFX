@@ -247,13 +247,13 @@ def get_data_generator[T](
         return postprocess_jit(ex), None
 
     use_async_postprocess = bool(getattr(postprocess_fn, '_mode_invariant', False))
-    is_cpu = jax.devices()[0].platform == 'cpu'
-    if not use_async_postprocess or is_cpu:
-      # On CPU: (1) direct SoA zero-copy DLPack arrays directly own their
-      # 64-byte-aligned host buffers, so host buffer recycling must be skipped
-      # to preserve batch immutability; (2) there is no separate H2D DMA engine
-      # to overlap with compute, so synchronous assembly avoids extra thread
-      # contention with C99's decode pool.
+    is_discrete_accelerator = jax.devices()[0].platform in ('gpu', 'tpu')
+    if not use_async_postprocess or not is_discrete_accelerator:
+      # On CPU and unified-memory non-GPU/TPU backends (e.g. Metal):
+      # (1) zero-copy arrays directly alias their host buffers, so host buffer
+      # recycling must be skipped to preserve batch immutability; (2) there is
+      # no separate discrete H2D DMA transfer to overlap with compute, so
+      # synchronous assembly avoids extra thread contention with C99 decoding.
       src_iter_plain = dataset.as_numpy_iterator()
       try:
         for ex in src_iter_plain:

@@ -753,14 +753,15 @@ def simulator_state_generator(
   use_soa_direct = bool(
       config.aggregate_timesteps and proto_wire.HAS_C_ACCELERATOR
   )
-  # Pack SoA fields into 3 contiguous typed slabs on single-device accelerators
-  # (cutting H2D transfers from 38 -> 3 with pre-faulted buffer recycling). On
-  # CPU, keep per-field 64B-aligned arrays so glibc reuses already-faulted heap
-  # blocks instead of mmap/munmap page-faulting a >200 MiB slab per batch.
+  # Pack SoA fields into 3 contiguous typed slabs on single-device discrete
+  # accelerators (GPU/TPU), cutting H2D transfers from 38 -> 3 with pre-faulted
+  # buffer recycling. On CPU and unified-memory backends, keep per-field
+  # 64B-aligned arrays so buffers are never recycled out from under zero-copy
+  # views or mmap/munmap-faulted as a >200 MiB slab per batch.
   use_slabs = (
       use_soa_direct
       and not config.distributed
-      and dataloader_utils.jax.devices()[0].platform != 'cpu'
+      and dataloader_utils.jax.devices()[0].platform in ('gpu', 'tpu')
   )
   if config.aggregate_timesteps:
     parse_and_preprocess = _make_sim_state_preprocess_fn(

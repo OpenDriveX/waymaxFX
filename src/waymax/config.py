@@ -130,10 +130,12 @@ class DatasetConfig:
             f"Unsupported batch_dims {self.batch_dims!r}; expected a tuple of "
             "positive ints or 'auto'."
         )
-    else:
+    elif isinstance(self.batch_dims, Sequence) and not isinstance(
+        self.batch_dims, (bytes, bytearray)
+    ):
       auto_count = 0
       for dim in self.batch_dims:
-        if is_auto(dim):
+        if isinstance(dim, str) and is_auto(dim):
           auto_count += 1
         elif isinstance(dim, bool) or not isinstance(dim, int) or dim < 1:
           raise ValueError(
@@ -145,6 +147,11 @@ class DatasetConfig:
             f"batch_dims may contain at most one 'auto' entry, "
             f'got {self.batch_dims!r}.'
         )
+    else:
+      raise ValueError(  # noqa: TRY004
+          f'batch_dims must be a tuple of positive ints or {AUTO!r}, '
+          f'got {self.batch_dims!r}.'
+      )
     for field_name, val in (
         ('num_workers', self.num_workers),
         ('prefetch_size', self.prefetch_size),

@@ -512,15 +512,17 @@ def _assemble_sim_state_from_soa(
   slab_slices = getattr(example, '_slab_slices', None)
   slab_names = getattr(example, '_slab_names', None)
 
-  # Single-device accelerator fast path: transfer 3 contiguous typed slabs
-  # (f32, i32, bool) instead of 38 individual arrays, then slice and compute
-  # derived SimulatorState fields inside one cached JIT kernel.
+  # Single-device discrete accelerator (GPU/TPU) fast path: transfer 3
+  # contiguous typed slabs (f32, i32, bool) instead of 38 individual arrays,
+  # then slice and compute derived SimulatorState fields inside one cached JIT
+  # kernel. Guarded to ('gpu', 'tpu') so unified-memory/zero-copy backends never
+  # alias recycled host slabs.
   if (
       distributed_devices is None
       and slabs is not None
       and slab_slices is not None
       and slab_names is not None
-      and jax.devices()[0].platform != 'cpu'
+      and jax.devices()[0].platform in ('gpu', 'tpu')
   ):
     ordered = _cached_slab_order(slab_names, slab_slices, include_sdc_paths)
     if ordered is not None:
@@ -834,6 +836,14 @@ def _assemble_sim_state_from_soa(
       sdc_paths=sdc_paths,
   )
   out.validate()
-  # dev_all covers 100% of host-to-device transferred buffers, so recycling
-  # waits only on H2D completion rather than downstream compute kernels.
-  return out, dev_all
+  # On discrete accelerators (GPU/TPU), dev_all covers 100% of host-to-device
+  # transferred buffers so recycling waits only on H2D completion rather than
+  # downstream compute kernels. On CPU / unified-memory backends, never return
+  # a host-aliased sync handle for early recycling.
+  active_platform = (
+      distributed_devices[0].platform
+      if distributed_devices
+      else jax.devices()[0].platform
+  )
+  sync_obj = dev_all if active_platform in ('gpu', 'tpu') else None
+  return out, sync_obj
