@@ -848,6 +848,77 @@ class RoadgraphTest(test_utils.TestCase):
     self.assertAllEqual(got_nan_1d, ref_nan)
     self.assertAllEqual(got_nan_bat, ref_nan)
 
+  def test_math_exact_4corner_mixed_f64_query_f32_roadgraph_x64(self):
+    """4-corner math_exact handles float64 queries/trajectory vs float32 roadgraph."""
+    import jax
+
+    with jax.enable_x64(), mode.precision_mode('math_exact'):
+      # Roadgraph stays float32 (matching WOMD dataloader output).
+      p_x = jnp.array([0.0, 10.0, 10.0, 0.0], dtype=jnp.float32)
+      p_y = jnp.array([0.0, 0.0, 10.0, 10.0], dtype=jnp.float32)
+      p_z = jnp.zeros((4,), dtype=jnp.float32)
+      rg_f32 = datatypes.RoadgraphPoints(
+          x=p_x,
+          y=p_y,
+          z=p_z,
+          dir_x=jnp.array([1.0, 0.0, -1.0, 0.0], dtype=jnp.float32),
+          dir_y=jnp.array([0.0, 1.0, 0.0, -1.0], dtype=jnp.float32),
+          dir_z=jnp.zeros((4,), dtype=jnp.float32),
+          types=jnp.full(
+              (4,), datatypes.MapElementIds.ROAD_EDGE_BOUNDARY, dtype=jnp.int32
+          ),
+          ids=jnp.full((4,), 42, dtype=jnp.int32),
+          valid=jnp.ones((4,), dtype=jnp.bool_),
+      )
+
+      # 1D compute_signed_distance_to_nearest_road_edge_point with 4 float64 queries.
+      q_f64 = jnp.array(
+          [
+              [5.0, 2.0, 0.0],
+              [5.0, -2.0, 0.0],
+              [12.0, 5.0, 0.0],
+              [2.0, 8.0, 0.0],
+          ],
+          dtype=jnp.float64,
+      )
+      sd_1d = jax.jit(roadgraph.compute_signed_distance_to_nearest_road_edge_point)(
+          q_f64, rg_f32
+      )
+      rg_f64 = jax.tree_util.tree_map(
+          lambda a: a.astype(jnp.float64) if a.dtype == jnp.float32 else a,
+          rg_f32,
+      )
+      sd_1d_ref = jax.jit(
+          roadgraph.compute_signed_distance_to_nearest_road_edge_point
+      )(q_f64, rg_f64)
+      self.assertEqual(sd_1d.dtype, jnp.float64)
+      self.assertAllClose(sd_1d, sd_1d_ref, atol=1e-6, rtol=1e-6)
+
+      # Batched is_offroad with float64 Trajectory (1 agent = 4 corners) vs float32 roadgraph.
+      traj_f64 = datatypes.Trajectory(
+          x=jnp.array([[[5.0]], [[5.0]]], dtype=jnp.float64),
+          y=jnp.array([[[5.0]], [[-3.0]]], dtype=jnp.float64),
+          z=jnp.zeros((2, 1, 1), dtype=jnp.float64),
+          vel_x=jnp.zeros((2, 1, 1), dtype=jnp.float64),
+          vel_y=jnp.zeros((2, 1, 1), dtype=jnp.float64),
+          yaw=jnp.zeros((2, 1, 1), dtype=jnp.float64),
+          valid=jnp.ones((2, 1, 1), dtype=jnp.bool_),
+          timestamp_micros=jnp.zeros((2, 1, 1), dtype=jnp.int32),
+          length=jnp.full((2, 1, 1), 4.0, dtype=jnp.float64),
+          width=jnp.full((2, 1, 1), 2.0, dtype=jnp.float64),
+          height=jnp.full((2, 1, 1), 1.5, dtype=jnp.float64),
+      )
+      rg_f32_bat = jax.tree_util.tree_map(
+          lambda a: jnp.stack([a, a], axis=0), rg_f32
+      )
+      rg_f64_bat = jax.tree_util.tree_map(
+          lambda a: jnp.stack([a, a], axis=0), rg_f64
+      )
+      off_mixed = jax.jit(roadgraph.is_offroad)(traj_f64, rg_f32_bat)
+      off_ref = jax.jit(roadgraph.is_offroad)(traj_f64, rg_f64_bat)
+      self.assertAllEqual(off_mixed, off_ref)
+      self.assertAllEqual(off_mixed, jnp.array([[False], [True]]))
+
 
 if __name__ == '__main__':
   unittest.main()

@@ -1030,6 +1030,168 @@ class WomdDataloaderTest(test_utils.TestCase):
       for k in ex_small:
         np.testing.assert_array_equal(ex_large[k], ex_small[k])
 
+  def test_pinned_host_budget_guards_exception_rollback_and_no_doomed_eviction(
+      self,
+  ):
+    """Covers CUDA platform check, RAM/cgroup floor, exception rollback, and eviction guard."""
+    import gc
+    import io
+
+    from waymax import hardware
+    from waymax.dataloader import _pinned_host as ph
+
+    # 1. M3: is_cuda_gpu_active positively requires 'cuda' and rejects non-CUDA GPU plugins.
+    class _FakeClient:
+      def __init__(self, pv: object):
+        self.platform_version = pv
+
+    def _make_dev(pv: object):
+      cls = type(
+          '_FakeDev',
+          (),
+          {'__module__': 'jaxlib._jax', 'platform': 'gpu', 'client': _FakeClient(pv)},
+      )
+      return cls()
+
+    for good_pv in ('cuda 12080', 'cuda 13000', 'CUDA 13.0'):
+      self.assertTrue(ph.is_cuda_gpu_active([_make_dev(good_pv)]), msg=good_pv)
+    for bad_pv in ('', 'metal 1.0', 'hip 6.0', 'rocm 6.2', 'sycl 2025', None, 123):
+      self.assertFalse(ph.is_cuda_gpu_active([_make_dev(bad_pv)]), msg=repr(bad_pv))
+
+    # 2. M1: _compute_budget_bytes returns 0 when 10% of host/cgroup RAM < 64 MiB.
+    mib = 1024 * 1024
+    with mock.patch.object(
+        hardware, '_detect_cgroup_limits', return_value=(None, None, None)
+    ):
+      for avail_mib, expected in (
+          (50, 0),
+          (200, 0),
+          (1024, (1024 * mib) // 10),
+      ):
+        meminfo_txt = (
+            f'MemTotal: {avail_mib * 2 * 1024} kB\n'
+            f'MemAvailable: {avail_mib * 1024} kB\n'
+        )
+        with mock.patch('builtins.open', return_value=io.StringIO(meminfo_txt)):
+          self.assertEqual(
+              ph._compute_budget_bytes(), expected, msg=f'avail_mib={avail_mib}'
+          )
+
+      # Cgroup memory cap overrides large host RAM without initializing CUDA.
+      large_meminfo = (
+          f'MemTotal: {64 * 1024 * 1024} kB\n'
+          f'MemAvailable: {64 * 1024 * 1024} kB\n'
+      )
+      with (
+          mock.patch('builtins.open', return_value=io.StringIO(large_meminfo)),
+          mock.patch.object(
+              hardware,
+              '_detect_cgroup_limits',
+              return_value=(None, 200 * mib, 200 * mib),
+          ),
+      ):
+        self.assertEqual(ph._compute_budget_bytes(), 0)
+      with (
+          mock.patch('builtins.open', return_value=io.StringIO(large_meminfo)),
+          mock.patch.object(
+              hardware,
+              '_detect_cgroup_limits',
+              return_value=(None, 1024 * mib, 1024 * mib),
+          ),
+      ):
+        self.assertEqual(ph._compute_budget_bytes(), (1024 * mib) // 10)
+
+    # 3. B2 + M2: exception rollback on np.empty / cudaHostRegister & no doomed idle eviction.
+    reg_calls: list[int] = []
+    unreg_calls: list[int] = []
+    raise_on_reg: list[int] = []
+
+    class _FakeCudart:
+      def cudaHostRegister(self, ptr, sz, flags):
+        del sz, flags
+        if raise_on_reg and len(reg_calls) == raise_on_reg[0]:
+          raise RuntimeError('simulated cudaHostRegister failure')
+        reg_calls.append(int(ptr.value))
+        return 0
+
+      def cudaHostUnregister(self, ptr):
+        unreg_calls.append(int(ptr.value))
+        return 0
+
+    dts = (np.dtype(np.float32), np.dtype(np.int32), np.dtype(np.bool_))
+    orig_disabled = ph._PINNING_DISABLED
+    orig_shut = ph._SHUTTING_DOWN
+    try:
+      ph.clear_pinned_slab_pool()
+      ph._PINNING_DISABLED = False
+      ph._SHUTTING_DOWN = False
+      with mock.patch.object(ph, '_load_cudart', return_value=_FakeCudart()):
+        # B2a: np.empty raising MemoryError rolls back _LIVE_BYTES strictly to 0.
+        with (
+            mock.patch.object(ph.np, 'empty', side_effect=MemoryError('oom')),
+            self.assertRaises(MemoryError),
+        ):
+          ph.acquire_pinned_slabs((1024, 512, 256), dts)
+        self.assertEqual(ph._LIVE_BYTES, 0)
+
+        # B2b: cudaHostRegister raising RuntimeError on slot 0 rolls back _LIVE_BYTES to 0.
+        raise_on_reg.append(0)
+        with self.assertRaises(RuntimeError):
+          ph.acquire_pinned_slabs((1024, 512, 256), dts)
+        self.assertEqual(ph._LIVE_BYTES, 0)
+        raise_on_reg.clear()
+
+        # B2c: cudaHostRegister raising on slot 1 rolls back slot 1 & returns slot 0 cleanly.
+        reg_calls.clear()
+        unreg_calls.clear()
+        raise_on_reg.append(1)
+        with self.assertRaises(RuntimeError):
+          ph.acquire_pinned_slabs((1024, 512, 256), dts)
+        self.assertEqual(len(reg_calls), 1)
+        self.assertEqual(ph._LIVE_BYTES, 1024 * 4)
+        ph.clear_pinned_slab_pool()
+        self.assertEqual(len(unreg_calls), 1)
+        self.assertEqual(ph._LIVE_BYTES, 0)
+        raise_on_reg.clear()
+
+        # M2: doomed acquire (active + needed > budget) leaves idle slots intact!
+        reg_calls.clear()
+        unreg_calls.clear()
+        with mock.patch.object(ph, '_compute_budget_bytes', return_value=100 * 1024):
+          # Active 40 KiB + idle 40 KiB = 80 KiB live under 100 KiB budget.
+          s_active = ph._acquire_one_slot(40 * 1024)
+          s_idle = ph._acquire_one_slot(40 * 1024)
+          self.assertIsNotNone(s_active)
+          self.assertIsNotNone(s_idle)
+          ph._return_slot(s_idle)
+          self.assertEqual(len(ph._IDLE_ORDER), 1)
+          self.assertEqual(ph._LIVE_BYTES, 80 * 1024)
+
+          # Doomed request: 40 KiB active + 70 KiB needed = 110 KiB > 100 KiB budget.
+          doomed = ph._acquire_one_slot(70 * 1024)
+          self.assertIsNone(doomed)
+          # Idle slot MUST remain cached and unregistered count MUST remain 0.
+          self.assertEqual(len(ph._IDLE_ORDER), 1)
+          self.assertEqual(len(unreg_calls), 0)
+          self.assertEqual(ph._LIVE_BYTES, 80 * 1024)
+
+          # Feasible request: 40 KiB active + 50 KiB needed = 90 KiB <= 100 KiB budget.
+          s_new = ph._acquire_one_slot(50 * 1024)
+          self.assertIsNotNone(s_new)
+          self.assertEqual(len(ph._IDLE_ORDER), 0)
+          self.assertEqual(len(unreg_calls), 1)
+          self.assertEqual(ph._LIVE_BYTES, 90 * 1024)
+
+          s_active.unregister()
+          s_new.unregister()
+          del s_active, s_idle, s_new
+          gc.collect()
+          self.assertEqual(ph._LIVE_BYTES, 0)
+    finally:
+      ph.clear_pinned_slab_pool()
+      ph._PINNING_DISABLED = orig_disabled
+      ph._SHUTTING_DOWN = orig_shut
+
 
 if __name__ == '__main__':
   unittest.main()

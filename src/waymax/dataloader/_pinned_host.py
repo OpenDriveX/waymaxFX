@@ -91,7 +91,7 @@ def is_cuda_gpu_active(devices: Any) -> bool:
   if client is None:
     return False
   pv = getattr(client, 'platform_version', None)
-  return isinstance(pv, str) and 'rocm' not in pv.lower()
+  return isinstance(pv, str) and 'cuda' in pv.lower() and 'rocm' not in pv.lower()
 
 
 def _load_cudart() -> Any:
@@ -142,6 +142,40 @@ def _load_cudart() -> Any:
   return None
 
 
+def _available_ram_bytes() -> int | None:
+  """Returns conservative host/cgroup available RAM bytes (zero CUDA init)."""
+  total_bytes: int | None = None
+  avail_bytes: int | None = None
+  try:
+    with open('/proc/meminfo', encoding='utf-8') as f:
+      for line in f:
+        if line.startswith('MemTotal:'):
+          total_bytes = int(line.split()[1]) * 1024
+        elif line.startswith('MemAvailable:'):
+          avail_bytes = int(line.split()[1]) * 1024
+        if total_bytes is not None and avail_bytes is not None:
+          break
+  except (OSError, ValueError, IndexError):
+    pass
+
+  # Respect cgroup v2/v1 memory limits without triggering any JAX/CUDA init.
+  with contextlib.suppress(Exception):
+    from waymax import hardware
+
+    host_total = total_bytes if total_bytes is not None else (1 << 60)
+    _, _, cg_mem_avail = hardware._detect_cgroup_limits(
+        host_total_ram_bytes=host_total
+    )
+    if cg_mem_avail is not None:
+      avail_bytes = (
+          cg_mem_avail
+          if avail_bytes is None
+          else min(avail_bytes, cg_mem_avail)
+      )
+
+  return avail_bytes
+
+
 def _compute_budget_bytes() -> int:
   """Conservative process-wide pinned memory budget respecting RAM & memlock."""
   budget = _DEFAULT_MAX_PINNED_BYTES
@@ -157,16 +191,13 @@ def _compute_budget_bytes() -> int:
   except (ImportError, OSError, ValueError, AttributeError):
     pass
 
-  # Respect host available RAM (<= 10%).
-  try:
-    with open('/proc/meminfo', encoding='utf-8') as f:
-      for line in f:
-        if line.startswith('MemAvailable:'):
-          kb = int(line.split()[1])
-          budget = min(budget, max(_MIN_PINNED_BUDGET_BYTES, (kb * 1024) // 10))
-          break
-  except (OSError, ValueError, IndexError):
-    pass
+  # Respect host/cgroup available RAM (<= 10%); disable pinning when below floor.
+  avail_ram = _available_ram_bytes()
+  if avail_ram is not None:
+    ram_budget = max(0, avail_ram) // 10
+    if ram_budget < _MIN_PINNED_BUDGET_BYTES:
+      return 0
+    budget = min(budget, ram_budget)
 
   return max(0, budget)
 
@@ -199,21 +230,21 @@ class _PinnedSlot:
     self.cudart = cudart
     self.registered = True
 
+  def detach_locked(self) -> tuple[int, Any]:
+    """Marks unregistered and decrements ``_LIVE_BYTES`` atomically under ``_LOCK``."""
+    global _LIVE_BYTES
+    if not self.registered:
+      return 0, None
+    self.registered = False
+    ptr = self.ptr
+    _LIVE_SLOTS.pop(ptr, None)
+    _LIVE_BYTES = max(0, _LIVE_BYTES - self.nbytes)
+    return ptr, self.cudart
+
   def unregister(self) -> None:
     """Idempotently unregisters the page-locked pointer while ``raw`` is alive."""
-    global _LIVE_BYTES
-    ptr = 0
-    nbytes = 0
-    cudart = None
     with _LOCK:
-      if not self.registered:
-        return
-      self.registered = False
-      ptr = self.ptr
-      nbytes = self.nbytes
-      cudart = self.cudart
-      _LIVE_SLOTS.pop(ptr, None)
-      _LIVE_BYTES = max(0, _LIVE_BYTES - nbytes)
+      ptr, cudart = self.detach_locked()
     if ptr and cudart is not None:
       with contextlib.suppress(Exception):
         cudart.cudaHostUnregister(ctypes.c_void_p(ptr))
@@ -221,6 +252,16 @@ class _PinnedSlot:
   def __del__(self) -> None:
     if getattr(self, 'registered', False):
       self.unregister()
+
+
+def _unregister_detached(
+    detached: list[tuple[_PinnedSlot, int, Any]],
+) -> None:
+  """Calls ``cudaHostUnregister`` outside ``_LOCK`` while keeping ``raw`` alive."""
+  for _slot, ptr, cudart in detached:
+    if ptr and cudart is not None:
+      with contextlib.suppress(Exception):
+        cudart.cudaHostUnregister(ctypes.c_void_p(ptr))
 
 
 def _pop_idle_for_size_locked(nbytes: int) -> _PinnedSlot | None:
@@ -250,53 +291,52 @@ def _pop_oldest_idle_locked() -> _PinnedSlot | None:
 
 def _return_slot(slot: _PinnedSlot) -> None:
   """Returns a completed pinned slot to the idle pool (or unregisters if full)."""
-  evicted: list[_PinnedSlot] = []
-  should_unregister = False
+  detached: list[tuple[_PinnedSlot, int, Any]] = []
   with _LOCK:
     if not slot.registered:
       return
     if _SHUTTING_DOWN or _PINNING_DISABLED:
-      should_unregister = True
+      ptr, cudart = slot.detach_locked()
+      detached.append((slot, ptr, cudart))
     else:
       budget = _compute_budget_bytes()
       while _IDLE_ORDER and len(_IDLE_ORDER) >= _MAX_IDLE_SLOTS:
         old = _pop_oldest_idle_locked()
         if old is not None:
-          evicted.append(old)
+          ptr, cudart = old.detach_locked()
+          detached.append((old, ptr, cudart))
       if _LIVE_BYTES <= budget and slot.nbytes <= budget:
         _IDLE_ORDER.append(slot)
         _IDLE_BY_SIZE.setdefault(slot.nbytes, []).append(slot)
       else:
-        should_unregister = True
-  for old in evicted:
-    old.unregister()
-  if should_unregister:
-    slot.unregister()
+        ptr, cudart = slot.detach_locked()
+        detached.append((slot, ptr, cudart))
+  _unregister_detached(detached)
 
 
 def _unregister_all_at_exit() -> None:
   """Unregisters all idle and live pinned slots cleanly before process exit."""
   global _SHUTTING_DOWN
-  to_unregister: list[_PinnedSlot] = []
+  detached: list[tuple[_PinnedSlot, int, Any]] = []
   with _LOCK:
     _SHUTTING_DOWN = True
     while _IDLE_ORDER:
       old = _pop_oldest_idle_locked()
       if old is not None:
-        to_unregister.append(old)
+        ptr, cudart = old.detach_locked()
+        detached.append((old, ptr, cudart))
     for ref in list(_LIVE_SLOTS.values()):
       slot = ref()
       if slot is not None:
-        to_unregister.append(slot)
-  for slot in to_unregister:
-    slot.unregister()
+        ptr, cudart = slot.detach_locked()
+        detached.append((slot, ptr, cudart))
+  _unregister_detached(detached)
 
 
 def _acquire_one_slot(nbytes: int) -> _PinnedSlot | None:
   """Acquires or allocates+pins one page-aligned slot of exact size ``nbytes``."""
   global _PINNING_DISABLED, _LIVE_BYTES, _ATEXIT_REGISTERED
-  evicted: list[_PinnedSlot] = []
-  reserved = False
+  detached: list[tuple[_PinnedSlot, int, Any]] = []
   with _LOCK:
     if _PINNING_DISABLED or _SHUTTING_DOWN:
       return None
@@ -314,37 +354,48 @@ def _acquire_one_slot(nbytes: int) -> _PinnedSlot | None:
     if nbytes > budget:
       return None
 
-    # Evict oldest idle slots until budget accommodates nbytes.
-    evict_bytes = 0
-    while _IDLE_ORDER and (_LIVE_BYTES - evict_bytes) + nbytes > budget:
+    # Pre-check against active (non-idle) bytes before popping any idle slots so
+    # a doomed acquire never evicts cached reusable buffers.
+    idle_bytes = sum(s.nbytes for s in _IDLE_ORDER)
+    active_bytes = max(0, _LIVE_BYTES - idle_bytes)
+    if active_bytes + nbytes > budget:
+      return None
+
+    # Evict oldest idle slots and decrement _LIVE_BYTES atomically under _LOCK.
+    while _IDLE_ORDER and _LIVE_BYTES + nbytes > budget:
       old = _pop_oldest_idle_locked()
       if old is not None:
-        evicted.append(old)
-        evict_bytes += old.nbytes
-    if (_LIVE_BYTES - evict_bytes) + nbytes <= budget:
-      # Reserve budget atomically before allocating/registering outside _LOCK.
-      _LIVE_BYTES += nbytes
-      reserved = True
-      if not _ATEXIT_REGISTERED:
-        atexit.register(_unregister_all_at_exit)
-        _ATEXIT_REGISTERED = True
+        ptr, old_cudart = old.detach_locked()
+        detached.append((old, ptr, old_cudart))
+    if _LIVE_BYTES + nbytes > budget:
+      return None
+
+    # Reserve budget atomically before allocating/registering outside _LOCK.
+    _LIVE_BYTES += nbytes
+    if not _ATEXIT_REGISTERED:
+      atexit.register(_unregister_all_at_exit)
+      _ATEXIT_REGISTERED = True
 
   # Unregister evicted slots strictly outside _LOCK.
-  for old in evicted:
-    old.unregister()
-  if not reserved:
-    return None
+  _unregister_detached(detached)
 
-  # Allocate page-aligned memory and pin via cudaHostRegister outside _LOCK.
-  raw = np.empty(nbytes + _PAGE_ALIGN, dtype=np.uint8)
-  off = (-raw.ctypes.data) & (_PAGE_ALIGN - 1)
-  u8 = raw[off : off + nbytes]
-  ptr = int(u8.ctypes.data)
-  rc = int(
-      cudart.cudaHostRegister(
-          ctypes.c_void_p(ptr), ctypes.c_size_t(nbytes), ctypes.c_uint(0)
-      )
-  )
+  # Allocate page-aligned memory and pin via cudaHostRegister outside _LOCK,
+  # rolling back _LIVE_BYTES on any exception so the budget never leaks.
+  try:
+    raw = np.empty(nbytes + _PAGE_ALIGN, dtype=np.uint8)
+    off = (-raw.ctypes.data) & (_PAGE_ALIGN - 1)
+    u8 = raw[off : off + nbytes]
+    ptr = int(u8.ctypes.data)
+    rc = int(
+        cudart.cudaHostRegister(
+            ctypes.c_void_p(ptr), ctypes.c_size_t(nbytes), ctypes.c_uint(0)
+        )
+    )
+  except BaseException:
+    with _LOCK:
+      _LIVE_BYTES = max(0, _LIVE_BYTES - nbytes)
+    raise
+
   if rc != 0:
     with _LOCK:
       _LIVE_BYTES = max(0, _LIVE_BYTES - nbytes)
@@ -354,13 +405,11 @@ def _acquire_one_slot(nbytes: int) -> _PinnedSlot | None:
 
   slot = _PinnedSlot(raw=raw, u8=u8, ptr=ptr, nbytes=nbytes, cudart=cudart)
   with _LOCK:
-    if _SHUTTING_DOWN:
-      # Interpreter started exiting concurrently; unregister immediately.
-      pass
-    else:
+    if not _SHUTTING_DOWN:
       _LIVE_SLOTS[ptr] = weakref.ref(slot)
       return slot
-  slot.unregister()
+    det_ptr, det_cudart = slot.detach_locked()
+  _unregister_detached([(slot, det_ptr, det_cudart)])
   return None
 
 
@@ -387,17 +436,23 @@ def acquire_pinned_slabs(
     return None
 
   acquired: list[_PinnedSlot | None] = []
-  for nbytes in byte_sizes:
-    if nbytes <= 0:
-      acquired.append(None)
-      continue
-    slot = _acquire_one_slot(nbytes)
-    if slot is None:
-      for prev in acquired:
-        if prev is not None:
-          _return_slot(prev)
-      return None
-    acquired.append(slot)
+  try:
+    for nbytes in byte_sizes:
+      if nbytes <= 0:
+        acquired.append(None)
+        continue
+      slot = _acquire_one_slot(nbytes)
+      if slot is None:
+        for prev in acquired:
+          if prev is not None:
+            _return_slot(prev)
+        return None
+      acquired.append(slot)
+  except BaseException:
+    for prev in acquired:
+      if prev is not None:
+        _return_slot(prev)
+    raise
 
   slabs: list[np.ndarray] = []
   for slot, nelem, dt in zip(acquired, totals, dtypes, strict=True):
@@ -433,11 +488,11 @@ def release_pinned_slabs(slabs: Any) -> None:
 
 def clear_pinned_slab_pool() -> None:
   """Unregisters and clears all idle cached pinned slabs (for tests/teardown)."""
-  evicted: list[_PinnedSlot] = []
+  detached: list[tuple[_PinnedSlot, int, Any]] = []
   with _LOCK:
     while _IDLE_ORDER:
       old = _pop_oldest_idle_locked()
       if old is not None:
-        evicted.append(old)
-  for old in evicted:
-    old.unregister()
+        ptr, cudart = old.detach_locked()
+        detached.append((old, ptr, cudart))
+  _unregister_detached(detached)

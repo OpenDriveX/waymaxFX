@@ -651,7 +651,7 @@ def _argmin_math_1d(
       sq = jnp.where(jnp.isnan(sq), jnp.asarray(-jnp.inf, dtype=sq.dtype), sq)
       ops.extend((sq, idx_i))
     init = (
-        jnp.asarray(jnp.inf, dtype=p0x_a.dtype),
+        jnp.asarray(jnp.inf, dtype=ops[0].dtype),
         jnp.int32(jnp.iinfo(jnp.int32).max),
     ) * 4
     res = jax.lax.reduce(
@@ -1013,7 +1013,7 @@ def _argmin_math_batched(
       sq = jnp.where(jnp.isnan(sq), jnp.asarray(-jnp.inf, dtype=sq.dtype), sq)
       ops.extend((sq, idx_i))
     init = (
-        jnp.asarray(jnp.inf, dtype=p0x_a.dtype),
+        jnp.asarray(jnp.inf, dtype=ops[0].dtype),
         jnp.int32(jnp.iinfo(jnp.int32).max),
     ) * 4
     res = jax.lax.reduce(
