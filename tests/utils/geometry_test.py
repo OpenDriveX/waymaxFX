@@ -253,6 +253,46 @@ class GeometryTest(test_utils.TestCase):
       exp_dir_batch = jnp.tile(exp_dir[jnp.newaxis, ...], (2, 1, 1))
       np.testing.assert_array_almost_equal(out_batch, exp_dir_batch)
 
+  def test_polyline_min_sq_xy_matches_projection(self):
+    rng = np.random.default_rng(7)
+    empty_sq = geometry._polyline_min_sq_xy(
+        jnp.zeros((2, 3), jnp.float32),
+        jnp.zeros((2, 3), jnp.float32),
+        jnp.zeros((2, 3, 0), jnp.float32),
+        jnp.zeros((2, 3, 0), jnp.float32),
+        jnp.zeros((2, 3, 0), jnp.bool_),
+    )
+    self.assertEqual(empty_sq.shape, (2, 3))
+    self.assertTrue(bool(jnp.all(jnp.isinf(empty_sq))))
+
+    for num_pts in (1, 2, 12):
+      px = jnp.asarray(rng.uniform(-20.0, 20.0, size=(3, 4, num_pts)), jnp.float32)
+      py = jnp.asarray(rng.uniform(-20.0, 20.0, size=(3, 4, num_pts)), jnp.float32)
+      qx = jnp.asarray(rng.uniform(-20.0, 20.0, size=(3, 4)), jnp.float32)
+      qy = jnp.asarray(rng.uniform(-20.0, 20.0, size=(3, 4)), jnp.float32)
+      valid = jnp.asarray(rng.uniform(size=(3, 4, num_pts)) > 0.35, jnp.bool_)
+      # Force an all-invalid polyline and an isolated final vertex when num_pts >= 2.
+      if num_pts >= 2:
+        valid = valid.at[0, 0, :].set(False)
+        valid = valid.at[1, 0, :-1].set(False)
+        valid = valid.at[1, 0, -1].set(True)
+      ids = jnp.asarray(rng.integers(0, 3, size=(3, 4, num_pts)), jnp.int32)
+      for poly_ids in (None, ids):
+        ref_sq, _, _, _ = geometry._project_point_to_polyline_xy(
+            qx, qy, px, py, valid, poly_ids
+        )
+        fast_sq = geometry._polyline_min_sq_xy(
+            qx, qy, px, py, valid, poly_ids
+        )
+        self.assertAllEqual(jnp.isfinite(ref_sq), jnp.isfinite(fast_sq))
+        fin = jnp.isfinite(ref_sq)
+        np.testing.assert_allclose(
+            np.asarray(jnp.where(fin, fast_sq, 0.0)),
+            np.asarray(jnp.where(fin, ref_sq, 0.0)),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
 
 if __name__ == '__main__':
   unittest.main()

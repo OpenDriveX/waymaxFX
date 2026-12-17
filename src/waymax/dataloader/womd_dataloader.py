@@ -116,6 +116,29 @@ def preprocess_serialized_womd_data(
 preprocess_serialized_womd_data._accepts_memoryview = True  # type: ignore[attr-defined]
 
 
+_SLAB_DTYPES = (np.dtype(np.float32), np.dtype(np.int32), np.dtype(np.bool_))
+_SLAB_DTYPE_TO_IDX = {dt: i for i, dt in enumerate(_SLAB_DTYPES)}
+_SLAB_ALIGN_ELEMS = (16, 16, 64)  # 64-byte alignment per field view.
+
+
+class _SlabBatchDict(dict[str, np.ndarray]):
+  """Internal SoA batch dict carrying backing 64B-aligned typed host slabs."""
+
+  __slots__ = ('_slab_names', '_slab_slices', '_slabs')
+
+  def __init__(
+      self,
+      items: Any,
+      slabs: tuple[np.ndarray, np.ndarray, np.ndarray],
+      slab_slices: tuple[tuple[int, int, int, tuple[int, ...]], ...],
+      slab_names: tuple[str, ...],
+  ):
+    super().__init__(items)
+    self._slabs = slabs
+    self._slab_slices = slab_slices
+    self._slab_names = slab_names
+
+
 def _empty_aligned64(shape: tuple[int, ...], dtype: np.dtype) -> np.ndarray:
   """Allocates a 64-byte-aligned C-contiguous NumPy array for zero-copy DLPack."""
   dt = np.dtype(dtype)
@@ -127,7 +150,10 @@ def _empty_aligned64(shape: tuple[int, ...], dtype: np.dtype) -> np.ndarray:
 
 
 def _make_sim_state_preprocess_fn(
-    config: _config.DatasetConfig, *, soa_direct: bool = False
+    config: _config.DatasetConfig,
+    *,
+    soa_direct: bool = False,
+    use_slabs: bool = False,
 ):
   """Builds a compact zero-copy-compatible parser for ``simulator_state_generator``.
 
@@ -376,6 +402,61 @@ def _make_sim_state_preprocess_fn(
     out_shapes_t = tuple(out_shapes)
     out_dtypes_t = tuple(out_dtypes)
     slot_meta_t = tuple(slot_meta)
+    use_slabs = (
+        soa_direct
+        and use_slabs
+        and all(dt in _SLAB_DTYPE_TO_IDX for dt in out_dtypes_t)
+    )
+    out_slab_indices_t = (
+        tuple(_SLAB_DTYPE_TO_IDX[dt] for dt in out_dtypes_t)
+        if use_slabs
+        else ()
+    )
+    out_nelems_t = tuple(math.prod(sh) if sh else 1 for sh in out_shapes_t)
+
+    @functools.lru_cache(maxsize=32)
+    def _slab_layout(
+        bs: int, target_batch_dims: tuple[int, ...] = ()
+    ) -> tuple[
+        tuple[int, int, int],
+        tuple[tuple[int, int, int], ...],
+        tuple[tuple[int, int, int, tuple[int, ...]], ...],
+    ]:
+      offs = [0, 0, 0]
+      raw_slices: list[tuple[int, int, int]] = []
+      final_slices: list[tuple[int, int, int, tuple[int, ...]]] = []
+      scale = bs if bs > 0 else 1
+      for si, ne, sh in zip(
+          out_slab_indices_t, out_nelems_t, out_shapes_t, strict=True
+      ):
+        start = offs[si]
+        end = start + scale * ne
+        align = _SLAB_ALIGN_ELEMS[si]
+        offs[si] = (end + align - 1) & ~(align - 1)
+        raw_slices.append((si, start, end))
+        if target_batch_dims:
+          fshape = (*target_batch_dims, *sh)
+        elif bs > 0:
+          fshape = (bs, *sh)
+        else:
+          fshape = sh
+        final_slices.append((si, start, end, fshape))
+      return (offs[0], offs[1], offs[2]), tuple(raw_slices), tuple(final_slices)
+
+    def _alloc_slabs_and_dsts(
+        bs: int,
+    ) -> tuple[list[np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray]]:
+      totals, raw_slices, _ = _slab_layout(bs)
+      slabs = (
+          _empty_aligned64((totals[0],), _SLAB_DTYPES[0]),
+          _empty_aligned64((totals[1],), _SLAB_DTYPES[1]),
+          _empty_aligned64((totals[2],), _SLAB_DTYPES[2]),
+      )
+      dsts = [
+          slabs[si][st:en].reshape((bs, *sh) if bs > 0 else sh)
+          for (si, st, en), sh in zip(raw_slices, out_shapes_t, strict=True)
+      ]
+      return dsts, slabs
 
     def _wrap_yaw_inplace(yaw: np.ndarray) -> None:
       np.add(yaw, _PI_F32, out=yaw)
@@ -427,33 +508,49 @@ def _make_sim_state_preprocess_fn(
           arr[a:b, :] = dv
 
     def _acquire_dsts(
-        bs: int, buffer_pool: queue.SimpleQueue[list[np.ndarray]] | None
-    ) -> list[np.ndarray]:
+        bs: int, buffer_pool: queue.SimpleQueue[Any] | None
+    ) -> tuple[
+        list[np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray] | None
+    ]:
       if buffer_pool is not None:
         while True:
           try:
             cached = buffer_pool.get_nowait()
           except queue.Empty:
             break
-          if len(cached) == len(out_shapes_t) and cached[0].shape[0] == bs:
-            return cached
+          if use_slabs:
+            if (
+                isinstance(cached, tuple)
+                and len(cached) == 2
+                and len(cached[0]) == len(out_shapes_t)
+                and cached[0][0].shape[0] == bs
+            ):
+              return cached[0], cached[1]
+          elif (
+              isinstance(cached, list)
+              and len(cached) == len(out_shapes_t)
+              and cached[0].shape[0] == bs
+          ):
+            return cached, None
+      if use_slabs:
+        return _alloc_slabs_and_dsts(bs)
       return [
           _empty_aligned64((bs, *sh), dt)
           if soa_direct
           else np.empty((bs, *sh), dtype=dt)
           for sh, dt in zip(out_shapes_t, out_dtypes_t, strict=True)
-      ]
+      ], None
 
     def _batch_filler(
         records: Sequence[bytes | memoryview],
         pool: ThreadPoolExecutor | None = None,
         num_workers: int = 1,
-        buffer_pool: queue.SimpleQueue[list[np.ndarray]] | None = None,
+        buffer_pool: queue.SimpleQueue[Any] | None = None,
         target_batch_dims: tuple[int, ...] = (),
         return_raw_dsts: bool = False,
     ) -> Any:
       bs = len(records)
-      dsts = _acquire_dsts(bs, buffer_pool)
+      dsts, slabs = _acquire_dsts(bs, buffer_pool)
       if pool is not None and num_workers > 1 and bs >= 2:
         n_chunks = min(num_workers, bs)
         base, rem = divmod(bs, n_chunks)
@@ -492,30 +589,51 @@ def _make_sim_state_preprocess_fn(
         if missing is not None:
           _fill_missing(dsts, missing, 0, batched=True)
       if target_batch_dims:
-        out_dict = {
-            name: arr.reshape((*target_batch_dims, *sh))
+        items = (
+            (name, arr.reshape((*target_batch_dims, *sh)))
             for name, arr, sh in zip(
                 out_names_t, dsts, out_shapes_t, strict=True
             )
-        }
+        )
       else:
-        out_dict = dict(zip(out_names_t, dsts, strict=True))
+        items = zip(out_names_t, dsts, strict=True)
+      if slabs is not None:
+        _, _, final_slices = _slab_layout(bs, target_batch_dims)
+        out_dict: dict[str, np.ndarray] = _SlabBatchDict(
+            items, slabs, final_slices, out_names_t
+        )
+        raw_handle: Any = (dsts, slabs)
+      else:
+        out_dict = dict(items)
+        raw_handle = dsts
       if return_raw_dsts:
-        return out_dict, dsts
+        return out_dict, raw_handle
       return out_dict
 
     def _parse_and_aggregate_c(
         serialized: bytes | memoryview,
     ) -> dict[str, np.ndarray]:
-      dsts = [
-          _empty_aligned64(sh, dt) if soa_direct else np.empty(sh, dtype=dt)
-          for sh, dt in zip(out_shapes_t, out_dtypes_t, strict=True)
-      ]
+      if use_slabs:
+        dsts, slabs = _alloc_slabs_and_dsts(0)
+      else:
+        slabs = None
+        dsts = [
+            _empty_aligned64(sh, dt) if soa_direct else np.empty(sh, dtype=dt)
+            for sh, dt in zip(out_shapes_t, out_dtypes_t, strict=True)
+        ]
       missing = proto_wire.parse_records_into(
           c_schema, (serialized,), dsts, 0, 0
       )
       if missing is not None:
         _fill_missing(dsts, missing, 0, batched=False)
+      if slabs is not None:
+        _, _, final_slices = _slab_layout(0)
+        return _SlabBatchDict(
+            zip(out_names_t, dsts, strict=True),
+            slabs,
+            final_slices,
+            out_names_t,
+        )
       return dict(zip(out_names_t, dsts, strict=True))
 
     _parse_and_aggregate_c._accepts_memoryview = True  # type: ignore[attr-defined]
@@ -635,9 +753,18 @@ def simulator_state_generator(
   use_soa_direct = bool(
       config.aggregate_timesteps and proto_wire.HAS_C_ACCELERATOR
   )
+  # Pack SoA fields into 3 contiguous typed slabs on single-device accelerators
+  # (cutting H2D transfers from 38 -> 3 with pre-faulted buffer recycling). On
+  # CPU, keep per-field 64B-aligned arrays so glibc reuses already-faulted heap
+  # blocks instead of mmap/munmap page-faulting a >200 MiB slab per batch.
+  use_slabs = (
+      use_soa_direct
+      and not config.distributed
+      and dataloader_utils.jax.devices()[0].platform != 'cpu'
+  )
   if config.aggregate_timesteps:
     parse_and_preprocess = _make_sim_state_preprocess_fn(
-        config, soa_direct=use_soa_direct
+        config, soa_direct=use_soa_direct, use_slabs=use_slabs
     )
   else:
     parse_and_preprocess = functools.partial(

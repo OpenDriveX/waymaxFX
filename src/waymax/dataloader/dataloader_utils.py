@@ -267,22 +267,25 @@ def get_data_generator[T](
     # On accelerators (GPU/TPU), reuse pre-faulted host NumPy batch buffers
     # safely once H2D transfer completes, and lazily overlap H2D + postprocess
     # with downstream accelerator compute after the first batch.
-    recycle_pool: queue.SimpleQueue[list[np.ndarray]] = queue.SimpleQueue()
+    recycle_pool: queue.SimpleQueue[Any] = queue.SimpleQueue()
     dataset._recycle_pool = recycle_pool
-    max_pooled = max(2, min(6, dataset._prefetch_size + 2))
+    max_pooled = max(4, dataset._prefetch_size + 4)
 
-    def _recycle(raw_dsts: list[np.ndarray] | None) -> None:
+    def _recycle(raw_dsts: Any) -> None:
       if raw_dsts is not None and recycle_pool.qsize() < max_pooled:
         recycle_pool.put(raw_dsts)
 
     def _sync_and_recycle(
-        prev_out: Any, prev_sync: Any, prev_raw: list[np.ndarray] | None
+        prev_out: Any, prev_sync: Any, prev_raw: Any
     ) -> None:
       if prev_raw is None:
         return
       if prev_sync is not None:
+        # prev_sync covers all host-to-device transfer handles; waiting only on
+        # H2D decouples buffer recycling from downstream compute kernels.
         jax.block_until_ready(prev_sync)
-      jax.block_until_ready(prev_out)
+      else:
+        jax.block_until_ready(prev_out)
       _recycle(prev_raw)
 
     src_iter = dataset._iter_with_recycle()
@@ -314,18 +317,18 @@ def get_data_generator[T](
       def _device_prefetch_worker() -> None:
         prev_out: Any = out0
         prev_sync: Any = sync0
-        prev_raw: list[np.ndarray] | None = raw0
+        prev_raw: Any = raw0
         try:
           for ex, raw_dsts in src_iter:
             if stop_event.is_set():
               break
             res, sync_h = _run_postprocess(ex)
-            if not _put_or_stop(res):
-              break
             _sync_and_recycle(prev_out, prev_sync, prev_raw)
             prev_out = res
             prev_sync = sync_h
             prev_raw = raw_dsts
+            if not _put_or_stop(res):
+              break
           if not stop_event.is_set():
             _sync_and_recycle(prev_out, prev_sync, prev_raw)
         except BaseException as exc:  # noqa: BLE001 - propagate worker errors to consumer

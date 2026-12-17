@@ -668,6 +668,145 @@ class WomdDataloaderTest(test_utils.TestCase):
         )
     )
 
+  def test_c_simd_deinterleave3_and_swar_varints_bit_exact(self):
+    """AVX2/scalar DEINTERLEAVE_3 and 2B/3B/8B/10B varint paths match Python."""
+    self.assertTrue(proto_wire.HAS_C_ACCELERATOR)
+    rng = np.random.default_rng(123)
+
+    # 1. DEINTERLEAVE_3 across lengths covering scalar-only, exact AVX2, and tail.
+    for n_triples in (0, 1, 3, 7, 8, 9, 15, 16, 17, 33, 64):
+      xyz = rng.standard_normal((n_triples, 3)).astype(np.float32)
+      raw = proto_wire.encode_example({'xyz': xyz.ravel()})
+      n_el = n_triples * 3
+      src_rows = 1 if n_el > 0 else 0
+      sc = proto_wire.compile_c_schema(
+          [(b'xyz', 0, 0, src_rows, src_rows, n_el, n_el, 0, 0,
+            proto_wire.SLOT_FLAG_DEINTERLEAVE_3)],
+          3,
+      )
+      dsts = [np.full((n_triples,), -99.0, dtype=np.float32) for _ in range(3)]
+      self.assertIsNone(proto_wire.parse_records_into(sc, (raw,), dsts, 0, 0))
+      for ch in range(3):
+        np.testing.assert_array_equal(dsts[ch], xyz[:, ch])
+
+    # 2. Mixed 1B, 2B (4x SWAR + tail), 3B, 4B, 8B timestamps, and 10B (-1 runs).
+    vals_i64 = np.array(
+        [0, 1, 127]
+        + [128, 129, 255, 1000, 16383, 500, 777, 888, 999, 1234]  # 2B run > 8
+        + [16384, 30000, 2097151, 50000, 60000]  # 3B run
+        + [-1] * 11  # 10B -1 run > 8 (triggers 4x SWAR + scalar tail)
+        + [1_540_000_000_000_000 + k * 100_000 for k in range(7)]  # 8B timestamps
+        + [0, 1, 0, 1] * 10  # 1B bool/0-1 run >= 32
+        + [-1, -2, -123456789, 2**31 - 1, -(2**31), 2**40],
+        dtype=np.int64,
+    )
+    raw_i64 = proto_wire.encode_example({'v': vals_i64})
+    n_v = len(vals_i64)
+    for dt_code, np_dt, expected in (
+        (1, np.int64, vals_i64),
+        (2, np.int32, vals_i64.astype(np.int32)),
+        (3, np.bool_, vals_i64 != 0),
+    ):
+      sc = proto_wire.compile_c_schema(
+          [(b'v', 0, dt_code, 1, 1, n_v, n_v, 0, 0)], 1
+      )
+      dst = [np.empty((n_v,), dtype=np_dt)]
+      self.assertIsNone(proto_wire.parse_records_into(sc, (raw_i64,), dst, 0, 0))
+      np.testing.assert_array_equal(dst[0], expected)
+
+  def test_three_slab_accelerator_assembly_and_recycle_bit_exact(self):
+    """3-slab H2D unpack+derive and async recycling match CPU zero-copy bit-exact."""
+    fake_dev = mock.MagicMock()
+    fake_dev.platform = 'gpu'
+
+    for include_paths in (True, False):
+      for batch_dims in ((), (2,), (2, 2)):
+        cfg = _config.DatasetConfig(
+            path=test_utils.ROUTE_DATA_PATH,
+            data_format=_config.DataFormat.TFRECORD,
+            max_num_objects=32,
+            include_sdc_paths=include_paths,
+            num_paths=test_utils.ROUTE_NUM_PATHS,
+            num_points_per_path=test_utils.ROUTE_NUM_POINTS_PER_PATH,
+            batch_dims=batch_dims,
+            repeat=1,
+        )
+        st_cpu = next(womd_dataloader.simulator_state_generator(cfg, num_workers=2))
+        with (
+            mock.patch.object(
+                womd_dataloader.womd_factories.jax,
+                'devices',
+                return_value=[fake_dev],
+            ),
+            mock.patch.object(
+                womd_dataloader.dataloader_utils.jax,
+                'devices',
+                return_value=[fake_dev],
+            ),
+        ):
+          st_slab = next(
+              womd_dataloader.simulator_state_generator(cfg, num_workers=2)
+          )
+        for a, b in zip(
+            jax.tree_util.tree_leaves(st_cpu),
+            jax.tree_util.tree_leaves(st_slab),
+            strict=True,
+        ):
+          self.assertEqual(a.shape, b.shape)
+          self.assertEqual(a.dtype, b.dtype)
+          np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+    # Multi-batch async recycle + early close + trailing partial batch.
+    cfg_multi = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        data_format=_config.DataFormat.TFRECORD,
+        max_num_objects=32,
+        include_sdc_paths=True,
+        num_paths=test_utils.ROUTE_NUM_PATHS,
+        num_points_per_path=test_utils.ROUTE_NUM_POINTS_PER_PATH,
+        batch_dims=(3,),
+        drop_remainder=False,
+        repeat=2,
+    )
+    cpu_batches = list(
+        womd_dataloader.simulator_state_generator(
+            cfg_multi, num_workers=2, prefetch_size=2
+        )
+    )
+    with (
+        mock.patch.object(
+            womd_dataloader.womd_factories.jax,
+            'devices',
+            return_value=[fake_dev],
+        ),
+        mock.patch.object(
+            womd_dataloader.dataloader_utils.jax,
+            'devices',
+            return_value=[fake_dev],
+        ),
+    ):
+      slab_batches = list(
+          womd_dataloader.simulator_state_generator(
+              cfg_multi, num_workers=2, prefetch_size=2
+          )
+      )
+      # Also verify clean early close while async worker is active.
+      gen_early = womd_dataloader.simulator_state_generator(
+          cfg_multi, num_workers=2, prefetch_size=2
+      )
+      _ = next(gen_early)
+      _ = next(gen_early)
+      gen_early.close()
+
+    self.assertEqual(len(slab_batches), len(cpu_batches))
+    for sb, cb in zip(slab_batches, cpu_batches, strict=True):
+      for a, b in zip(
+          jax.tree_util.tree_leaves(sb),
+          jax.tree_util.tree_leaves(cb),
+          strict=True,
+      ):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
 
 if __name__ == '__main__':
   unittest.main()

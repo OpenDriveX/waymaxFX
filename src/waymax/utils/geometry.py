@@ -484,6 +484,56 @@ def _project_point_to_polyline_xy(
   return min_sq, best_idx, jnp.where(is_seg, best_t, 0.0), is_seg
 
 
+def _polyline_min_sq_xy(
+    qx: jax.Array,
+    qy: jax.Array,
+    px: jax.Array,
+    py: jax.Array,
+    poly_valid: jax.Array,
+    poly_ids: jax.Array | None = None,
+) -> jax.Array:
+  """Minimum squared 2D distance from query point(s) to polyline(s).
+
+  Mathematically identical to ``_project_point_to_polyline_xy(...)[0]`` while
+  avoiding ``argmin``, ``prev_seg_valid`` concatenation, and post-argmin
+  ``take_along_axis`` gathers when only the minimum squared distance is needed.
+  """
+  num_pts = px.shape[-1]
+  if num_pts == 0:
+    return jnp.full(qx.shape, jnp.inf, dtype=px.dtype)
+  if num_pts == 1:
+    dx = qx - px[..., 0]
+    dy = qy - py[..., 0]
+    return jnp.where(poly_valid[..., 0], dx * dx + dy * dy, jnp.inf)
+
+  px_a = px[..., :-1]
+  py_a = py[..., :-1]
+  v_a = poly_valid[..., :-1]
+  sx = px[..., 1:] - px_a
+  sy = py[..., 1:] - py_a
+  seg_valid = v_a & poly_valid[..., 1:]
+  if poly_ids is not None:
+    seg_valid = seg_valid & (poly_ids[..., :-1] == poly_ids[..., 1:])
+  seg_len_sq = sx * sx + sy * sy
+  pos_len = seg_valid & (seg_len_sq > EPS)
+  inv_len_sq = jnp.where(
+      pos_len, 1.0 / jnp.where(pos_len, seg_len_sq, 1.0), 0.0
+  )
+
+  rx = qx[..., jnp.newaxis] - px_a
+  ry = qy[..., jnp.newaxis] - py_a
+  t = jnp.clip((rx * sx + ry * sy) * inv_len_sq, 0.0, 1.0)
+  dx = rx - t * sx
+  dy = ry - t * sy
+  cand_sq = jnp.where(v_a, dx * dx + dy * dy, jnp.inf)
+  min_sq = jnp.min(cand_sq, axis=-1)
+
+  dlx = qx - px[..., -1]
+  dly = qy - py[..., -1]
+  last_sq = jnp.where(poly_valid[..., -1], dlx * dlx + dly * dly, jnp.inf)
+  return jnp.minimum(min_sq, last_sq)
+
+
 def project_point_to_polyline(
     query_xy: jax.Array,
     poly_xy: jax.Array,

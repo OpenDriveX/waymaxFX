@@ -40,10 +40,9 @@ def _compute_sdc_paths_min_sq(
     num_paths = sdc_paths.num_paths
     qx = jnp.broadcast_to(sdc_x[..., jnp.newaxis], sdc_x.shape + (num_paths,))
     qy = jnp.broadcast_to(sdc_y[..., jnp.newaxis], sdc_y.shape + (num_paths,))
-    min_sq_per_path, _, _, _ = geometry._project_point_to_polyline_xy(
+    return geometry._polyline_min_sq_xy(
         qx, qy, sdc_paths.x, sdc_paths.y, sdc_paths.valid, sdc_paths.ids
     )
-    return min_sq_per_path
   dx = sdc_paths.x - jnp.expand_dims(sdc_x, axis=(-1, -2))
   dy = sdc_paths.y - jnp.expand_dims(sdc_y, axis=(-1, -2))
   return jnp.min(jnp.where(sdc_paths.valid, dx * dx + dy * dy, jnp.inf), axis=-1)

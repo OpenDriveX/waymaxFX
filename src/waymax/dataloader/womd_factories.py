@@ -392,6 +392,115 @@ def _cached_sharded_soa_derived(devices: tuple[jax.Device, ...]):
   return fn, sharding
 
 
+_SOA_CORE_KEYS = (
+    # RoadgraphPoints (9)
+    'roadgraph_samples/x',
+    'roadgraph_samples/y',
+    'roadgraph_samples/z',
+    'roadgraph_samples/dir_x',
+    'roadgraph_samples/dir_y',
+    'roadgraph_samples/dir_z',
+    'roadgraph_samples/type',
+    'roadgraph_samples/id',
+    'roadgraph_samples/valid',
+    # TrafficLights already transposed to (..., num_tls, T) by C99 (6)
+    'traffic_light_state/all/x',
+    'traffic_light_state/all/y',
+    'traffic_light_state/all/z',
+    'traffic_light_state/all/state',
+    'traffic_light_state/all/id',
+    'traffic_light_state/all/valid',
+    # ObjectMetadata passthrough (2)
+    'state/id',
+    'state/type',
+    # Log trajectory passthrough (8)
+    'state/all/x',
+    'state/all/y',
+    'state/all/z',
+    'state/all/velocity_x',
+    'state/all/velocity_y',
+    'state/all/bbox_yaw',
+    'state/all/valid',
+    'state/all/timestamp_micros',
+    # Small compute inputs for derived JIT (6)
+    'state/all/length',
+    'state/all/width',
+    'state/all/height',
+    'state/tracks_to_predict',
+    'state/is_sdc',
+    'state/objects_of_interest',
+)
+_SOA_PATH_KEYS = (
+    'path_samples/x',
+    'path_samples/y',
+    'path_samples/z',
+    'path_samples/id',
+    'path_samples/valid',
+    'path_samples/arc_length',
+    'path_samples/on_route',
+)
+_RG_SQUEEZE_KEYS = frozenset({
+    'roadgraph_samples/type',
+    'roadgraph_samples/id',
+    'roadgraph_samples/valid',
+})
+
+
+@functools.lru_cache(maxsize=32)
+def _cached_slab_order(
+    slab_names: tuple[str, ...],
+    slab_slices: tuple[tuple[int, int, int, tuple[int, ...]], ...],
+    include_sdc_paths: bool,
+) -> tuple[tuple[int, int, int, tuple[int, ...]], ...] | None:
+  by_name = dict(zip(slab_names, slab_slices, strict=True))
+  keys = _SOA_CORE_KEYS + (_SOA_PATH_KEYS if include_sdc_paths else ())
+  ordered: list[tuple[int, int, int, tuple[int, ...]]] = []
+  for k in keys:
+    entry = by_name.get(k)
+    if entry is None:
+      return None
+    si, st, en, shape = entry
+    if k in _RG_SQUEEZE_KEYS and shape and shape[-1] == 1:
+      shape = shape[:-1]
+    ordered.append((si, st, en, shape))
+  return tuple(ordered)
+
+
+@functools.lru_cache(maxsize=32)
+def _cached_unpack_and_derive_soa(
+    ordered_slices: tuple[tuple[int, int, int, tuple[int, ...]], ...],
+    include_sdc_paths: bool,
+):
+  def _unpack_and_derive(
+      slab_f32: jax.Array, slab_i32: jax.Array, slab_bool: jax.Array
+  ):
+    slabs = (slab_f32, slab_i32, slab_bool)
+    u = [slabs[si][st:en].reshape(sh) for si, st, en, sh in ordered_slices]
+    derived = _compute_soa_derived(
+        u[25],
+        u[26],
+        u[27],
+        u[15],
+        u[16],
+        u[28],
+        u[29],
+        u[30],
+        u[17],
+        u[18],
+        u[19],
+        u[20],
+        u[21],
+        u[22],
+        u[23],
+        u[24],
+    )
+    if include_sdc_paths:
+      return (*u[:15], *u[17:25], *u[31:38], *derived)
+    return (*u[:15], *u[17:25], *derived)
+
+  return jax.jit(_unpack_and_derive)
+
+
 def _assemble_sim_state_from_soa(
     example: dict[str, np.ndarray],
     *,
@@ -399,6 +508,128 @@ def _assemble_sim_state_from_soa(
     distributed_devices: tuple[jax.Device, ...] | None = None,
 ) -> tuple[simulator_state.SimulatorState, Any]:
   """Direct SoA SimulatorState assembly avoiding redundant XLA passthrough copies."""
+  slabs = getattr(example, '_slabs', None)
+  slab_slices = getattr(example, '_slab_slices', None)
+  slab_names = getattr(example, '_slab_names', None)
+
+  # Single-device accelerator fast path: transfer 3 contiguous typed slabs
+  # (f32, i32, bool) instead of 38 individual arrays, then slice and compute
+  # derived SimulatorState fields inside one cached JIT kernel.
+  if (
+      distributed_devices is None
+      and slabs is not None
+      and slab_slices is not None
+      and slab_names is not None
+      and jax.devices()[0].platform != 'cpu'
+  ):
+    ordered = _cached_slab_order(slab_names, slab_slices, include_sdc_paths)
+    if ordered is not None:
+      dev_slabs = jax.device_put(slabs)
+      leaves = _cached_unpack_and_derive_soa(ordered, include_sdc_paths)(
+          *dev_slabs
+      )
+      rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_dz, rg_t, rg_i, rg_v = leaves[0:9]
+      tl_x, tl_y, tl_z, tl_s, tl_i, tl_v = leaves[9:15]
+      log_x, log_y, log_z, log_vx, log_vy, log_yaw, log_valid, log_ts = (
+          leaves[15:23]
+      )
+      if include_sdc_paths:
+        px, py, pz, pid, pv, parc, pon = leaves[23:30]
+        sdc_paths = route.Paths(
+            x=px,
+            y=py,
+            z=pz,
+            ids=pid,
+            valid=pv,
+            arc_length=parc,
+            on_route=pon,
+        )
+        d_off = 30
+      else:
+        sdc_paths = None
+        d_off = 23
+      (
+          length,
+          width,
+          height,
+          meta_ids,
+          meta_types,
+          is_valid,
+          is_modeled,
+          is_sdc,
+          objects_of_interest,
+          is_controlled,
+          sim_x,
+          sim_y,
+          sim_z,
+          sim_vx,
+          sim_vy,
+          sim_yaw,
+          sim_valid,
+          sim_l,
+          sim_w,
+          sim_h,
+          sim_ts,
+          timestep,
+      ) = leaves[d_off:]
+      out = simulator_state.SimulatorState(
+          timestep=timestep,
+          roadgraph_points=roadgraph.RoadgraphPoints(
+              x=rg_x,
+              y=rg_y,
+              z=rg_z,
+              dir_x=rg_dx,
+              dir_y=rg_dy,
+              dir_z=rg_dz,
+              types=rg_t,
+              ids=rg_i,
+              valid=rg_v,
+          ),
+          sim_trajectory=object_state.Trajectory(
+              x=sim_x,
+              y=sim_y,
+              z=sim_z,
+              vel_x=sim_vx,
+              vel_y=sim_vy,
+              yaw=sim_yaw,
+              valid=sim_valid,
+              length=sim_l,
+              width=sim_w,
+              height=sim_h,
+              timestamp_micros=sim_ts,
+          ),
+          log_trajectory=object_state.Trajectory(
+              x=log_x,
+              y=log_y,
+              z=log_z,
+              vel_x=log_vx,
+              vel_y=log_vy,
+              yaw=log_yaw,
+              valid=log_valid,
+              length=length,
+              width=width,
+              height=height,
+              timestamp_micros=log_ts,
+          ),
+          log_traffic_light=traffic_lights.TrafficLights(
+              x=tl_x, y=tl_y, z=tl_z, state=tl_s, lane_ids=tl_i, valid=tl_v
+          ),
+          object_metadata=object_state.ObjectMetadata(
+              ids=meta_ids,
+              object_types=meta_types,
+              is_valid=is_valid,
+              is_modeled=is_modeled,
+              is_sdc=is_sdc,
+              objects_of_interest=objects_of_interest,
+              is_controlled=is_controlled,
+          ),
+          sdc_paths=sdc_paths,
+      )
+      out.validate()
+      # dev_slabs covers 100% of host H2D transfers so buffer recycling waits
+      # only on H2D completion, decoupled from GPU compute kernels.
+      return out, dev_slabs
+
   # Zero-copy views stripping trailing size-1 dims on roadgraph type/id/valid.
   rg_type = example['roadgraph_samples/type']
   rg_id = example['roadgraph_samples/id']
@@ -603,5 +834,6 @@ def _assemble_sim_state_from_soa(
       sdc_paths=sdc_paths,
   )
   out.validate()
-  # Sync handle includes raw compute inputs so recycle waits until H2D finishes.
-  return out, (raw_l, raw_w, raw_h, raw_ids, raw_types, ttp, is_sdc_i, ooi_i)
+  # dev_all covers 100% of host-to-device transferred buffers, so recycling
+  # waits only on H2D completion rather than downstream compute kernels.
+  return out, dev_all
