@@ -17,6 +17,21 @@
 import dataclasses
 import enum
 from collections.abc import Sequence
+from typing import Any
+
+from waymax.hardware import (
+    AUTO,
+    GpuDeviceInfo,  # noqa: F401
+    HardwareProfile,
+    RuntimeRecommendation,  # noqa: F401
+    detect_hardware,
+    is_auto,
+    recommend_runtime_config,
+    resolve_batch_dims,
+    resolve_num_workers,
+    resolve_prefetch_size,
+    resolve_runtime_config,  # noqa: F401
+)
 
 
 class CoordinateFrame(enum.Enum):
@@ -78,12 +93,19 @@ class DatasetConfig:
       scenario containing all objects; if False, the dataset will treat
       individual object trajectories as a training example rather than an entire
       scenario.
+    num_workers: Number of worker threads for parallel TFRecord decoding.
+      ``None``, ``'auto'``, ``0``, or ``-1`` (``AUTOTUNE``) selects a
+      conservative hardware-adaptive worker count; any explicit positive integer
+      always takes precedence.
+    prefetch_size: Background batch prefetch queue depth. ``None``, ``'auto'``,
+      ``0``, or ``-1`` (``AUTOTUNE``) selects a conservative RAM-bounded depth;
+      any explicit positive integer always takes precedence.
   """
 
   path: str
   data_format: DataFormat = DataFormat.TFRECORD
   repeat: int | None = None
-  batch_dims: tuple[int, ...] = ()
+  batch_dims: tuple[int | str, ...] | str = ()
   shuffle_seed: int | None = None
   shuffle_buffer_size: int = 1_000
   num_shards: int = 4
@@ -98,6 +120,127 @@ class DatasetConfig:
   tf_data_service_address: str | None = None
   distributed: bool = False
   batch_by_scenario: bool = True
+  num_workers: int | str | None = None
+  prefetch_size: int | str | None = None
+
+  def __post_init__(self):
+    if isinstance(self.batch_dims, str):
+      if not is_auto(self.batch_dims):
+        raise ValueError(
+            f"Unsupported batch_dims {self.batch_dims!r}; expected a tuple of "
+            "positive ints or 'auto'."
+        )
+    else:
+      auto_count = 0
+      for dim in self.batch_dims:
+        if is_auto(dim):
+          auto_count += 1
+        elif isinstance(dim, bool) or not isinstance(dim, int) or dim < 1:
+          raise ValueError(
+              f'batch_dims entries must be positive ints or {AUTO!r}, '
+              f'got {self.batch_dims!r}.'
+          )
+      if auto_count > 1:
+        raise ValueError(
+            f"batch_dims may contain at most one 'auto' entry, "
+            f'got {self.batch_dims!r}.'
+        )
+    for field_name, val in (
+        ('num_workers', self.num_workers),
+        ('prefetch_size', self.prefetch_size),
+    ):
+      if val is None or is_auto(val):
+        continue
+      if isinstance(val, bool) or not isinstance(val, int) or val < -1:
+        raise ValueError(
+            f"{field_name} must be a positive int, 0, -1 (AUTOTUNE), or "
+            f"'auto', got {val!r}."
+        )
+
+  @classmethod
+  def auto(
+      cls,
+      path: str,
+      *,
+      hardware: HardwareProfile | None = None,
+      backend: str | None = AUTO,
+      batch_size: int | str | None = AUTO,
+      distributed: bool | str = False,
+      **overrides: Any,
+  ) -> 'DatasetConfig':
+    """Constructs a ``DatasetConfig`` with conservative hardware-adaptive defaults.
+
+    Any explicitly supplied keyword override (e.g. ``batch_dims``,
+    ``batch_size``, ``num_workers``, ``prefetch_size``, ``distributed``) always
+    takes precedence over the probed recommendation.
+    """
+    explicit_batch_dims = overrides.pop('batch_dims', None)
+    explicit_num_workers = overrides.pop('num_workers', AUTO)
+    explicit_prefetch_size = overrides.pop('prefetch_size', AUTO)
+    rec = recommend_runtime_config(
+        hardware=hardware,
+        backend=backend,
+        batch_size=batch_size,
+        batch_dims=explicit_batch_dims,
+        num_workers=explicit_num_workers,
+        prefetch_size=explicit_prefetch_size,
+        distributed=distributed,
+        max_num_objects=overrides.get('max_num_objects', None),
+        max_num_rg_points=overrides.get('max_num_rg_points', 30000),
+        include_sdc_paths=overrides.get('include_sdc_paths', False),
+        num_paths=overrides.get('num_paths', None),
+        num_points_per_path=overrides.get('num_points_per_path', None),
+    )
+    return cls(
+        path=path,
+        batch_dims=rec.batch_dims,
+        distributed=rec.distributed,
+        num_workers=rec.num_workers,
+        prefetch_size=rec.prefetch_size,
+        **overrides,
+    )
+
+
+def resolve_dataset_config(
+    config: DatasetConfig,
+    *,
+    hardware: HardwareProfile | None = None,
+    backend: str | None = AUTO,
+) -> DatasetConfig:
+  """Resolves any ``'auto'`` / unset runtime fields on ``config`` to concrete ints.
+
+  Explicit manual settings (including ``batch_dims=()``, explicit ``batch_dims``,
+  ``num_workers``, and ``prefetch_size``) are preserved verbatim.
+  """
+  hw = detect_hardware(use_cache=True) if hardware is None else hardware
+  resolved_dims = resolve_batch_dims(
+      config.batch_dims,
+      hardware=hw,
+      backend=backend,
+      distributed=config.distributed,
+      max_num_objects=config.max_num_objects,
+      max_num_rg_points=config.max_num_rg_points,
+      include_sdc_paths=config.include_sdc_paths,
+      num_paths=config.num_paths,
+      num_points_per_path=config.num_points_per_path,
+  )
+  resolved_workers = resolve_num_workers(
+      config.num_workers,
+      hardware=hw,
+      backend=backend,
+  )
+  resolved_prefetch = resolve_prefetch_size(
+      config.prefetch_size,
+      hardware=hw,
+      backend=backend,
+      batch_dims=resolved_dims,
+  )
+  return dataclasses.replace(
+      config,
+      batch_dims=resolved_dims,
+      num_workers=resolved_workers,
+      prefetch_size=resolved_prefetch,
+  )
 
 
 @dataclasses.dataclass(frozen=True)

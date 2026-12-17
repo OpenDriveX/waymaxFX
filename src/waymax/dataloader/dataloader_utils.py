@@ -31,8 +31,9 @@ import jax
 import numpy as np
 
 from waymax import config as _config
+from waymax import hardware as _hardware
 from waymax import mode as _mode
-from waymax.dataloader import proto_wire, tfrecord
+from waymax.dataloader import tfrecord
 
 AUTOTUNE = -1
 
@@ -80,15 +81,17 @@ def tf_examples_dataset(
     shuffle_seed: int | None = None,
     shuffle_buffer_size: int = 100,
     repeat: int | None = None,
-    batch_dims: Sequence[int] = (),
+    batch_dims: Sequence[int | str] | str = (),
     num_shards: int = 1,
     deterministic: bool = True,
     drop_remainder: bool = True,
     tf_data_service_address: str | None = None,
     batch_by_scenario: bool = True,
+    num_workers: int | str | None = None,
+    prefetch_size: int | str | None = None,
 ) -> tfrecord.ExamplesDataset:
   """Returns a lightweight dataset of Open Motion dataset TFExamples."""
-  del deterministic
+  del deterministic, num_shards
   if data_format != _config.DataFormat.TFRECORD:
     raise ValueError(f'Data format {data_format} is not supported.')
   if tf_data_service_address is not None:
@@ -114,9 +117,16 @@ def tf_examples_dataset(
     folded_key = jax.random.fold_in(jax.random.key(shuffle_seed), proc_index)
     local_seed = int(jax.random.key_data(folded_key).ravel()[0])
 
-  cpu_cnt = os.cpu_count() or 4
-  default_workers = (
-      min(16, max(4, cpu_cnt // 2)) if proto_wire.HAS_C_ACCELERATOR else 1
+  resolved_batch_dims = _hardware.resolve_batch_dims(
+      batch_dims, use_cache=True
+  )
+  resolved_workers = _hardware.resolve_num_workers(
+      num_workers, use_cache=True
+  )
+  resolved_prefetch = _hardware.resolve_prefetch_size(
+      prefetch_size,
+      batch_dims=resolved_batch_dims,
+      use_cache=True,
   )
   return tfrecord.ExamplesDataset(
       files=files_to_load,
@@ -124,10 +134,11 @@ def tf_examples_dataset(
       shuffle_seed=local_seed,
       shuffle_buffer_size=shuffle_buffer_size,
       repeat=repeat,
-      batch_dims=batch_dims,
+      batch_dims=resolved_batch_dims,
       drop_remainder=drop_remainder,
       batch_by_scenario=batch_by_scenario,
-      num_workers=max(default_workers, min(num_shards, 16)),
+      num_workers=resolved_workers,
+      prefetch_size=resolved_prefetch,
   )
 
 
@@ -135,14 +146,46 @@ def get_data_generator[T](
     config: _config.DatasetConfig,
     preprocess_fn: Callable[[bytes], dict[str, np.ndarray]] | None,
     postprocess_fn: Callable[[dict[str, jax.Array]], T] | None = None,
+    *,
+    num_workers: int | str | None = None,
+    prefetch_size: int | str | None = None,
 ) -> Iterator[T]:
   """Iterator that yields the desired object returned by postprocess_fn."""
-  batch_dims = config.batch_dims
+  batch_dims = _hardware.resolve_batch_dims(
+      config.batch_dims,
+      distributed=config.distributed,
+      max_num_objects=config.max_num_objects,
+      max_num_rg_points=config.max_num_rg_points,
+      include_sdc_paths=config.include_sdc_paths,
+      num_paths=config.num_paths,
+      num_points_per_path=config.num_points_per_path,
+      use_cache=True,
+  )
   if config.distributed:
     batch_dims = (jax.local_device_count(),) + batch_dims
 
   if preprocess_fn is None:
     raise ValueError('preprocess_fn must be provided.')
+
+  eff_num_workers = (
+      config.num_workers if num_workers is None else num_workers
+  )
+  eff_prefetch_size = (
+      config.prefetch_size if prefetch_size is None else prefetch_size
+  )
+  scenario_host_bytes = _hardware.estimate_scenario_host_bytes(
+      max_num_objects=config.max_num_objects,
+      max_num_rg_points=config.max_num_rg_points,
+      include_sdc_paths=config.include_sdc_paths,
+      num_paths=config.num_paths,
+      num_points_per_path=config.num_points_per_path,
+  )
+  resolved_prefetch = _hardware.resolve_prefetch_size(
+      eff_prefetch_size,
+      batch_dims=batch_dims,
+      scenario_host_bytes=scenario_host_bytes,
+      use_cache=True,
+  )
 
   dataset = tf_examples_dataset(
       path=config.path,
@@ -157,6 +200,8 @@ def get_data_generator[T](
       drop_remainder=config.drop_remainder,
       tf_data_service_address=config.tf_data_service_address,
       batch_by_scenario=config.batch_by_scenario,
+      num_workers=eff_num_workers,
+      prefetch_size=resolved_prefetch,
   )
 
   if postprocess_fn is None:
@@ -224,7 +269,7 @@ def get_data_generator[T](
     # with downstream accelerator compute after the first batch.
     recycle_pool: queue.SimpleQueue[list[np.ndarray]] = queue.SimpleQueue()
     dataset._recycle_pool = recycle_pool
-    max_pooled = 6
+    max_pooled = max(2, min(6, dataset._prefetch_size + 2))
 
     def _recycle(raw_dsts: list[np.ndarray] | None) -> None:
       if raw_dsts is not None and recycle_pool.qsize() < max_pooled:

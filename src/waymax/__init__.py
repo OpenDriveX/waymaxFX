@@ -15,6 +15,14 @@
 
 """Waymax (waymaxFX) autonomous driving simulator."""
 
+from waymax.hardware import (
+    GpuDeviceInfo,
+    HardwareProfile,
+    RuntimeRecommendation,
+    detect_hardware,
+    recommend_runtime_config,
+    resolve_runtime_config,
+)
 from waymax.mode import (
     PrecisionMode,
     get_precision_mode,
@@ -26,11 +34,17 @@ from waymax.mode import mode_aware_jit as jit
 from waymax.mode import mode_aware_pmap as pmap
 
 __all__ = [
+    'GpuDeviceInfo',
+    'HardwareProfile',
     'PrecisionMode',
+    'RuntimeRecommendation',
+    'detect_hardware',
     'get_precision_mode',
     'is_math_exact',
     'jit',
     'pmap',
     'precision_mode',
+    'recommend_runtime_config',
+    'resolve_runtime_config',
     'set_precision_mode',
 ]

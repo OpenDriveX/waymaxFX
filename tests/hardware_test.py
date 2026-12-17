@@ -1,0 +1,648 @@
+# Copyright 2026 waymaxFX Contributors.
+#
+# Licensed under the Waymax License Agreement for Non-commercial Use
+# Use (the "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#     https://github.com/waymo-research/waymax/blob/main/LICENSE
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for hardware-adaptive conservative ceilings (CPU-only, zero GPU touch)."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+import waymax
+from waymax import config as _config
+from waymax import datatypes, dynamics, env, hardware
+from waymax.dataloader import dataloader_utils, womd_dataloader
+from waymax.utils import test_utils
+
+
+def _make_hw(
+    *,
+    logical_cpus: int = 32,
+    physical_cores: int = 16,
+    cgroup_cpu_limit: float | None = None,
+    total_ram_gib: float = 128.0,
+    available_ram_gib: float = 96.0,
+    cgroup_memory_limit_gib: float | None = None,
+    gpus: tuple[hardware.GpuDeviceInfo, ...] = (),
+    jax_gpu_available: bool = True,
+    c_accelerator_available: bool = True,
+    xla_mem_fraction: float | None = None,
+) -> hardware.HardwareProfile:
+  eff_cores = float(physical_cores)
+  if cgroup_cpu_limit is not None:
+    eff_cores = min(eff_cores, cgroup_cpu_limit)
+  return hardware.HardwareProfile(
+      logical_cpus=logical_cpus,
+      physical_cores=physical_cores,
+      cgroup_cpu_limit=cgroup_cpu_limit,
+      effective_cores=eff_cores,
+      total_ram_bytes=int(total_ram_gib * hardware.GIB),
+      available_ram_bytes=int(available_ram_gib * hardware.GIB),
+      cgroup_memory_limit_bytes=(
+          None
+          if cgroup_memory_limit_gib is None
+          else int(cgroup_memory_limit_gib * hardware.GIB)
+      ),
+      gpus=gpus,
+      jax_gpu_available=jax_gpu_available and bool(gpus),
+      c_accelerator_available=c_accelerator_available,
+      xla_mem_fraction=xla_mem_fraction,
+  )
+
+
+def _gpu(
+    index: int,
+    total_gib: float,
+    free_gib: float,
+    name: str = 'Mock GPU',
+    uuid: str = '',
+) -> hardware.GpuDeviceInfo:
+  return hardware.GpuDeviceInfo(
+      index=index,
+      name=name,
+      total_vram_bytes=int(total_gib * hardware.GIB),
+      free_vram_bytes=int(free_gib * hardware.GIB),
+      uuid=uuid or f'GPU-mock-{index:04d}',
+  )
+
+
+class HardwareAdaptiveTest(test_utils.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    hardware.clear_hardware_cache()
+
+  def tearDown(self):
+    hardware.clear_hardware_cache()
+    super().tearDown()
+
+  def test_gpu_vram_tier_monotonic_scaling(self):
+    """Conservative batch_size scales monotonically across 8/16/24/48/80 GiB GPUs."""
+    tiers = [
+        (8.0, 7.5, 'RTX 4060', 32),
+        (16.0, 15.5, 'RTX 4080', 64),
+        (24.0, 23.0, 'RTX 4090', 128),
+        (48.0, 46.0, 'L40S', 256),
+        (80.0, 78.0, 'H100 80GB', 512),
+    ]
+    prev_bs = 0
+    for total_gib, free_gib, name, expected_bs in tiers:
+      hw = _make_hw(
+          physical_cores=16,
+          available_ram_gib=256.0,
+          gpus=(_gpu(0, total_gib, free_gib, name=name),),
+      )
+      rec = hardware.recommend_runtime_config(hardware=hw)
+      self.assertEqual(rec.backend, 'gpu')
+      self.assertEqual(rec.num_devices, 1)
+      self.assertEqual(rec.batch_size, expected_bs, msg=f'tier={name}')
+      self.assertEqual(rec.batch_dims, (expected_bs,))
+      self.assertGreater(rec.batch_size, prev_bs)
+      self.assertGreaterEqual(rec.num_workers, 8)
+      self.assertLessEqual(rec.num_workers, 12)
+      self.assertEqual(rec.prefetch_size, 4)
+      prev_bs = rec.batch_size
+
+  def test_xla_mem_fraction_and_low_free_vram_safeguards(self):
+    """Respects XLA_PYTHON_CLIENT_MEM_FRACTION and falls back when GPU is crowded."""
+    hw_frac = _make_hw(
+        gpus=(_gpu(0, 24.0, 23.0, 'RTX 4090'),),
+        xla_mem_fraction=0.35,  # caps usable VRAM at 8.4 GiB
+    )
+    rec_frac = hardware.recommend_runtime_config(hardware=hw_frac)
+    self.assertEqual(rec_frac.backend, 'gpu')
+    self.assertEqual(rec_frac.batch_size, 32)
+
+    # Nearly-full shared GPU (< 1.5 GiB free) must fall back to CPU safely.
+    hw_crowded = _make_hw(
+        physical_cores=8,
+        gpus=(_gpu(0, 24.0, 0.5, 'Occupied RTX 4090'),),
+    )
+    self.assertFalse(hw_crowded.has_compliant_gpu)
+    rec_crowded = hardware.recommend_runtime_config(hardware=hw_crowded)
+    self.assertEqual(rec_crowded.backend, 'cpu')
+    self.assertEqual(rec_crowded.batch_size, 4)
+    self.assertEqual(rec_crowded.num_workers, 4)
+
+    # NVIDIA GPU visible but JAX CUDA plugin absent -> CPU fallback.
+    hw_no_plugin = _make_hw(
+        physical_cores=8,
+        gpus=(_gpu(0, 24.0, 23.0, 'RTX 4090'),),
+        jax_gpu_available=False,
+    )
+    rec_no_plugin = hardware.recommend_runtime_config(hardware=hw_no_plugin)
+    self.assertEqual(rec_no_plugin.backend, 'cpu')
+    self.assertEqual(rec_no_plugin.batch_size, 4)
+
+  def test_multi_gpu_homogeneous_and_heterogeneous(self):
+    """Multi-GPU distributed mode sizes conservatively from the tightest GPU."""
+    hw_4x = _make_hw(
+        physical_cores=32,
+        available_ram_gib=256.0,
+        gpus=tuple(_gpu(i, 24.0, 23.0, 'RTX 4090') for i in range(4)),
+    )
+    rec_dist = hardware.recommend_runtime_config(
+        hardware=hw_4x, distributed='auto'
+    )
+    self.assertEqual(rec_dist.backend, 'gpu')
+    self.assertTrue(rec_dist.distributed)
+    self.assertEqual(rec_dist.num_devices, 4)
+    self.assertEqual(rec_dist.batch_size, 128)
+    self.assertEqual(rec_dist.num_workers, 16)
+
+    # Heterogeneous GPUs (24 GiB + 8 GiB): distributed uses tightest (8 GiB -> 32).
+    hw_het = _make_hw(
+        physical_cores=16,
+        available_ram_gib=128.0,
+        gpus=(
+            _gpu(0, 24.0, 23.0, 'RTX 4090'),
+            _gpu(1, 8.0, 7.5, 'RTX 4060'),
+        ),
+    )
+    rec_het_dist = hardware.recommend_runtime_config(
+        hardware=hw_het, distributed=True
+    )
+    self.assertEqual(rec_het_dist.num_devices, 2)
+    self.assertEqual(rec_het_dist.batch_size, 32)
+    # Single-device uses GPU 0 (24 GiB -> 128).
+    rec_het_single = hardware.recommend_runtime_config(
+        hardware=hw_het, distributed=False
+    )
+    self.assertEqual(rec_het_single.num_devices, 1)
+    self.assertEqual(rec_het_single.batch_size, 128)
+
+  def test_cpu_only_scaling_and_no_c_accelerator(self):
+    """CPU-only hosts choose conservative small batch sizes and bounded workers."""
+    for cores, expected_bs, expected_workers in (
+        (1, 1, 1),
+        (2, 1, 1),
+        (4, 2, 2),
+        (8, 4, 4),
+        (16, 8, 8),
+        (64, 16, 8),
+    ):
+      hw = _make_hw(
+          logical_cpus=cores * 2,
+          physical_cores=cores,
+          gpus=(),
+          jax_gpu_available=False,
+      )
+      rec = hardware.recommend_runtime_config(hardware=hw)
+      self.assertEqual(rec.backend, 'cpu')
+      self.assertEqual(rec.num_devices, 1)
+      self.assertEqual(rec.batch_size, expected_bs)
+      self.assertEqual(rec.num_workers, expected_workers)
+      self.assertEqual(rec.prefetch_size, 2)
+
+    # Pure Python parser fallback (GIL-bound) uses 1 worker.
+    hw_py = _make_hw(
+        physical_cores=16,
+        gpus=(),
+        jax_gpu_available=False,
+        c_accelerator_available=False,
+    )
+    self.assertEqual(
+        hardware.recommend_runtime_config(hardware=hw_py).num_workers, 1
+    )
+
+  def test_ht_sibling_deduplication_and_taskset_affinity(self):
+    """Physical core detection deduplicates HT siblings and respects taskset."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      sysfs = Path(tmpdir) / 'cpu'
+      # 8 physical cores x 2 HT siblings: (0,8), (1,9), ..., (7,15)
+      for phys in range(8):
+        sib_str = f'{phys},{phys + 8}'
+        for cid in (phys, phys + 8):
+          topo = sysfs / f'cpu{cid}' / 'topology'
+          topo.mkdir(parents=True)
+          (topo / 'physical_package_id').write_text('0\n', encoding='utf-8')
+          (topo / 'core_id').write_text(f'{phys}\n', encoding='utf-8')
+          (topo / 'thread_siblings_list').write_text(
+              f'{sib_str}\n', encoding='utf-8'
+          )
+
+      self.assertEqual(
+          hardware._detect_physical_cores(
+              frozenset(range(16)), sysfs_cpu_root=sysfs
+          ),
+          8,
+      )
+      # taskset pinned to two HT siblings of the SAME physical core -> 1 physical core!
+      self.assertEqual(
+          hardware._detect_physical_cores(
+              frozenset({0, 8}), sysfs_cpu_root=sysfs
+          ),
+          1,
+      )
+      # taskset pinned to 4 distinct physical cores -> 4 physical cores.
+      self.assertEqual(
+          hardware._detect_physical_cores(
+              frozenset({0, 1, 2, 3}), sysfs_cpu_root=sysfs
+          ),
+          4,
+      )
+
+      # Virtualized guest with core_id=-1 falls back to thread_siblings_list.
+      for cid in range(16):
+        (sysfs / f'cpu{cid}' / 'topology' / 'core_id').write_text(
+            '-1\n', encoding='utf-8'
+        )
+      self.assertEqual(
+          hardware._detect_physical_cores(
+              frozenset(range(16)), sysfs_cpu_root=sysfs
+          ),
+          8,
+      )
+
+      # Fallback to /proc/cpuinfo when sysfs is missing.
+      cpuinfo = Path(tmpdir) / 'cpuinfo'
+      blocks = []
+      for phys in range(4):
+        for cid in (phys, phys + 4):
+          blocks.append(
+              f'processor\t: {cid}\nphysical id\t: 0\ncore id\t\t: {phys}\n'
+          )
+      cpuinfo.write_text('\n'.join(blocks), encoding='utf-8')
+      self.assertEqual(
+          hardware._detect_physical_cores(
+              frozenset({0, 4, 1, 5}),
+              sysfs_cpu_root=Path(tmpdir) / 'nonexistent',
+              cpuinfo_path=cpuinfo,
+          ),
+          2,
+      )
+
+  def test_cgroup_v2_and_v1_cpu_and_memory_throttling(self):
+    """Detects cgroup v2/v1 CPU quotas and memory limits including ancestor walk."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      root = Path(tmpdir) / 'cgroup_v2'
+      parent = root / 'kubepods.slice'
+      leaf = parent / 'pod123.scope'
+      leaf.mkdir(parents=True)
+      # Parent enforces 2 CPUs and 2 GiB RAM; leaf says "max".
+      (parent / 'cpu.max').write_text('200000 100000\n', encoding='utf-8')
+      (parent / 'memory.max').write_text(
+          f'{2 * hardware.GIB}\n', encoding='utf-8'
+      )
+      (parent / 'memory.current').write_text(
+          f'{1536 * hardware.MIB}\n', encoding='utf-8'
+      )
+      (parent / 'memory.stat').write_text(
+          f'anon 536870912\ninactive_file {1024 * hardware.MIB}\n',
+          encoding='utf-8',
+      )
+      (leaf / 'cpu.max').write_text('max 100000\n', encoding='utf-8')
+      (leaf / 'memory.max').write_text('max\n', encoding='utf-8')
+      proc_cg = Path(tmpdir) / 'proc_cgroup_v2'
+      proc_cg.write_text('0::/kubepods.slice/pod123.scope\n', encoding='utf-8')
+
+      cpu_lim, mem_lim, mem_avail = hardware._detect_cgroup_limits(
+          proc_cgroup_path=proc_cg,
+          cgroup_root=root,
+          host_total_ram_bytes=128 * hardware.GIB,
+      )
+      self.assertAlmostEqual(cpu_lim, 2.0)
+      self.assertEqual(mem_lim, 2 * hardware.GIB)
+      # working_set = 1536 MiB - 1024 MiB = 512 MiB -> avail = 1536 MiB
+      self.assertEqual(mem_avail, 1536 * hardware.MIB)
+
+      # Even on an 80 GiB GPU, tight 1.5 GiB available host RAM must cap batch_size!
+      hw_tight = _make_hw(
+          physical_cores=32,
+          cgroup_cpu_limit=cpu_lim,
+          total_ram_gib=2.0,
+          available_ram_gib=1.5,
+          cgroup_memory_limit_gib=2.0,
+          gpus=(_gpu(0, 80.0, 78.0, 'H100'),),
+      )
+      rec_tight = hardware.recommend_runtime_config(hardware=hw_tight)
+      self.assertEqual(rec_tight.backend, 'gpu')
+      self.assertEqual(rec_tight.num_workers, 1)
+      self.assertLessEqual(rec_tight.batch_size, 16)
+      self.assertLessEqual(rec_tight.prefetch_size, 4)
+
+      # cgroup v1 CPU & memory controllers.
+      root_v1 = Path(tmpdir) / 'cgroup_v1'
+      cpu_v1 = root_v1 / 'cpu,cpuacct' / 'job42'
+      mem_v1 = root_v1 / 'memory' / 'job42'
+      cpu_v1.mkdir(parents=True)
+      mem_v1.mkdir(parents=True)
+      (cpu_v1 / 'cpu.cfs_quota_us').write_text('300000\n', encoding='utf-8')
+      (cpu_v1 / 'cpu.cfs_period_us').write_text('100000\n', encoding='utf-8')
+      (mem_v1 / 'memory.limit_in_bytes').write_text(
+          f'{4 * hardware.GIB}\n', encoding='utf-8'
+      )
+      (mem_v1 / 'memory.usage_in_bytes').write_text(
+          f'{1 * hardware.GIB}\n', encoding='utf-8'
+      )
+      proc_cg_v1 = Path(tmpdir) / 'proc_cgroup_v1'
+      proc_cg_v1.write_text(
+          '4:cpu,cpuacct:/job42\n7:memory:/job42\n', encoding='utf-8'
+      )
+      c1, m1, ma1 = hardware._detect_cgroup_limits(
+          proc_cgroup_path=proc_cg_v1,
+          cgroup_root=root_v1,
+          host_total_ram_bytes=128 * hardware.GIB,
+      )
+      self.assertAlmostEqual(c1, 3.0)
+      self.assertEqual(m1, 4 * hardware.GIB)
+      self.assertEqual(ma1, 3 * hardware.GIB)
+
+  def test_cuda_visible_devices_jax_platforms_and_no_gpu_init(self):
+    """Respects CUDA_VISIBLE_DEVICES & JAX_PLATFORMS and never calls jax.devices."""
+    smi_out = (
+        '0, GPU-aaaa-0000, NVIDIA RTX 4090, 24564, 23500\n'
+        '1, GPU-bbbb-1111, NVIDIA RTX 4090, 24564, 200\n'
+        '2, GPU-cccc-2222, NVIDIA H100, 81920, 80000'
+    )
+    parsed = hardware._parse_nvidia_smi_output(smi_out)
+    self.assertEqual(len(parsed), 3)
+    self.assertEqual([g.index for g in hardware._filter_visible_gpus(parsed, None)], [0, 1, 2])
+    self.assertEqual([g.index for g in hardware._filter_visible_gpus(parsed, '2,0')], [2, 0])
+    self.assertEqual([g.index for g in hardware._filter_visible_gpus(parsed, 'GPU-cccc')], [2])
+    self.assertEqual([g.index for g in hardware._filter_visible_gpus(parsed, '0,-1,2')], [0])
+    self.assertEqual(hardware._filter_visible_gpus(parsed, ''), ())
+    self.assertEqual(hardware._filter_visible_gpus(parsed, '-1'), ())
+    self.assertEqual(hardware._filter_visible_gpus(parsed, 'NoDevFiles'), ())
+
+    # JAX_PLATFORMS parsing.
+    self.assertFalse(hardware._jax_gpu_allowed_by_env({'JAX_PLATFORMS': 'cpu'}))
+    self.assertFalse(hardware._jax_gpu_allowed_by_env({'JAX_PLATFORMS': '-cuda,cpu'}))
+    self.assertTrue(hardware._jax_gpu_allowed_by_env({'JAX_PLATFORMS': 'cuda,cpu'}))
+    self.assertTrue(hardware._jax_gpu_allowed_by_env({}))
+
+    # When CUDA_VISIBLE_DEVICES="" or JAX_PLATFORMS=cpu, neither nvidia-smi nor jax.devices is called.
+    with (
+        mock.patch.object(
+            hardware,
+            '_probe_nvidia_smi_gpus',
+            side_effect=AssertionError('nvidia-smi should not be invoked'),
+        ),
+        mock.patch.object(
+            jax,
+            'devices',
+            side_effect=AssertionError('jax.devices must not be invoked'),
+        ),
+        mock.patch.object(
+            jax,
+            'local_devices',
+            side_effect=AssertionError('jax.local_devices must not be invoked'),
+        ),
+    ):
+      p1 = hardware.detect_hardware(env={'CUDA_VISIBLE_DEVICES': ''})
+      self.assertEqual(p1.gpus, ())
+      self.assertFalse(p1.jax_gpu_available)
+      p2 = hardware.detect_hardware(env={'JAX_PLATFORMS': 'cpu'})
+      self.assertEqual(p2.gpus, ())
+      self.assertFalse(p2.jax_gpu_available)
+
+    # With mocked nvidia-smi and CUDA_VISIBLE_DEVICES="2", picks GPU 2 without touching JAX.
+    with (
+        mock.patch.object(hardware, '_probe_nvidia_smi_gpus', return_value=parsed),
+        mock.patch.object(hardware, '_jax_gpu_plugin_installed', return_value=True),
+        mock.patch.object(
+            jax,
+            'devices',
+            side_effect=AssertionError('jax.devices must not be invoked'),
+        ),
+    ):
+      p3 = hardware.detect_hardware(env={'CUDA_VISIBLE_DEVICES': '2'})
+      self.assertEqual(len(p3.gpus), 1)
+      self.assertEqual(p3.gpus[0].index, 2)
+      self.assertTrue(p3.has_compliant_gpu)
+
+  def test_manual_override_precedence_and_validation(self):
+    """Explicit user overrides ALWAYS win over probed hardware defaults."""
+    hw_h100 = _make_hw(
+        physical_cores=32,
+        available_ram_gib=256.0,
+        gpus=tuple(_gpu(i, 80.0, 78.0, 'H100') for i in range(4)),
+    )
+    rec = waymax.resolve_runtime_config(
+        hardware=hw_h100,
+        backend='cpu',
+        num_devices=2,
+        batch_size=13,
+        num_workers=3,
+        prefetch_size=7,
+        distributed=True,
+    )
+    self.assertEqual(rec.backend, 'cpu')
+    self.assertEqual(rec.num_devices, 2)
+    self.assertEqual(rec.batch_size, 13)
+    self.assertEqual(rec.batch_dims, (13,))
+    self.assertEqual(rec.num_workers, 3)
+    self.assertEqual(rec.prefetch_size, 7)
+    self.assertTrue(rec.distributed)
+    self.assertTrue(
+        {'backend', 'num_devices', 'batch_size', 'num_workers', 'prefetch_size', 'distributed'}
+        <= set(rec.overrides)
+    )
+
+    # DatasetConfig.auto respects explicit overrides.
+    auto_cfg = _config.DatasetConfig.auto(
+        path=test_utils.ROUTE_DATA_PATH,
+        hardware=hw_h100,
+        batch_dims=(3, 2),
+        num_workers=1,
+        prefetch_size=5,
+        max_num_objects=32,
+    )
+    self.assertEqual(auto_cfg.batch_dims, (3, 2))
+    self.assertEqual(auto_cfg.num_workers, 1)
+    self.assertEqual(auto_cfg.prefetch_size, 5)
+    self.assertEqual(auto_cfg.max_num_objects, 32)
+
+    # DatasetConfig default preserves batch_dims=() verbatim.
+    plain_cfg = _config.DatasetConfig(path=test_utils.ROUTE_DATA_PATH)
+    self.assertEqual(plain_cfg.batch_dims, ())
+    resolved_plain = _config.resolve_dataset_config(plain_cfg, hardware=hw_h100)
+    self.assertEqual(resolved_plain.batch_dims, ())
+    self.assertEqual(resolved_plain.num_workers, 16)
+
+    # ('auto', 4) divides the flat ceiling conservatively by fixed dimensions.
+    cfg_tuple_auto = _config.DatasetConfig(
+        path=test_utils.ROUTE_DATA_PATH,
+        batch_dims=('auto', 4),
+        include_sdc_paths=True,
+    )
+    hw_4090 = _make_hw(
+        physical_cores=16,
+        available_ram_gib=128.0,
+        gpus=(_gpu(0, 24.0, 23.0, 'RTX 4090'),),
+    )
+    resolved_tuple = _config.resolve_dataset_config(
+        cfg_tuple_auto, hardware=hw_4090
+    )
+    self.assertEqual(resolved_tuple.batch_dims, (32, 4))
+
+    # Validation errors on invalid inputs.
+    with self.assertRaises(ValueError):
+      _config.DatasetConfig(path='x', batch_dims='invalid')
+    with self.assertRaises(ValueError):
+      _config.DatasetConfig(path='x', batch_dims=('auto', 'auto'))
+    with self.assertRaises(ValueError):
+      _config.DatasetConfig(path='x', num_workers=-2)
+    with self.assertRaises(ValueError):
+      _config.DatasetConfig(path='x', num_workers=True)  # type: ignore[arg-type]
+    with self.assertRaises(ValueError):
+      hardware.recommend_runtime_config(hardware=hw_4090, backend='invalid')
+    with self.assertRaises(ValueError):
+      hardware.recommend_runtime_config(
+          hardware=hw_4090, batch_dims=(8, 4), batch_size=16
+      )
+
+  def test_dataloader_and_rollout_zero_numerical_invariance(self):
+    """Auto vs manual num_workers/prefetch_size produce 0.0-diff states and rollouts."""
+    base_kwargs = {
+        'path': test_utils.ROUTE_DATA_PATH,
+        'data_format': _config.DataFormat.TFRECORD,
+        'max_num_objects': 32,
+        'include_sdc_paths': True,
+        'num_paths': test_utils.ROUTE_NUM_PATHS,
+        'num_points_per_path': test_utils.ROUTE_NUM_POINTS_PER_PATH,
+        'batch_dims': (4,),
+        'repeat': 1,
+    }
+    ref_batches = list(
+        womd_dataloader.simulator_state_generator(
+            _config.DatasetConfig(**base_kwargs, num_workers=1, prefetch_size=1)
+        )
+    )
+    auto_batches = list(
+        womd_dataloader.simulator_state_generator(
+            _config.DatasetConfig(
+                **base_kwargs, num_workers='auto', prefetch_size='auto'
+            )
+        )
+    )
+    kw_override_batches = list(
+        womd_dataloader.simulator_state_generator(
+            _config.DatasetConfig(**base_kwargs),
+            num_workers=4,
+            prefetch_size=2,
+        )
+    )
+    factory_batches = list(
+        womd_dataloader.simulator_state_generator(
+            _config.DatasetConfig.auto(**base_kwargs)
+        )
+    )
+    self.assertEqual(len(ref_batches), 5)
+    for variant in (auto_batches, kw_override_batches, factory_batches):
+      self.assertEqual(len(variant), len(ref_batches))
+      for a, b in zip(ref_batches, variant, strict=True):
+        identical = jax.tree_util.tree_all(
+            jax.tree_util.tree_map(
+                lambda x, y: bool(np.array_equal(np.asarray(x), np.asarray(y))),
+                a,
+                b,
+            )
+        )
+        self.assertTrue(identical)
+
+    # Verify batch_dims='auto' resolves via hardware probe and matches explicit batch_dims.
+    hw_cpu_4 = _make_hw(
+        physical_cores=8,
+        available_ram_gib=64.0,
+        gpus=(),
+        jax_gpu_available=False,
+    )
+    with mock.patch.object(hardware, 'detect_hardware', return_value=hw_cpu_4):
+      cfg_auto_dims = _config.DatasetConfig(
+          path=test_utils.ROUTE_DATA_PATH,
+          data_format=_config.DataFormat.TFRECORD,
+          max_num_objects=32,
+          include_sdc_paths=True,
+          num_paths=test_utils.ROUTE_NUM_PATHS,
+          num_points_per_path=test_utils.ROUTE_NUM_POINTS_PER_PATH,
+          batch_dims='auto',
+          repeat=1,
+      )
+      auto_dim_state = next(
+          womd_dataloader.simulator_state_generator(cfg_auto_dims)
+      )
+    self.assertEqual(auto_dim_state.batch_dims, (4,))
+    self.assertTrue(
+        jax.tree_util.tree_all(
+            jax.tree_util.tree_map(
+                lambda x, y: bool(np.array_equal(np.asarray(x), np.asarray(y))),
+                ref_batches[0],
+                auto_dim_state,
+            )
+        )
+    )
+
+    # Verify tf_examples_dataset passes explicit num_workers/prefetch_size verbatim.
+    ds_manual = dataloader_utils.tf_examples_dataset(
+        path=test_utils.ROUTE_DATA_PATH,
+        data_format=_config.DataFormat.TFRECORD,
+        preprocess_fn=lambda b: {'raw': np.array([len(b)], dtype=np.int32)},
+        num_workers=1,
+        prefetch_size=3,
+    )
+    self.assertEqual(ds_manual._num_workers, 1)
+    self.assertEqual(ds_manual._prefetch_size, 3)
+
+    # Verify 10-step rollout produces 0.0 difference between ref and auto batches.
+    sim_env = env.PlanningAgentEnvironment(
+        dynamics_model=dynamics.InvertibleBicycleModel(normalize_actions=False),
+        config=_config.EnvironmentConfig(max_num_objects=32),
+    )
+    act = datatypes.Action(
+        data=jnp.broadcast_to(jnp.array([0.5, 0.02], jnp.float32), (4, 2)),
+        valid=jnp.ones((4, 1), jnp.bool_),
+    )
+    s_ref = sim_env.reset(ref_batches[0])
+    s_auto = sim_env.reset(auto_batches[0])
+    for _ in range(10):
+      s_ref = sim_env.step(s_ref, act)
+      s_auto = sim_env.step(s_auto, act)
+    self.assertEqual(
+        float(
+            jnp.max(
+                jnp.abs(s_ref.sim_trajectory.xy - s_auto.sim_trajectory.xy)
+            )
+        ),
+        0.0,
+    )
+    m_ref = sim_env.metrics(s_ref)
+    m_auto = sim_env.metrics(s_auto)
+    for k in m_ref:
+      self.assertEqual(
+          float(jnp.max(jnp.abs(m_ref[k].value - m_auto[k].value))), 0.0
+      )
+
+  def test_env_respected_on_current_cpu_test_harness(self):
+    """Live detect_hardware() succeeds cleanly under CPU-only test environment."""
+    self.assertEqual(os.environ.get('JAX_PLATFORMS', '').lower(), 'cpu')
+    hw = hardware.detect_hardware()
+    self.assertGreaterEqual(hw.physical_cores, 1)
+    self.assertGreaterEqual(hw.logical_cpus, hw.physical_cores)
+    self.assertGreater(hw.total_ram_bytes, 0)
+    self.assertGreater(hw.available_ram_bytes, 0)
+    self.assertEqual(hw.gpus, ())
+    self.assertFalse(hw.has_compliant_gpu)
+    self.assertEqual(hw.preferred_backend, 'cpu')
+
+
+if __name__ == '__main__':
+  unittest.main()

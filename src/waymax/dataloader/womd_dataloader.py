@@ -627,6 +627,9 @@ _sim_state_soa_without_paths._direct_assembler = True  # type: ignore[attr-defin
 
 def simulator_state_generator(
     config: _config.DatasetConfig,
+    *,
+    num_workers: int | str | None = None,
+    prefetch_size: int | str | None = None,
 ) -> Iterator[simulator_state.SimulatorState]:
   """Wrapper for SimulatorState iterator."""
   use_soa_direct = bool(
@@ -655,5 +658,9 @@ def simulator_state_generator(
     )
 
   return dataloader_utils.get_data_generator(
-      config, parse_and_preprocess, womd_dict_to_sim_state_func
+      config,
+      parse_and_preprocess,
+      womd_dict_to_sim_state_func,
+      num_workers=num_workers,
+      prefetch_size=prefetch_size,
   )
