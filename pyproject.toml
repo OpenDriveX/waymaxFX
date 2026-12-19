@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "waymaxFX"
 version = "0.1.0"
-description = "Modernized, dual-mode, multi-GPU Pareto-optimal Waymo autonomous driving simulator (drop-in waymax API)"
+description = "Fast, drop-in fork of Waymax for autonomous driving simulation in JAX."
 readme = "README.md"
 license = "LicenseRef-Waymax-Non-Commercial"
 license-files = ["LICENSE"]
