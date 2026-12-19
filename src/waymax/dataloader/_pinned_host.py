@@ -44,8 +44,12 @@ from typing import Any
 import numpy as np
 
 # Cap process-wide cached/live pinned slabs conservatively to stay well within
-# host RAM and typical RLIMIT_MEMLOCK limits.
-_DEFAULT_MAX_PINNED_BYTES = 1024 * 1024 * 1024  # 1 GiB
+# host RAM and typical RLIMIT_MEMLOCK limits. At bs=512 (128 objects + SDC
+# paths), a 3-slab triple is ~1,102 MiB (~2,204 MiB for 2 ping-pong triples);
+# 2.5 GiB lets bs=512 keep full double-buffered CUDA pinned H2D on >= 32 GiB
+# hosts while `_compute_budget_bytes()` still strictly caps <= 10% of available
+# host/cgroup RAM (e.g. <= 1.2 GiB on 16 GiB laptops) and RLIMIT_MEMLOCK // 2.
+_DEFAULT_MAX_PINNED_BYTES = int(2.5 * 1024 * 1024 * 1024)  # 2.5 GiB
 _MIN_PINNED_BUDGET_BYTES = 64 * 1024 * 1024  # 64 MiB
 _MAX_IDLE_SLOTS = 24  # Up to 8 cached 3-slab triples
 _PAGE_ALIGN = 4096

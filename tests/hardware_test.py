@@ -45,6 +45,7 @@ def _make_hw(
     jax_gpu_available: bool = True,
     c_accelerator_available: bool = True,
     xla_mem_fraction: float | None = None,
+    xla_preallocate: bool = True,
 ) -> hardware.HardwareProfile:
   eff_cores = float(physical_cores)
   if cgroup_cpu_limit is not None:
@@ -65,6 +66,7 @@ def _make_hw(
       jax_gpu_available=jax_gpu_available and bool(gpus),
       c_accelerator_available=c_accelerator_available,
       xla_mem_fraction=xla_mem_fraction,
+      xla_preallocate=xla_preallocate,
   )
 
 
@@ -95,34 +97,58 @@ class HardwareAdaptiveTest(test_utils.TestCase):
     super().tearDown()
 
   def test_gpu_vram_tier_monotonic_scaling(self):
-    """Conservative batch_size scales monotonically across 8/16/24/48/80 GiB GPUs."""
+    """Calibrated batch_size scales monotonically across 8/12/16/24/48/80 GiB GPUs."""
+    # Default JAX preallocate=True (0.75 ceiling) and preallocate=False (full free VRAM).
     tiers = [
-        (8.0, 7.5, 'RTX 4060', 32),
-        (16.0, 15.5, 'RTX 4080', 64),
-        (24.0, 23.0, 'RTX 4090', 128),
-        (48.0, 46.0, 'L40S', 256),
-        (80.0, 78.0, 'H100 80GB', 512),
+        (8.0, 7.5, 'RTX 4060', 224, 256),
+        (12.0, 11.5, 'RTX 4070', 320, 448),
+        (16.0, 15.5, 'RTX 4080', 448, 512),
+        (24.0, 23.0, 'RTX 4090', 512, 512),
+        (48.0, 46.0, 'L40S', 512, 512),
+        (80.0, 78.0, 'H100 80GB', 512, 512),
     ]
-    prev_bs = 0
-    for total_gib, free_gib, name, expected_bs in tiers:
-      hw = _make_hw(
+    prev_bs_pre = 0
+    prev_bs_nopre = 0
+    for total_gib, free_gib, name, exp_pre, exp_nopre in tiers:
+      hw_pre = _make_hw(
           physical_cores=16,
           available_ram_gib=256.0,
           gpus=(_gpu(0, total_gib, free_gib, name=name),),
+          xla_preallocate=True,
       )
-      rec = hardware.recommend_runtime_config(hardware=hw)
-      self.assertEqual(rec.backend, 'gpu')
-      self.assertEqual(rec.num_devices, 1)
-      self.assertEqual(rec.batch_size, expected_bs, msg=f'tier={name}')
-      self.assertEqual(rec.batch_dims, (expected_bs,))
-      self.assertGreater(rec.batch_size, prev_bs)
-      self.assertGreaterEqual(rec.num_workers, 8)
-      self.assertLessEqual(rec.num_workers, 12)
-      self.assertEqual(rec.prefetch_size, 4)
-      prev_bs = rec.batch_size
+      rec_pre = hardware.recommend_runtime_config(hardware=hw_pre)
+      self.assertEqual(rec_pre.backend, 'gpu')
+      self.assertEqual(rec_pre.num_devices, 1)
+      self.assertEqual(rec_pre.batch_size, exp_pre, msg=f'tier={name} prealloc=True')
+      self.assertEqual(rec_pre.batch_dims, (exp_pre,))
+      self.assertEqual(rec_pre.batch_size % 8, 0)
+      self.assertGreaterEqual(rec_pre.batch_size, prev_bs_pre)
+      self.assertEqual(rec_pre.num_workers, 12)
+      self.assertEqual(rec_pre.prefetch_size, 4)
+      prev_bs_pre = rec_pre.batch_size
 
-    # GPU worker scaling leaves >=1 dedicated dispatch core and caps at 16.
-    for cores, expected_nw in ((1, 1), (2, 1), (4, 3), (8, 7), (12, 9), (16, 12), (32, 16)):
+      hw_nopre = _make_hw(
+          physical_cores=16,
+          available_ram_gib=256.0,
+          gpus=(_gpu(0, total_gib, free_gib, name=name),),
+          xla_preallocate=False,
+      )
+      rec_nopre = hardware.recommend_runtime_config(hardware=hw_nopre)
+      self.assertEqual(rec_nopre.batch_size, exp_nopre, msg=f'tier={name} prealloc=False')
+      self.assertEqual(rec_nopre.batch_size % 8, 0)
+      self.assertGreaterEqual(rec_nopre.batch_size, prev_bs_nopre)
+      prev_bs_nopre = rec_nopre.batch_size
+
+    # GPU worker scaling uses consistent 75% physical cores (capped at 16).
+    for cores, expected_nw in (
+        (1, 1),
+        (2, 1),
+        (4, 3),
+        (8, 6),
+        (12, 9),
+        (16, 12),
+        (32, 16),
+    ):
       hw_c = _make_hw(
           physical_cores=cores,
           available_ram_gib=128.0,
@@ -132,14 +158,53 @@ class HardwareAdaptiveTest(test_utils.TestCase):
       self.assertEqual(rec_c.num_workers, expected_nw, msg=f'cores={cores}')
 
   def test_xla_mem_fraction_and_low_free_vram_safeguards(self):
-    """Respects XLA_PYTHON_CLIENT_MEM_FRACTION and falls back when GPU is crowded."""
+    """Respects XLA_PYTHON_CLIENT_MEM_FRACTION, PREALLOCATE, and crowded GPU fallback."""
     hw_frac = _make_hw(
         gpus=(_gpu(0, 24.0, 23.0, 'RTX 4090'),),
         xla_mem_fraction=0.35,  # caps usable VRAM at 8.4 GiB
     )
     rec_frac = hardware.recommend_runtime_config(hardware=hw_frac)
     self.assertEqual(rec_frac.backend, 'gpu')
-    self.assertEqual(rec_frac.batch_size, 32)
+    self.assertEqual(rec_frac.batch_size, 320)
+    self.assertEqual(rec_frac.batch_size % 8, 0)
+
+    # XLA_PYTHON_CLIENT_PREALLOCATE default (0.75) vs false (full free) vs explicit fraction.
+    g8 = (_gpu(0, 8.0, 7.5, 'RTX 4060'),)
+    self.assertEqual(
+        hardware.effective_gpu_free_vram_bytes(g8, None, True),
+        int(8.0 * hardware.GIB * 0.75),
+    )
+    self.assertEqual(
+        hardware.effective_gpu_free_vram_bytes(g8, None, False),
+        int(7.5 * hardware.GIB),
+    )
+    # Explicit xla_mem_fraction takes priority over xla_preallocate=False or True.
+    self.assertEqual(
+        hardware.effective_gpu_free_vram_bytes(g8, 0.50, False),
+        int(8.0 * hardware.GIB * 0.50),
+    )
+    self.assertEqual(
+        hardware.effective_gpu_free_vram_bytes(g8, 0.90, True),
+        int(8.0 * hardware.GIB * 0.90),
+    )
+    self.assertEqual(
+        hardware.effective_gpu_free_vram_bytes(g8, 0.95, True),
+        int(7.5 * hardware.GIB),
+    )
+    # _parse_xla_preallocate parsing & detect_hardware cache key differentiation.
+    self.assertTrue(hardware._parse_xla_preallocate({}))
+    self.assertTrue(hardware._parse_xla_preallocate({'XLA_PYTHON_CLIENT_PREALLOCATE': 'true'}))
+    self.assertFalse(hardware._parse_xla_preallocate({'XLA_PYTHON_CLIENT_PREALLOCATE': 'false'}))
+    self.assertFalse(hardware._parse_xla_preallocate({'XLA_PYTHON_CLIENT_PREALLOCATE': '0'}))
+    p_def = hardware.detect_hardware(
+        env={'CUDA_VISIBLE_DEVICES': ''}, use_cache=True
+    )
+    p_nopre = hardware.detect_hardware(
+        env={'CUDA_VISIBLE_DEVICES': '', 'XLA_PYTHON_CLIENT_PREALLOCATE': 'false'},
+        use_cache=True,
+    )
+    self.assertTrue(p_def.xla_preallocate)
+    self.assertFalse(p_nopre.xla_preallocate)
 
     # Nearly-full shared GPU (< 1.5 GiB free) must fall back to CPU safely.
     hw_crowded = _make_hw(
@@ -175,10 +240,10 @@ class HardwareAdaptiveTest(test_utils.TestCase):
     self.assertEqual(rec_dist.backend, 'gpu')
     self.assertTrue(rec_dist.distributed)
     self.assertEqual(rec_dist.num_devices, 4)
-    self.assertEqual(rec_dist.batch_size, 128)
+    self.assertEqual(rec_dist.batch_size, 512)
     self.assertEqual(rec_dist.num_workers, 16)
 
-    # Heterogeneous GPUs (24 GiB + 8 GiB): distributed uses tightest (8 GiB -> 32).
+    # Heterogeneous GPUs (24 GiB + 8 GiB): distributed uses tightest (8 GiB -> 224).
     hw_het = _make_hw(
         physical_cores=16,
         available_ram_gib=128.0,
@@ -191,13 +256,13 @@ class HardwareAdaptiveTest(test_utils.TestCase):
         hardware=hw_het, distributed=True
     )
     self.assertEqual(rec_het_dist.num_devices, 2)
-    self.assertEqual(rec_het_dist.batch_size, 32)
-    # Single-device uses GPU 0 (24 GiB -> 128).
+    self.assertEqual(rec_het_dist.batch_size, 224)
+    # Single-device uses GPU 0 (24 GiB -> 512).
     rec_het_single = hardware.recommend_runtime_config(
         hardware=hw_het, distributed=False
     )
     self.assertEqual(rec_het_single.num_devices, 1)
-    self.assertEqual(rec_het_single.batch_size, 128)
+    self.assertEqual(rec_het_single.batch_size, 512)
 
   def test_cpu_only_scaling_and_no_c_accelerator(self):
     """CPU-only hosts choose conservative small batch sizes and bounded workers."""
@@ -502,7 +567,7 @@ class HardwareAdaptiveTest(test_utils.TestCase):
     resolved_tuple = _config.resolve_dataset_config(
         cfg_tuple_auto, hardware=hw_4090
     )
-    self.assertEqual(resolved_tuple.batch_dims, (32, 4))
+    self.assertEqual(resolved_tuple.batch_dims, (128, 4))
 
     # Validation errors on invalid inputs.
     with self.assertRaises(ValueError):
@@ -737,6 +802,46 @@ class HardwareAdaptiveTest(test_utils.TestCase):
     if os.environ.get('JAX_PLATFORMS', '').strip().lower() == 'cpu':
       self.assertEqual(hw_live.gpus, ())
       self.assertEqual(hw_live.preferred_backend, 'cpu')
+
+  def test_gpu_batch_alignment_and_zero_xla_backend_init(self):
+    """Every GPU batch_size >= 8 is a multiple of 8 and probing never inits XLA."""
+    import subprocess
+    import sys
+
+    for prealloc in (False, True):
+      prev_bs = 0
+      for vram_gib in (2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0, 24.0, 48.0, 80.0):
+        hw = _make_hw(
+            physical_cores=16,
+            available_ram_gib=256.0,
+            gpus=(_gpu(0, vram_gib, max(1.6, vram_gib - 0.5)),),
+            xla_preallocate=prealloc,
+        )
+        rec = hardware.recommend_runtime_config(hardware=hw)
+        self.assertEqual(rec.backend, 'gpu')
+        if rec.batch_size >= 8:
+          self.assertEqual(
+              rec.batch_size % 8, 0, msg=f'vram={vram_gib} prealloc={prealloc}'
+          )
+        self.assertLessEqual(rec.batch_size, hardware._MAX_AUTO_GPU_BATCH_SIZE)
+        self.assertGreaterEqual(rec.batch_size, prev_bs)
+        prev_bs = rec.batch_size
+
+    # Fresh subprocess check: importing waymax.hardware & probing initializes ZERO XLA backends.
+    code = (
+        'import waymax.hardware as h; '
+        'p = h.detect_hardware(); '
+        'h.recommend_runtime_config(hardware=p); '
+        'import jax._src.xla_bridge as xb; '
+        'assert list(xb._backends) == [], f"XLA initialized: {list(xb._backends)}"'
+    )
+    proc = subprocess.run(
+        [sys.executable, '-c', code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
 
 if __name__ == '__main__':

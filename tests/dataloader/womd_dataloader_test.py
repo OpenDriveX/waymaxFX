@@ -1067,15 +1067,31 @@ class WomdDataloaderTest(test_utils.TestCase):
           (50, 0),
           (200, 0),
           (1024, (1024 * mib) // 10),
+          # 16 GiB laptop (~12 GiB avail) stays strictly capped at 10% RAM (1.2 GiB).
+          (12 * 1024, (12 * 1024 * mib) // 10),
+          # >= 32 GiB workstation/server reaches the 2.5 GiB ceiling so bs=512
+          # (2 x 1,102 MiB = 2,204 MiB ping-pong) stays pinned.
+          (64 * 1024, ph._DEFAULT_MAX_PINNED_BYTES),
       ):
         meminfo_txt = (
             f'MemTotal: {avail_mib * 2 * 1024} kB\n'
             f'MemAvailable: {avail_mib * 1024} kB\n'
         )
-        with mock.patch('builtins.open', return_value=io.StringIO(meminfo_txt)):
+        with (
+            mock.patch('builtins.open', return_value=io.StringIO(meminfo_txt)),
+            mock.patch('resource.getrlimit', return_value=(-1, -1)),
+        ):
           self.assertEqual(
               ph._compute_budget_bytes(), expected, msg=f'avail_mib={avail_mib}'
           )
+
+      # Finite RLIMIT_MEMLOCK clamps the ceiling strictly to soft_lim // 2.
+      meminfo_64g = f'MemTotal: {64 * 1024 * 1024} kB\nMemAvailable: {64 * 1024 * 1024} kB\n'
+      with (
+          mock.patch('builtins.open', return_value=io.StringIO(meminfo_64g)),
+          mock.patch('resource.getrlimit', return_value=(1024 * mib, 1024 * mib)),
+      ):
+        self.assertEqual(ph._compute_budget_bytes(), 512 * mib)
 
       # Cgroup memory cap overrides large host RAM without initializing CUDA.
       large_meminfo = (
