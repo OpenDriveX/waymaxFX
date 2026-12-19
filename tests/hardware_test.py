@@ -843,6 +843,62 @@ class HardwareAdaptiveTest(test_utils.TestCase):
     )
     self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
+  def test_hardware_import_and_probe_zero_jax_import(self):
+    """Importing waymax / waymax.hardware and probing must NOT import jax."""
+    import subprocess
+    import sys
+
+    code = (
+        'import sys; '
+        'import waymax; '
+        'import waymax.hardware; '
+        'p = waymax.hardware.detect_hardware(); '
+        'rec = waymax.hardware.recommend_runtime_config(hardware=p); '
+        'assert "jax" not in sys.modules, f"jax imported: {[m for m in sys.modules if m.startswith(\'jax\')]}"; '
+        'assert "waymax.dataloader" not in sys.modules, "waymax.dataloader eagerly imported"; '
+        'assert set(waymax.__all__).issubset(dir(waymax)); '
+        'assert rec.num_workers >= 1; '
+        'print(f"OK c_accel={p.c_accelerator_available}")'
+    )
+    env_vars = {
+        **os.environ,
+        'CUDA_VISIBLE_DEVICES': '',
+        'JAX_PLATFORMS': 'cpu',
+    }
+    proc = subprocess.run(
+        [sys.executable, '-c', code],
+        env=env_vars,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+    self.assertIn('OK c_accel=', proc.stdout)
+
+    # Also verify _has_c_accelerator respects sys.modules and zero-import disk fallback.
+    fake_pw = mock.Mock(HAS_C_ACCELERATOR=False)
+    with mock.patch.dict(sys.modules, {'waymax.dataloader.proto_wire': fake_pw}):
+      self.assertFalse(hardware._has_c_accelerator())
+    fake_pw.HAS_C_ACCELERATOR = True
+    with mock.patch.dict(sys.modules, {'waymax.dataloader.proto_wire': fake_pw}):
+      self.assertTrue(hardware._has_c_accelerator())
+    with mock.patch.dict(
+        sys.modules,
+        {
+            'waymax.dataloader.proto_wire': None,
+            'waymax.dataloader._proto_wire_c': None,
+        },
+    ):
+      # Explicit None entry for _proto_wire_c signals unavailable C extension.
+      sys.modules.pop('waymax.dataloader.proto_wire', None)
+      self.assertFalse(hardware._has_c_accelerator())
+      # Popping both entries exercises the pure filesystem EXTENSION_SUFFIXES check.
+      sys.modules.pop('waymax.dataloader._proto_wire_c', None)
+      with mock.patch.object(Path, 'is_file', return_value=False):
+        self.assertFalse(hardware._has_c_accelerator())
+      with mock.patch.object(Path, 'is_file', return_value=True):
+        self.assertTrue(hardware._has_c_accelerator())
+
 
 if __name__ == '__main__':
   unittest.main()

@@ -25,11 +25,13 @@ overrides take precedence.
 from __future__ import annotations
 
 import dataclasses
+import importlib.machinery
 import importlib.metadata
 import importlib.util
 import math
 import os
 import subprocess
+import sys
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -773,11 +775,19 @@ def _parse_xla_preallocate(env: Mapping[str, str] | None = None) -> bool:
 
 
 def _has_c_accelerator() -> bool:
+  """Detects ``waymax.dataloader._proto_wire_c`` without importing JAX."""
+  proto_wire = sys.modules.get('waymax.dataloader.proto_wire')
+  if proto_wire is not None:
+    return bool(getattr(proto_wire, 'HAS_C_ACCELERATOR', False))
+  if 'waymax.dataloader._proto_wire_c' in sys.modules:
+    return sys.modules['waymax.dataloader._proto_wire_c'] is not None
+  dataloader_dir = Path(__file__).resolve().parent / 'dataloader'
   try:
-    from waymax.dataloader import proto_wire
-
-    return bool(proto_wire.HAS_C_ACCELERATOR)
-  except Exception:  # noqa: BLE001 - safe fallback if C module unavailable
+    return any(
+        (dataloader_dir / f'_proto_wire_c{suffix}').is_file()
+        for suffix in importlib.machinery.EXTENSION_SUFFIXES
+    )
+  except OSError:
     return False
 
 

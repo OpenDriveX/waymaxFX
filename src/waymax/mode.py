@@ -36,8 +36,6 @@ import weakref
 from collections.abc import Callable, Iterator
 from typing import Any
 
-import jax
-
 
 class PrecisionMode(str, enum.Enum):
   """Simulation and geometry numerical precision mode."""
@@ -208,13 +206,25 @@ class _ModeIsolatedCompiled:
     return tuple(self._compiled_by_mode.keys())
 
 
+def _lazy_jax_jit(fun: Callable[..., Any], **jit_kwargs: Any) -> Any:
+  import jax
+
+  return jax.jit(fun, **jit_kwargs)
+
+
+def _lazy_jax_pmap(fun: Callable[..., Any], **pmap_kwargs: Any) -> Any:
+  import jax
+
+  return jax.pmap(fun, **pmap_kwargs)
+
+
 def mode_aware_jit[F: Callable[..., Any]](
     fun: F | None = None, **jit_kwargs: Any
 ) -> Any:
   """Drop-in ``jax.jit`` replacement with strict per-mode executable isolation."""
   if fun is None:
-    return lambda f: _ModeIsolatedCompiled(f, jax.jit, jit_kwargs)
-  return _ModeIsolatedCompiled(fun, jax.jit, jit_kwargs)
+    return lambda f: _ModeIsolatedCompiled(f, _lazy_jax_jit, jit_kwargs)
+  return _ModeIsolatedCompiled(fun, _lazy_jax_jit, jit_kwargs)
 
 
 def mode_aware_pmap[F: Callable[..., Any]](
@@ -222,8 +232,8 @@ def mode_aware_pmap[F: Callable[..., Any]](
 ) -> Any:
   """Drop-in ``jax.pmap`` replacement with strict per-mode executable isolation."""
   if fun is None:
-    return lambda f: _ModeIsolatedCompiled(f, jax.pmap, pmap_kwargs)
-  return _ModeIsolatedCompiled(fun, jax.pmap, pmap_kwargs)
+    return lambda f: _ModeIsolatedCompiled(f, _lazy_jax_pmap, pmap_kwargs)
+  return _ModeIsolatedCompiled(fun, _lazy_jax_pmap, pmap_kwargs)
 
 
 __all__ = [
