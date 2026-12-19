@@ -196,7 +196,7 @@ class Trajectory:
   @property
   def speed(self) -> jax.Array:
     """Speed on x-y plane."""
-    speed = jnp.linalg.norm(self.vel_xy, axis=-1)
+    speed = jnp.linalg.vector_norm(self.vel_xy, axis=-1)
     # Make sure those that were originally invalid are still invalid.
     return jnp.where(self.valid, speed, _INVALID_FLOAT_VALUE)
 
@@ -312,4 +312,4 @@ def fill_invalid_trajectory(traj: Trajectory) -> Trajectory:
     else:
       raise ValueError(f'Unsupport dtype: {x.dtype}')
 
-  return jax.tree_util.tree_map(_fill_fn, traj)
+  return jax.tree.map(_fill_fn, traj)

@@ -41,7 +41,7 @@ class PlanningAgentDynamics(_dynamics.DynamicsModel):
     # (..., action_dim) --> (..., num_objects, action_dim)
     def tile_for_obj_dimension(x):
       return jnp.repeat(x[..., jnp.newaxis, :], trajectory.num_objects, axis=-2)
-    tiled_action = jax.tree_util.tree_map(tile_for_obj_dimension, action)
+    tiled_action = jax.tree.map(tile_for_obj_dimension, action)
     tiled_action.validate()
     return self.wrapped_dynamics.compute_update(tiled_action, trajectory)
 

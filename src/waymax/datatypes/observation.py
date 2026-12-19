@@ -278,7 +278,7 @@ def _tree_expand_and_repeat(tree: Any, repeats: int, axis: int) -> array.PyTree:
   def _expand_and_repeat(x: jax.Array) -> jax.Array:
     return jnp.repeat(jnp.expand_dims(x, axis=axis), repeats, axis=axis)
 
-  return jax.tree_util.tree_map(_expand_and_repeat, tree)
+  return jax.tree.map(_expand_and_repeat, tree)
 
 
 @jax.named_scope('observation_from_state')
@@ -431,7 +431,7 @@ def sdc_observation_from_state(
   filtered_rg_1 = roadgraph.filter_topk_roadgraph_points(
       state.roadgraph_points, sdc_xy[..., 0, :], roadgraph_top_k
   )
-  filtered_rg = jax.tree_util.tree_map(
+  filtered_rg = jax.tree.map(
       lambda x: jnp.expand_dims(x, axis=obj_dim_idx), filtered_rg_1
   )
 
@@ -440,22 +440,22 @@ def sdc_observation_from_state(
         x, state.timestep - obs_num_steps + 1, obs_num_steps, axis=-1
     )
 
-  global_traj = jax.tree_util.tree_map(
+  global_traj = jax.tree.map(
       lambda x: jnp.expand_dims(x, axis=obj_dim_idx),
       slice_by_time(state.sim_trajectory),
   )
-  global_tls = jax.tree_util.tree_map(
+  global_tls = jax.tree.map(
       lambda x: jnp.expand_dims(x, axis=obj_dim_idx),
       slice_by_time(state.log_traffic_light),
   )
-  metadata = jax.tree_util.tree_map(
+  metadata = jax.tree.map(
       lambda x: jnp.expand_dims(x, axis=obj_dim_idx),
       state.object_metadata,
   )
   is_ego = state.object_metadata.is_sdc[..., jnp.newaxis, :]
 
   if state.sdc_paths is not None:
-    sdc_paths = jax.tree_util.tree_map(
+    sdc_paths = jax.tree.map(
         lambda x: jnp.expand_dims(x, axis=obj_dim_idx), state.sdc_paths
     )
   else:

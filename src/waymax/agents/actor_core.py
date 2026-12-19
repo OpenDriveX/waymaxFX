@@ -191,7 +191,7 @@ def merge_actions(
   action = actor_outputs[0].action
 
   def _merge_actions(mask, first, second):
-    return jax.tree_util.tree_map(
+    return jax.tree.map(
         lambda x, y: jnp.where(mask, x, y),
         first,
         second,

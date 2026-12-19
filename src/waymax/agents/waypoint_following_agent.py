@@ -171,10 +171,10 @@ class WaypointFollowingPolicy(sim_agent.SimAgentActor):
     )
     next_traj.validate()
     # Fill invalid values with -1/False
-    invalid_traj = jax.tree_util.tree_map(
+    invalid_traj = jax.tree.map(
         datatypes.make_invalid_data, next_traj
     )
-    next_traj = jax.tree_util.tree_map(
+    next_traj = jax.tree.map(
         lambda x, y: jnp.where(next_traj.valid, x, y), next_traj, invalid_traj
     )
     return next_traj
@@ -292,7 +292,7 @@ def _compute_arclengths(
 ) -> jax.Array:
   """Helper function for computing the arclengths of a series of waypoints."""
   # Shape: (..., num_timesteps, dim).
-  arc_lengths = jnp.linalg.norm(
+  arc_lengths = jnp.linalg.vector_norm(
       waypoints[..., :-1, :] - waypoints[..., 1:, :], axis=-1
   )
   first_values = jnp.zeros_like(waypoints[..., :1, 0])

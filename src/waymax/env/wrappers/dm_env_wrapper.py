@@ -178,7 +178,7 @@ class DMEnvWrapper(dm_env.Environment):
       else:
         raise NotImplementedError(array.dtype)
 
-    return jax.tree_util.tree_map(array_to_spec, sample_obs)
+    return jax.tree.map(array_to_spec, sample_obs)
 
   def reward_spec(self) -> specs.Array:
     """The reward specs of this environment, without batch dimension."""

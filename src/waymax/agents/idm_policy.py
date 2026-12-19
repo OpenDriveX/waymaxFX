@@ -458,7 +458,7 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
     else:
       if current_position is None:
         current_position = agent_future[..., 0:1, :]
-      dists = jnp.linalg.norm(current_position - agent_future, axis=-1)
+      dists = jnp.linalg.vector_norm(current_position - agent_future, axis=-1)
       cum_arc_length = dists
 
     # Shape: (..., num_timesteps).

@@ -179,9 +179,9 @@ def assert_trees_all_close(
   """Asserts all leaves across PyTrees are numerically close."""
   if len(trees) < 2:
     return
-  ref_leaves, ref_def = jax.tree_util.tree_flatten(trees[0])
+  ref_leaves, ref_def = jax.tree.flatten(trees[0])
   for other in trees[1:]:
-    other_leaves, other_def = jax.tree_util.tree_flatten(other)
+    other_leaves, other_def = jax.tree.flatten(other)
     if ref_def != other_def:
       raise AssertionError(f'Tree structure mismatch: {ref_def} vs {other_def}')
     for a, b in zip(ref_leaves, other_leaves):

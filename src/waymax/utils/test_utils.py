@@ -185,8 +185,8 @@ class TestCase(unittest.TestCase, metaclass=_ParameterizedMeta):
           np.asarray(a), np.asarray(b), rtol=rtol, atol=atol, err_msg=msg or ''
       )
       return
-    a_leaves, a_def = jax.tree_util.tree_flatten(a)
-    b_leaves, b_def = jax.tree_util.tree_flatten(b)
+    a_leaves, a_def = jax.tree.flatten(a)
+    b_leaves, b_def = jax.tree.flatten(b)
     self.assertEqual(a_def, b_def, msg=msg)
     for la, lb in zip(a_leaves, b_leaves):
       np.testing.assert_allclose(
@@ -199,8 +199,8 @@ class TestCase(unittest.TestCase, metaclass=_ParameterizedMeta):
           np.asarray(a), np.asarray(b), err_msg=msg or ''
       )
       return
-    a_leaves, a_def = jax.tree_util.tree_flatten(a)
-    b_leaves, b_def = jax.tree_util.tree_flatten(b)
+    a_leaves, a_def = jax.tree.flatten(a)
+    b_leaves, b_def = jax.tree.flatten(b)
     self.assertEqual(a_def, b_def, msg=msg)
     for la, lb in zip(a_leaves, b_leaves):
       np.testing.assert_array_equal(
@@ -550,7 +550,7 @@ def make_zeros_state(
       aggregate_timesteps=config.aggregate_timesteps,
       max_num_objects=config.max_num_objects,
   )
-  jnp_inputs = jax.tree_util.tree_map(jnp.asarray, tf_processed)
+  jnp_inputs = jax.tree.map(jnp.asarray, tf_processed)
   # Need to set an arbitrary object as the SDC.
   jnp_inputs['state/is_sdc'] = jnp_inputs['state/is_sdc'].at[..., 0].set(1)
   state = womd_factories.simulator_state_from_womd_dict(

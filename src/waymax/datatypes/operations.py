@@ -50,7 +50,7 @@ def update_by_mask(inputs: PyTree, updates: PyTree, mask: jax.Array) -> PyTree:
       fields updated with the corresponding fields in `updates` conditioned on
       whether `mask` requests it.
   """
-  return jax.tree_util.tree_map(
+  return jax.tree.map(
       lambda x, y: jnp.where(mask, x, y), updates, inputs
   )
 
@@ -90,7 +90,7 @@ def dynamic_slice(
 
   map_fn = _vmap_over_batch_dims(_slice, start_index)
   map_fn = functools.partial(map_fn, start_index=start_index)
-  return jax.tree_util.tree_map(map_fn, inputs)
+  return jax.tree.map(map_fn, inputs)
 
 
 @jax.named_scope('dynamic_index')
@@ -116,7 +116,7 @@ def dynamic_index(
 
   map_fn = _vmap_over_batch_dims(_index, index)
   map_fn = functools.partial(map_fn, index=index)
-  return jax.tree_util.tree_map(map_fn, inputs)
+  return jax.tree.map(map_fn, inputs)
 
 
 @jax.named_scope('update_by_slice_in_dim')
@@ -172,7 +172,7 @@ def update_by_slice_in_dim(
       inputs_start_idx=inputs_start_idx,
       updates_start_idx=updates_start_idx,
   )
-  return jax.tree_util.tree_map(map_fn, inputs, updates)
+  return jax.tree.map(map_fn, inputs, updates)
 
 
 # Add an alias for dynamic_update_slice_in_dim to match the JAX api.
@@ -204,8 +204,8 @@ def compare_all_leaf_nodes(  # pytype: disable=annotation-type-mismatch  # jnp-t
   """
   if not isinstance(second, type(first)):
     return False
-  flags = jax.tree_util.tree_map(compare_func, first, second)
-  return jax.tree_util.tree_all(flags)
+  flags = jax.tree.map(compare_func, first, second)
+  return jax.tree.all(flags)
 
 
 @jax.named_scope('select_by_onehot')
@@ -240,7 +240,7 @@ def select_by_onehot(
         x * reshaped_selection, axis=(selection.ndim - 1), keepdims=keepdims
     ).astype(x.dtype)
 
-  return jax.tree_util.tree_map(_select, data)
+  return jax.tree.map(_select, data)
 
 
 def make_invalid_data(data: jax.Array) -> jax.Array:

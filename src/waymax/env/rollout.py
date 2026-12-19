@@ -196,7 +196,7 @@ def rollout(
       _step, init_carry, xs=jnp.arange(rollout_num_steps)
   )
 
-  padding_action = jax.tree_util.tree_map(
+  padding_action = jax.tree.map(
       lambda x: jnp.zeros_like(x[-1]), output.action
   )
   last_metrics = env.metrics(carry.state)
@@ -218,7 +218,7 @@ def rollout(
       reward=last_reward,
   )
 
-  output = jax.tree_util.tree_map(
+  output = jax.tree.map(
       lambda x, y: jnp.concatenate([x, y[jnp.newaxis]], axis=0),
       output,
       last_output,

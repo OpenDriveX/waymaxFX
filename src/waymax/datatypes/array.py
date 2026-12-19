@@ -44,8 +44,8 @@ class MaskedArray:
   def __eq__(self, other: object) -> bool:
     if not isinstance(other, MaskedArray):
       return False
-    flags = jax.tree_util.tree_map(jnp.array_equal, self, other)
-    return jax.tree_util.tree_all(flags)
+    flags = jax.tree.map(jnp.array_equal, self, other)
+    return jax.tree.all(flags)
 
   def validate(self) -> None:
     """Validates shape and type."""

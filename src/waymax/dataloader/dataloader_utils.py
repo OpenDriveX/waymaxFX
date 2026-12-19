@@ -48,7 +48,12 @@ def _cached_postprocess_jit(postprocess_fn: Callable):
 def _cached_distributed_postprocess(
     postprocess_fn: Callable, devices: tuple[jax.Device, ...]
 ):
-  mesh = jax.sharding.Mesh(np.array(devices), ('batch',))
+  mesh = jax.make_mesh(
+      (len(devices),),
+      ('batch',),
+      axis_types=(jax.sharding.AxisType.Auto,),
+      devices=devices,
+  )
   sharding = jax.sharding.NamedSharding(
       mesh, jax.sharding.PartitionSpec('batch')
   )
@@ -224,7 +229,12 @@ def get_data_generator[T](
             postprocess_fn, devices
         )
       except TypeError:
-        mesh = jax.sharding.Mesh(np.array(devices), ('batch',))
+        mesh = jax.make_mesh(
+            (len(devices),),
+            ('batch',),
+            axis_types=(jax.sharding.AxisType.Auto,),
+            devices=devices,
+        )
         sharding = jax.sharding.NamedSharding(
             mesh, jax.sharding.PartitionSpec('batch')
         )

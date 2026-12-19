@@ -77,4 +77,4 @@ class LogDivergenceMetric(abstract_metric.AbstractMetric):
       A (..., num_objects, num_timesteps) array containing the metric result of
         the same shape as the input trajectories.
     """
-    return jnp.linalg.norm(object_xy - log_xy, axis=-1)
+    return jnp.linalg.vector_norm(object_xy - log_xy, axis=-1)

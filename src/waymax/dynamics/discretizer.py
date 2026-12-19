@@ -292,7 +292,7 @@ def inverse_action_by_search(
       traj, start_index=timestep + 1, slice_size=1, axis=-1
   )
   # Shape: (..., all_actions, num_objects)
-  distances = jnp.linalg.norm(
+  distances = jnp.linalg.vector_norm(
       next_traj.bbox_corners.reshape(*next_traj.shape, -1)
       - log_traj.bbox_corners.reshape(1, *log_traj.shape, -1),
       axis=-1,

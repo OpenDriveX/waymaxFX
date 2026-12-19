@@ -185,7 +185,7 @@ def simulator_state_from_womd_dict(
 
   log_trajectory = trajectory_from_womd_dict(example, time_key=time_key)
   # Init with zeros and false.
-  sim_trajectory = jax.tree_util.tree_map(
+  sim_trajectory = jax.tree.map(
       lambda x: jnp.zeros(x.shape, x.dtype), log_trajectory
   )
 
@@ -297,7 +297,7 @@ def traffic_lights_from_womd_dict(
   )
 
   # New Shape: (..., num_traffic_lights, num_timesteps).
-  out = jax.tree_util.tree_map(lambda x: jnp.swapaxes(x, -1, -2), origin)
+  out = jax.tree.map(lambda x: jnp.swapaxes(x, -1, -2), origin)
   out.validate()
   return out
 
@@ -380,7 +380,12 @@ _COMPUTE_SOA_DERIVED_JIT = jax.jit(_compute_soa_derived)
 
 @functools.lru_cache(maxsize=16)
 def _cached_sharded_soa_derived(devices: tuple[jax.Device, ...]):
-  mesh = jax.sharding.Mesh(np.array(devices), ('batch',))
+  mesh = jax.make_mesh(
+      (len(devices),),
+      ('batch',),
+      axis_types=(jax.sharding.AxisType.Auto,),
+      devices=devices,
+  )
   sharding = jax.sharding.NamedSharding(
       mesh, jax.sharding.PartitionSpec('batch')
   )

@@ -74,7 +74,7 @@ def create_constant_speed_actor(
         ),
     )
 
-    traj_combined = jax.tree_util.tree_map(
+    traj_combined = jax.tree.map(
         lambda x, y: jnp.concatenate((x, y), axis=-1), traj_t0, traj_t1
     )
     actions = dynamics_model.inverse(
