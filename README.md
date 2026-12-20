@@ -19,12 +19,11 @@
 
 ## waymaxFX: Fast, Dual-Mode Autonomous Driving Simulator in JAX
 
-`waymaxFX` is a drop-in fork of [`waymo-research/waymax`](https://github.com/waymo-research/waymax) for large-scale JAX simulation on the Waymo Open Motion Dataset. Key features are:
+`waymaxFX` is a drop-in fork of [`waymo-research/waymax`](https://github.com/waymo-research/waymax) for large-scale JAX simulation on the Waymo Open Motion Dataset.
 
-- **Fast**: [21x faster GPU simulation and metric compute](benchmarks/README.md) across all 44,097 WOMD validation scenarios (2.8x faster end-to-end wall time)
+- **Fast**: [22.6x faster end-to-end](benchmarks/README.md) (`88.7x` faster GPU simulation and metric compute)
 - **Drop-in compatible**: keeps `import waymax`, dataloaders, environments, dynamics, agents, metrics, and `dm-env`/`brax` wrappers unchanged
 - **Dual numerical modes**: reproduces upstream Waymax discrete outcomes in `algo_exact` (`100%` overlap and kinematic agreement, `99.998%` offroad), or reduces 80-step bicycle ODE error by 10.2x in `math_exact`
-- **Mode-isolated JIT**: `@waymax.jit` and `@waymax.pmap` keep compiled XLA caches separate across numerical modes
 
 See the tutorials in [docs/notebooks/](docs/notebooks/).
 
@@ -32,7 +31,7 @@ See the tutorials in [docs/notebooks/](docs/notebooks/).
 
 `waymaxFX` supports two numerical modes with isolated compiled caches (see [src/waymax/mode.py](src/waymax/mode.py)):
 
-- `algo_exact` (default): matches upstream Waymax discrete dynamics, roadgraph checks, and metric numerics.
+- `algo_exact`: matches upstream Waymax discrete dynamics, roadgraph checks, and metric numerics.
 - `math_exact`: uses analytical bicycle ODE integration and continuous point-to-polyline roadgraph and route geometry.
 
 Switch modes via environment variable (`WAYMAX_PRECISION_MODE=math_exact`), `EnvironmentConfig(precision_mode=...)`, or Python context manager:
@@ -48,28 +47,28 @@ with waymax.precision_mode("math_exact"):
 
 ```bash
 # With uv (CPU)
-uv pip install waymaxfx
+uv pip install waymaxFX
 
 # Or pip with NVIDIA GPU support
-pip install "waymaxfx[cuda13]"
+pip install "waymaxFX[cuda13]"
 ```
 
 Configure access to the [Waymo Open Motion Dataset](https://waymo.com/open/) TFRecord shards before running simulations.
 
 ## Usage
 
-Load WOMD TFRecord shards, step an environment under `waymax.jit`, and compute built-in metrics using the standard Waymax API:
+Load WOMD TFRecord shards via `config.DatasetConfig.auto(...)`, step an environment under `waymax.jit`, and compute built-in metrics using the standard Waymax API:
 
 ```python
 import jax.numpy as jnp
 import waymax
 from waymax import config, dataloader, datatypes, dynamics, env
 
-data_cfg = config.DatasetConfig(
+data_cfg = config.DatasetConfig.auto(
     path="validation_tfexample.tfrecord@150",
     max_num_objects=128,
-    batch_dims=(16,),
 )
+batch_size = data_cfg.batch_dims[0]
 scenario = next(dataloader.simulator_state_generator(data_cfg))
 
 sim_env = env.PlanningAgentEnvironment(
@@ -80,8 +79,8 @@ step_fn = waymax.jit(sim_env.step)
 
 state = sim_env.reset(scenario)
 action = datatypes.Action(
-    data=jnp.zeros((16, 2), dtype=jnp.float32),
-    valid=jnp.ones((16, 1), dtype=jnp.bool_),
+    data=jnp.zeros((batch_size, 2), dtype=jnp.float32),
+    valid=jnp.ones((batch_size, 1), dtype=jnp.bool_),
 )
 state = step_fn(state, action)
 metrics = sim_env.metrics(state)

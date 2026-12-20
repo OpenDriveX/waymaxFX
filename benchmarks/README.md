@@ -4,11 +4,22 @@ Full-scale validation speed and numerical accuracy comparison between unmodified
 
 ## Setup
 
-- Hardware: single NVIDIA GeForce RTX 4090 (same-card comparison under identical power/memory limits)
-- Dataset: full **Waymo Open Motion Dataset (WOMD)** validation split — 44,097 scenarios (3,527,760 frames), 80-step closed-loop rollout with all 7 built-in metrics
-- Protocol: end-to-end validation sweep plus 3-repeat steady-state microbenchmarks
+- Hardware: single exclusive NVIDIA GeForce RTX 4090 (24 GiB, zero co-resident GPU processes)
+- Dataset: full **Waymo Open Motion Dataset (WOMD) v1.3.1** validation split — 150 shards, 44,097 scenarios (3,527,760 frames), 80-step closed-loop rollout with all 7 built-in metrics
+- Protocol: full 44,097-scenario end-to-end validation sweep (hardware-adaptive `DatasetConfig.auto` vs. unmodified upstream defaults and tuned batch=64), plus 3-repeat steady-state microbenchmarks
 
-## Full Validation Speed (44,097 Scenarios)
+## Full Validation Speed (44,097 Scenarios, Exclusive RTX 4090)
+
+| Implementation / Mode | Batch | Workers | Compile (s) | Wall Time (s) | Wall Speedup vs. Default (vs. bs=64) | GPU Compute (s) | GPU Speedup vs. Default (vs. bs=64) | GPU Throughput |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Upstream `waymax` (100% default, `rg=20k`) | 1 | 4 shards | 5.67 | 1,369.97 | 1.00× | 370.90 | 1.00× | 118.9 sc/s |
+| Upstream `waymax` (tuned `bs=64`) | 64 | 8 | — | 190.82 | 7.18× (1.00×) | 127.47 | 2.91× (1.00×) | 345.9 sc/s |
+| **`waymaxFX` (`algo_exact`, `auto`)** | **512** | **6** | **2.32** | **60.68** | **22.58× (3.14×)** | **4.18** | **88.67× (30.47×)** | **10,542.3 sc/s** |
+
+- Against the upstream `max_num_rg_points=30,000` default projection, `waymaxFX` `auto` (`batch_dims=(512,)`, `prefetch_size=4`, JAX peak `1,325.9 MiB`) achieves **23.35×** wall and **101.79×** GPU compute speedup.
+- Full-44,097 parity (`waymaxFX` `auto` `bs=512` vs. upstream): `overlap_any` diff `0.0`, `offroad_any` diff `0.0`, `log_divergence_mean` diff `1.64e-07`, and `0.0` max abs diff between `bs=512` and `bs=64`.
+
+### Earlier Dual-Mode Sweep (`batch=128` vs. `batch=64`, 44,097 Scenarios)
 
 | Implementation / Mode | Batch | Compile (s) | Wall Time (s) | Wall Speedup | GPU Compute (s) | GPU Speedup | GPU Throughput |
 |---|---:|---:|---:|---:|---:|---:|---:|
