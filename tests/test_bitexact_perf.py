@@ -6,11 +6,14 @@
 
 from __future__ import annotations
 
+import os
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 import waymax
+from waymax import _cuda_kernels as ck
 from waymax import agents, config, dataloader, datatypes, dynamics, env, metrics
 from waymax.dataloader import proto_wire, tfrecord, womd_utils
 from waymax.metrics import roadgraph as rg_metrics
@@ -288,3 +291,108 @@ def test_packed_idm_and_route_and_4way_offroad_bit_exact():
   )(qx, qy, qz, rg.x, rg.y, rg.z, em)
   idx_batched = rg_metrics._argmin_algo_batched(qx, qy, qz, rg.x, rg.y, rg.z, em, 2.0)
   assert np.array_equal(np.asarray(idx_batched), np.asarray(idx_ref))
+
+
+def test_cuda_ffi_vmap_ad_fallback_and_parity():
+  """CUDA FFI paths must support vmap, fall back under AD, and match pure JAX."""
+  ds_cfg = config.DatasetConfig(
+      path=test_utils.ROUTE_DATA_PATH,
+      max_num_objects=128,
+      max_num_rg_points=30000,
+      include_sdc_paths=True,
+      num_paths=test_utils.ROUTE_NUM_PATHS,
+      num_points_per_path=test_utils.ROUTE_NUM_POINTS_PER_PATH,
+      batch_dims=(4,),
+      repeat=1,
+  )
+  st = next(dataloader.simulator_state_generator(ds_cfg))
+  m_cfg = config.MetricsConfig(
+      metrics_to_run=(
+          'log_divergence',
+          'overlap',
+          'offroad',
+          'sdc_wrongway',
+          'sdc_progression',
+          'sdc_off_route',
+          'kinematic_infeasibility',
+      )
+  )
+  dyn = dynamics.InvertibleBicycleModel(normalize_actions=False)
+  act = datatypes.Action(
+      data=jnp.broadcast_to(jnp.array([0.5, 0.02], jnp.float32), (4, 2)),
+      valid=jnp.ones((4, 1), jnp.bool_),
+  )
+
+  # 1. Verify jax.vmap compatibility (critical for V-MaxFX)
+  with waymax.precision_mode('algo_exact'):
+    ecfg = config.EnvironmentConfig(
+        max_num_objects=128, metrics=m_cfg, init_steps=11
+    )
+    pe = env.PlanningAgentEnvironment(dyn, ecfg)
+    s0 = jax.jit(pe.reset)(st)
+    s1_b = jax.jit(pe.step)(s0, act)
+    m1_b = jax.jit(pe.metrics)(s1_b)
+    s0_v = jax.jit(jax.vmap(pe.reset))(st)
+    s1_v = jax.jit(jax.vmap(pe.step))(s0_v, act)
+    m1_v = jax.jit(jax.vmap(pe.metrics))(s1_v)
+    assert np.array_equal(
+        np.asarray(s1_b.sim_trajectory.x), np.asarray(s1_v.sim_trajectory.x)
+    )
+    for k in m1_b:
+      assert np.allclose(
+          np.asarray(m1_b[k].value), np.asarray(m1_v[k].value), atol=1e-5, rtol=0.0
+      )
+
+  # 2. Verify autodiff (jax.grad) cleanly falls back to pure JAX without error
+  rg0 = jax.tree.map(lambda a: a[0], st.roadgraph_points)
+  q0 = jnp.array([[10.0, 20.0, 0.0]], dtype=jnp.float32)
+  grad_q = jax.grad(
+      lambda q: jnp.sum(
+          rg_metrics.compute_signed_distance_to_nearest_road_edge_point(q, rg0)
+      )
+  )(q0)
+  assert grad_q.shape == q0.shape
+
+  # 3. When CUDA FFI is active, verify CUDA vs pure-JAX parity across modes & IDM
+  if ck.is_available():
+    for mode_name in ('algo_exact', 'math_exact'):
+      with waymax.precision_mode(mode_name):
+        ecfg = config.EnvironmentConfig(
+            max_num_objects=128,
+            metrics=m_cfg,
+            init_steps=11,
+            precision_mode=mode_name,
+        )
+        idm = agents.IDMRoutePolicy(
+            is_controlled_func=lambda s: ~s.object_metadata.is_sdc
+        )
+        pe_idm = env.PlanningAgentEnvironment(
+            dyn, ecfg, sim_agent_actors=[idm], sim_agent_params=[{}]
+        )
+        s0_i = jax.jit(pe_idm.reset)(st)
+
+        def _roll5(s, _env=pe_idm):
+          def body(curr, _):
+            curr = _env.step(curr, act)
+            mt = _env.metrics(curr)
+            return curr, {k: v.value for k, v in mt.items()}
+
+          return jax.lax.scan(body, s, None, length=5)
+
+        os.environ['WAYMAX_DISABLE_CUDA_KERNELS'] = '0'
+        cs, cm = jax.jit(_roll5)(s0_i)
+        os.environ['WAYMAX_DISABLE_CUDA_KERNELS'] = '1'
+        try:
+          rs, rm = jax.jit(_roll5)(s0_i)
+        finally:
+          os.environ['WAYMAX_DISABLE_CUDA_KERNELS'] = '0'
+        assert np.allclose(
+            np.asarray(cs.sim_trajectory.x),
+            np.asarray(rs.sim_trajectory.x),
+            atol=1e-5,
+            rtol=0.0,
+        )
+        for k in cm:
+          assert np.allclose(
+              np.asarray(cm[k]), np.asarray(rm[k]), atol=1e-5, rtol=0.0
+          )

@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 from dm_env import specs
 
+from waymax import _cuda_kernels as _ck
 from waymax import datatypes
 from waymax import dynamics as _dynamics
 from waymax.agents import actor_core
@@ -162,6 +163,19 @@ def _initialized_overlap(log_trajectory: datatypes.Trajectory) -> jax.Array:
   """
   x = log_trajectory.x[..., 0]
   y = log_trajectory.y[..., 0]
+  if (
+      log_trajectory.num_objects <= 256
+      and x.dtype == jnp.float32
+      and _ck.can_use_cuda_ffi(x, log_trajectory.yaw)
+  ):
+    return _ck.overlap_any_all_cuda(
+        x,
+        y,
+        log_trajectory.length[..., 0],
+        log_trajectory.width[..., 0],
+        log_trajectory.yaw[..., 0],
+        jnp.ones(x.shape, dtype=jnp.bool_),
+    )
   hl = 0.5 * jnp.abs(log_trajectory.length[..., 0])
   hw = 0.5 * jnp.abs(log_trajectory.width[..., 0])
   yaw = log_trajectory.yaw[..., 0]

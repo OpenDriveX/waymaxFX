@@ -20,6 +20,7 @@ from __future__ import annotations
 import jax
 from jax import numpy as jnp
 
+from waymax import _cuda_kernels as _ck
 from waymax import datatypes
 from waymax.metrics import abstract_metric
 from waymax.utils import geometry
@@ -93,10 +94,26 @@ class OverlapMetric(abstract_metric.AbstractMetric):
       self, current_traj: datatypes.Trajectory
   ) -> abstract_metric.MetricResult:
     """Computes the overlap metric."""
+    valid = current_traj.valid[..., 0:1]  # Shape: (..., num_objects, 1)
+    if (
+        current_traj.num_objects <= 256
+        and current_traj.x.dtype == jnp.float32
+        and _ck.can_use_cuda_ffi(current_traj.x, current_traj.yaw)
+    ):
+      any_ov = _ck.overlap_any_all_cuda(
+          current_traj.x[..., 0],
+          current_traj.y[..., 0],
+          current_traj.length[..., 0],
+          current_traj.width[..., 0],
+          current_traj.yaw[..., 0],
+          current_traj.valid[..., 0],
+      )
+      return abstract_metric.MetricResult.create_and_validate(
+          any_ov.astype(jnp.float32), valid[..., 0]
+      )
     traj_5dof = current_traj.stack_fields(['x', 'y', 'length', 'width', 'yaw'])
     pairwise_overlap = geometry.compute_pairwise_overlaps(traj_5dof[..., 0, :])
 
-    valid = current_traj.valid[..., 0:1]  # Shape: (..., num_objects, 1)
     pairwise_overlap = jnp.logical_and(pairwise_overlap, valid)
     num_overlap = jnp.sum(pairwise_overlap, axis=-2)
     overlap_indication = (num_overlap > 0).astype(jnp.float32)

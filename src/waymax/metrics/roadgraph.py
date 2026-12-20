@@ -20,6 +20,7 @@ from __future__ import annotations
 import jax
 from jax import numpy as jnp
 
+from waymax import _cuda_kernels as _ck
 from waymax import datatypes
 from waymax import mode as _mode
 from waymax.metrics import abstract_metric
@@ -260,12 +261,35 @@ def _is_offroad_from_fields(
     dir_x = roadgraph_points.dir_x.reshape(batch_size, num_pts)
     dir_y = roadgraph_points.dir_y.reshape(batch_size, num_pts)
     ids = roadgraph_points.ids.reshape(batch_size, num_pts)
-    edge_mask = (
-        roadgraph_points.valid & datatypes.is_road_edge(roadgraph_points.types)
-    ).reshape(batch_size, num_pts)
+    rg_types = roadgraph_points.types.reshape(batch_size, num_pts)
+    rg_valid = roadgraph_points.valid.reshape(batch_size, num_pts)
+    if (
+        not _mode.is_math_exact()
+        and p0x.dtype == jnp.float32
+        and qx.dtype == jnp.float32
+        and _ck.can_use_cuda_ffi(qx, p0x)
+    ):
+      distances = _ck.offroad_algo_cuda(
+          qx, qy, qz, p0x, p0y, p0z, dir_x, dir_y, ids, rg_types, rg_valid, 2.0
+      )
+      distances = distances.reshape(*shape_prefix, num_agents, num_points)
+      return jnp.any(distances > 0.0, axis=-1)
+    edge_mask = (rg_valid & datatypes.is_road_edge(rg_types))
     if _mode.is_math_exact() and num_pts > 1:
       distances = _signed_dist_batched_math_exact(
-          qx, qy, qz, p0x, p0y, p0z, edge_mask, dir_x, dir_y, ids, 2.0
+          qx,
+          qy,
+          qz,
+          p0x,
+          p0y,
+          p0z,
+          edge_mask,
+          dir_x,
+          dir_y,
+          ids,
+          2.0,
+          rg_types=rg_types,
+          rg_valid=rg_valid,
       )
     else:
       distances = _signed_dist_batched_algo_exact(
@@ -321,12 +345,35 @@ def is_offroad(
     dir_x = roadgraph_points.dir_x.reshape(batch_size, num_pts)
     dir_y = roadgraph_points.dir_y.reshape(batch_size, num_pts)
     ids = roadgraph_points.ids.reshape(batch_size, num_pts)
-    edge_mask = (
-        roadgraph_points.valid & datatypes.is_road_edge(roadgraph_points.types)
-    ).reshape(batch_size, num_pts)
+    rg_types = roadgraph_points.types.reshape(batch_size, num_pts)
+    rg_valid = roadgraph_points.valid.reshape(batch_size, num_pts)
+    if (
+        not _mode.is_math_exact()
+        and p0x.dtype == jnp.float32
+        and qx.dtype == jnp.float32
+        and _ck.can_use_cuda_ffi(qx, p0x)
+    ):
+      distances = _ck.offroad_algo_cuda(
+          qx, qy, qz, p0x, p0y, p0z, dir_x, dir_y, ids, rg_types, rg_valid, 2.0
+      )
+      distances = distances.reshape(*shape_prefix, num_agents, num_points)
+      return jnp.any(distances > 0.0, axis=-1)
+    edge_mask = (rg_valid & datatypes.is_road_edge(rg_types))
     if _mode.is_math_exact() and num_pts > 1:
       distances = _signed_dist_batched_math_exact(
-          qx, qy, qz, p0x, p0y, p0z, edge_mask, dir_x, dir_y, ids, 2.0
+          qx,
+          qy,
+          qz,
+          p0x,
+          p0y,
+          p0z,
+          edge_mask,
+          dir_x,
+          dir_y,
+          ids,
+          2.0,
+          rg_types=rg_types,
+          rg_valid=rg_valid,
       )
     else:
       distances = _signed_dist_batched_algo_exact(
@@ -1205,13 +1252,27 @@ def _signed_dist_batched_math_exact(
     dir_y: jax.Array,
     ids: jax.Array,
     z_stretch: float,
+    *,
+    rg_types: jax.Array | None = None,
+    rg_valid: jax.Array | None = None,
 ) -> jax.Array:
   """Batch-native math_exact signed distance ``(B, Q)`` with batch-level wrap skip."""
   batch_size, num_q = qx.shape
   num_pts = p0x.shape[1]
   qz = qz_raw * z_stretch
   b_idx = jnp.arange(batch_size)[:, jnp.newaxis]
-  if num_pts > _ROAD_EDGE_WINDOW_SIZE:
+  if (
+      rg_types is not None
+      and rg_valid is not None
+      and num_pts > 1
+      and p0x.dtype == jnp.float32
+      and qx.dtype == jnp.float32
+      and _ck.can_use_cuda_ffi(qx, p0x)
+  ):
+    best_idx = _ck.argmin_math_cuda(
+        qx, qy, qz, p0x, p0y, p0z_raw, ids, rg_types, rg_valid, z_stretch
+    )
+  elif num_pts > _ROAD_EDGE_WINDOW_SIZE:
     has_edge, pad_first, max_span = _edge_span_batched(edge_mask)
 
     def _run_win_math(width: int):
@@ -1482,6 +1543,28 @@ def compute_signed_distance_to_nearest_road_edge_point(
   orig_shape = query_points.shape[:-1]
   flat_q = query_points.reshape(-1, 3)
   num_q = flat_q.shape[0]
+
+  if (
+      not _mode.is_math_exact()
+      and p0x.dtype == jnp.float32
+      and flat_q.dtype == jnp.float32
+      and _ck.can_use_cuda_ffi(flat_q, p0x)
+  ):
+    out = _ck.offroad_algo_cuda(
+        flat_q[:, 0],
+        flat_q[:, 1],
+        flat_q[:, 2],
+        p0x,
+        p0y,
+        p0z,
+        dir_x,
+        dir_y,
+        ids,
+        roadgraph_points.types,
+        roadgraph_points.valid,
+        z_stretch,
+    )
+    return out.reshape(orig_shape)
 
   if num_q <= _QUERY_TILE_SIZE:
     out = block_fn(

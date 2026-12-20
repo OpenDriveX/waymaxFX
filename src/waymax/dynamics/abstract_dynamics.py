@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 from dm_env import specs
 
+from waymax import _cuda_kernels as _ck
 from waymax import datatypes
 from waymax.utils import checks as _wm_checks
 
@@ -175,6 +176,60 @@ def apply_trajectory_update_to_state(
   Returns:
     Updated trajectory given update from a dynamics model at `timestep` + 1.
   """
+  # Fast single-kernel in-place scatter on CUDA GPU when use_fallback=False
+  # (0-ULP bit-identical for all dynamics models; eliminates 11 full-trajectory
+  # dynamic_update_slice kernels and preserves in-place buffer donation).
+  if (
+      not use_fallback
+      and sim_trajectory.x.dtype == jnp.float32
+      and sim_trajectory.x.ndim >= 2
+      and _ck.can_use_cuda_ffi(sim_trajectory.x, trajectory_update.x)
+  ):
+    _wm_checks.assert_equal_shape(
+        [is_controlled[..., jnp.newaxis], trajectory_update.x]
+    )
+    outs = _ck.scatter_step_inplace_cuda(
+        sim_trajectory.x,
+        sim_trajectory.y,
+        sim_trajectory.z,
+        sim_trajectory.vel_x,
+        sim_trajectory.vel_y,
+        sim_trajectory.yaw,
+        sim_trajectory.valid,
+        sim_trajectory.timestamp_micros,
+        sim_trajectory.length,
+        sim_trajectory.width,
+        sim_trajectory.height,
+        reference_trajectory.x,
+        reference_trajectory.y,
+        reference_trajectory.vel_x,
+        reference_trajectory.vel_y,
+        reference_trajectory.yaw,
+        reference_trajectory.valid,
+        reference_trajectory.timestamp_micros,
+        trajectory_update.x[..., 0],
+        trajectory_update.y[..., 0],
+        trajectory_update.vel_x[..., 0],
+        trajectory_update.vel_y[..., 0],
+        trajectory_update.yaw[..., 0],
+        is_controlled,
+        timestep,
+        allow_injection=allow_object_injection,
+    )
+    return datatypes.Trajectory(
+        x=outs[0],
+        y=outs[1],
+        z=outs[2],
+        vel_x=outs[3],
+        vel_y=outs[4],
+        yaw=outs[5],
+        valid=outs[6],
+        timestamp_micros=outs[7],
+        length=outs[8],
+        width=outs[9],
+        height=outs[10],
+    )
+
   current_traj = datatypes.dynamic_slice(
       inputs=sim_trajectory, start_index=timestep, slice_size=1, axis=-1
   )

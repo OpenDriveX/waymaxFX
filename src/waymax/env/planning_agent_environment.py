@@ -20,6 +20,7 @@ import jax
 import jax.numpy as jnp
 from dm_env import specs
 
+from waymax import _cuda_kernels as _ck
 from waymax import config as _config
 from waymax import datatypes, metrics, rewards
 from waymax import dynamics as _dynamics
@@ -40,6 +41,60 @@ from waymax.metrics import overlap as _overlap_metrics
 from waymax.metrics import roadgraph as _roadgraph_metrics
 from waymax.metrics import route as _route_metrics
 from waymax.utils import checks as _wm_checks
+
+_STANDARD_ALL7_METRICS = frozenset((
+    'log_divergence',
+    'overlap',
+    'offroad',
+    'sdc_wrongway',
+    'sdc_progression',
+    'sdc_off_route',
+    'kinematic_infeasibility',
+))
+
+
+def _can_use_fused_all7_sdc_cuda(
+    metrics_to_run: Sequence[str],
+    state: PlanningAgentSimulatorState,
+) -> tuple[bool, float, float, float]:
+  """Returns (eligible, kim_dt, kim_max_acc, kim_max_steer) for fused all-7 CUDA."""
+  if (
+      _mode.is_math_exact()
+      or state.sdc_paths is None
+      or state.sdc_paths.num_paths > 128
+      or state.sim_trajectory.num_timesteps < 2
+      or state.sim_trajectory.x.dtype != jnp.float32
+      or state.roadgraph_points.x.dtype != jnp.float32
+      or state.sdc_paths.x.dtype != jnp.float32
+      or set(metrics_to_run) != _STANDARD_ALL7_METRICS
+  ):
+    return False, 0.1, 10.4, 0.3
+  reg = _metric_factory._METRICS_REGISTRY
+  m_or = reg.get('offroad')
+  m_ov = reg.get('overlap')
+  m_ld = reg.get('log_divergence')
+  m_km = reg.get('kinematic_infeasibility')
+  m_ww = reg.get('sdc_wrongway')
+  m_pr = reg.get('sdc_progression')
+  m_of = reg.get('sdc_off_route')
+  if not (
+      type(m_or) is _roadgraph_metrics.OffroadMetric
+      and type(m_ov) is _overlap_metrics.OverlapMetric
+      and type(m_ld) is _imitation_metrics.LogDivergenceMetric
+      and type(m_km) is _comfort_metrics.KinematicsInfeasibilityMetric
+      and type(m_ww) is _roadgraph_metrics.WrongWayMetric
+      and type(m_pr) is _route_metrics.ProgressionMetric
+      and type(m_of) is _route_metrics.OffRouteMetric
+      and m_ww.WRONG_WAY_THRES == 3.5
+      and m_of.MAX_DISTANCE_TO_ROUTE_PATH == 5
+      and m_of.MAX_RELATIVE_DISTANCE_TO_OFF_ROUTE_PATH == 2
+  ):
+    return False, 0.1, 10.4, 0.3
+  if not _ck.can_use_cuda_ffi(
+      state.sim_trajectory.x, state.roadgraph_points.x, state.sdc_paths.x
+  ):
+    return False, 0.1, 10.4, 0.3
+  return True, float(m_km._dt), float(m_km._max_acc), float(m_km._max_steering)
 
 
 class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
@@ -172,6 +227,66 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
   ) -> types.Metrics:
     if metrics_to_run is None:
       metrics_to_run = self.config.metrics.metrics_to_run
+    use_fused_all7, kim_dt, kim_max_acc, kim_max_steer = (
+        _can_use_fused_all7_sdc_cuda(metrics_to_run, state)
+    )
+    if use_fused_all7:
+      sim_t = state.sim_trajectory
+      log_t = state.log_trajectory
+      rg = state.roadgraph_points
+      sp = state.sdc_paths
+      assert sp is not None
+      m14 = _ck.metrics_all7_sdc_algo_cuda(
+          sim_t.x,
+          sim_t.y,
+          sim_t.z,
+          sim_t.vel_x,
+          sim_t.vel_y,
+          sim_t.yaw,
+          sim_t.length,
+          sim_t.width,
+          sim_t.valid,
+          log_t.x,
+          log_t.y,
+          log_t.valid,
+          state.object_metadata.is_sdc,
+          state.timestep,
+          rg.x,
+          rg.y,
+          rg.z,
+          rg.dir_x,
+          rg.dir_y,
+          rg.ids,
+          rg.types,
+          rg.valid,
+          sp.x,
+          sp.y,
+          sp.arc_length,
+          sp.valid,
+          sp.on_route,
+          kim_dt=kim_dt,
+          kim_max_acc=kim_max_acc,
+          kim_max_steer=kim_max_steer,
+      )
+      return {
+          'offroad': metrics.MetricResult.create_and_validate(m14[0], m14[1]),
+          'overlap': metrics.MetricResult.create_and_validate(m14[2], m14[3]),
+          'log_divergence': metrics.MetricResult.create_and_validate(
+              m14[4], m14[5]
+          ),
+          'kinematic_infeasibility': metrics.MetricResult.create_and_validate(
+              m14[6], m14[7]
+          ),
+          'sdc_wrongway': metrics.MetricResult.create_and_validate(
+              m14[8], m14[9]
+          ),
+          'sdc_progression': metrics.MetricResult.create_and_validate(
+              m14[10], m14[11]
+          ),
+          'sdc_off_route': metrics.MetricResult.create_and_validate(
+              m14[12], m14[13]
+          ),
+      }
     metric_dict: dict[str, metrics.MetricResult] = {}
     remaining_names: list[str] = []
     is_sdc = state.object_metadata.is_sdc
