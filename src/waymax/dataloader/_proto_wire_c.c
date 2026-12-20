@@ -22,6 +22,8 @@
 #include <immintrin.h>
 #define WAYMAX_HAVE_X86_AVX2_DISPATCH 1
 static int g_has_avx2 = 0;
+static int g_has_avx512f = 0;
+static int g_has_bmi2 = 0;
 #else
 #define WAYMAX_HAVE_X86_AVX2_DISPATCH 0
 #endif
@@ -86,6 +88,98 @@ static inline float wrap_yaw_f32(float y) {
     }
   }
   return r - pi;
+}
+
+#if WAYMAX_HAVE_X86_AVX2_DISPATCH
+__attribute__((target("avx2")))
+static void wrap_yaw_f32_avx2(
+    const uint8_t * WAYMAX_RESTRICT src,
+    float * WAYMAX_RESTRICT dst,
+    Py_ssize_t n) {
+  const __m256 v_pi = _mm256_set1_ps(3.1415927410125732421875f);
+  const __m256 v_two_pi = _mm256_set1_ps(6.283185482025146484375f);
+  const __m256 v_neg_two_pi = _mm256_set1_ps(-6.283185482025146484375f);
+  const __m256 v_four_pi = _mm256_set1_ps(12.56637096405029296875f);
+  const __m256 v_zero = _mm256_setzero_ps();
+  Py_ssize_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    __m256 y = _mm256_loadu_ps((const float *)(src + i * 4));
+    __m256 a = _mm256_add_ps(y, v_pi);
+    __m256 ge0 = _mm256_cmp_ps(a, v_zero, _CMP_GE_OQ);
+    __m256 lt2pi = _mm256_cmp_ps(a, v_two_pi, _CMP_LT_OQ);
+    if (_mm256_movemask_ps(_mm256_and_ps(ge0, lt2pi)) == 0xFF) {
+      __m256 eq0 = _mm256_cmp_ps(a, v_zero, _CMP_EQ_OQ);
+      __m256 r = _mm256_andnot_ps(eq0, a);
+      _mm256_storeu_ps(dst + i, _mm256_sub_ps(r, v_pi));
+    } else {
+      /* Branchless exact fast path for (-2*pi, 4*pi): by Sterbenz's lemma
+       * fmodf(a, 2*pi) is exact as a (for -2*pi < a < 0) or a - 2*pi (for 2*pi <= a < 4*pi). */
+      __m256 gt_n2pi = _mm256_cmp_ps(a, v_neg_two_pi, _CMP_GT_OQ);
+      __m256 lt_4pi = _mm256_cmp_ps(a, v_four_pi, _CMP_LT_OQ);
+      if (_mm256_movemask_ps(_mm256_and_ps(gt_n2pi, lt_4pi)) == 0xFF) {
+        __m256 lt0 = _mm256_cmp_ps(a, v_zero, _CMP_LT_OQ);
+        __m256 ge2pi = _mm256_cmp_ps(a, v_two_pi, _CMP_GE_OQ);
+        __m256 r = _mm256_blendv_ps(a, _mm256_add_ps(a, v_two_pi), lt0);
+        r = _mm256_blendv_ps(r, _mm256_sub_ps(a, v_two_pi), ge2pi);
+        /* If r == 0 or r >= two_pi (from tiny negative a + 2*pi rounding to 2*pi), map to +0.0f. */
+        __m256 zmask = _mm256_or_ps(
+            _mm256_cmp_ps(r, v_zero, _CMP_EQ_OQ),
+            _mm256_cmp_ps(r, v_two_pi, _CMP_GE_OQ));
+        r = _mm256_andnot_ps(zmask, r);
+        _mm256_storeu_ps(dst + i, _mm256_sub_ps(r, v_pi));
+      } else {
+        for (Py_ssize_t j = 0; j < 8; j++) {
+          float fv;
+          memcpy(&fv, src + (i + j) * 4, 4);
+          dst[i + j] = wrap_yaw_f32(fv);
+        }
+      }
+    }
+  }
+  for (; i < n; i++) {
+    float fv;
+    memcpy(&fv, src + i * 4, 4);
+    dst[i] = wrap_yaw_f32(fv);
+  }
+}
+
+__attribute__((target("bmi2")))
+static Py_ssize_t decode_i32_8byte_bmi2(
+    const uint8_t * WAYMAX_RESTRICT buf,
+    Py_ssize_t *pos_io,
+    Py_ssize_t end,
+    int32_t * WAYMAX_RESTRICT out,
+    Py_ssize_t i,
+    Py_ssize_t count) {
+  Py_ssize_t p = *pos_io;
+  while (i < count && end - p >= 8) {
+    uint64_t w;
+    memcpy(&w, buf + p, 8);
+    if ((w & 0x8080808080808080ULL) != 0x0080808080808080ULL) break;
+    uint32_t v = (uint32_t)_pext_u64(w, 0x0000000F7F7F7F7FULL);
+    int32_t s;
+    memcpy(&s, &v, sizeof(s));
+    out[i++] = s;
+    p += 8;
+  }
+  *pos_io = p;
+  return i;
+}
+#endif
+
+static inline void wrap_yaw_f32_array(
+    const uint8_t *src, float *dst, Py_ssize_t n) {
+#if WAYMAX_HAVE_X86_AVX2_DISPATCH
+  if (g_has_avx2 && n >= 8) {
+    wrap_yaw_f32_avx2(src, dst, n);
+    return;
+  }
+#endif
+  for (Py_ssize_t i = 0; i < n; i++) {
+    float fv;
+    memcpy(&fv, src + i * 4, 4);
+    dst[i] = wrap_yaw_f32(fv);
+  }
 }
 
 static inline Py_ssize_t dtype_itemsize(int dt) {
@@ -278,6 +372,134 @@ static void deinterleave_3_f32_avx2(
     deinterleave_3_f32_scalar(src + i * 12, d0 + i, d1 + i, d2 + i, n_triples - i);
   }
 }
+
+__attribute__((target("avx512f")))
+static void deinterleave_3_f32_avx512(
+    const uint8_t * WAYMAX_RESTRICT src,
+    float * WAYMAX_RESTRICT d0,
+    float * WAYMAX_RESTRICT d1,
+    float * WAYMAX_RESTRICT d2,
+    Py_ssize_t n_triples) {
+  const __m512i ix_01 = _mm512_setr_epi32(
+      0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 0, 0, 0, 0, 0);
+  const __m512i ix_2 = _mm512_setr_epi32(
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 17, 20, 23, 26, 29);
+  const __m512i iy_01 = _mm512_setr_epi32(
+      1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 0, 0, 0, 0, 0);
+  const __m512i iy_2 = _mm512_setr_epi32(
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 21, 24, 27, 30);
+  const __m512i iz_01 = _mm512_setr_epi32(
+      2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 0, 0, 0, 0, 0, 0);
+  const __m512i iz_2 = _mm512_setr_epi32(
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 19, 22, 25, 28, 31);
+  Py_ssize_t i = 0;
+  for (; i + 16 <= n_triples; i += 16) {
+    const float *sp = (const float *)(src + i * 12);
+    __m512 v0 = _mm512_loadu_ps(sp + 0);
+    __m512 v1 = _mm512_loadu_ps(sp + 16);
+    __m512 v2 = _mm512_loadu_ps(sp + 32);
+
+    __m512 tx = _mm512_permutex2var_ps(v0, ix_01, v1);
+    __m512 vx = _mm512_permutex2var_ps(tx, ix_2, v2);
+
+    __m512 ty = _mm512_permutex2var_ps(v0, iy_01, v1);
+    __m512 vy = _mm512_permutex2var_ps(ty, iy_2, v2);
+
+    __m512 tz = _mm512_permutex2var_ps(v0, iz_01, v1);
+    __m512 vz = _mm512_permutex2var_ps(tz, iz_2, v2);
+
+    _mm512_storeu_ps(d0 + i, vx);
+    _mm512_storeu_ps(d1 + i, vy);
+    _mm512_storeu_ps(d2 + i, vz);
+  }
+  if (i < n_triples) {
+    if (g_has_avx2 && n_triples - i >= 8) {
+      deinterleave_3_f32_avx2(src + i * 12, d0 + i, d1 + i, d2 + i, n_triples - i);
+    } else {
+      deinterleave_3_f32_scalar(src + i * 12, d0 + i, d1 + i, d2 + i, n_triples - i);
+    }
+  }
+}
+
+__attribute__((target("avx2")))
+static Py_ssize_t decode_bool_fast_avx2(
+    const uint8_t * WAYMAX_RESTRICT buf,
+    Py_ssize_t *pos_io,
+    Py_ssize_t end,
+    uint8_t * WAYMAX_RESTRICT out,
+    Py_ssize_t i,
+    Py_ssize_t count) {
+  const __m256i v_fe = _mm256_set1_epi8((char)0xFE);
+  const __m256i v_80 = _mm256_set1_epi8((char)0x80);
+  const __m256i v_01 = _mm256_set1_epi8(1);
+  Py_ssize_t p = *pos_io;
+  while (count - i >= 32 && end - p >= 32) {
+    __m256i v = _mm256_loadu_si256((const __m256i *)(buf + p));
+    if (_mm256_testz_si256(v, v_fe)) {
+      _mm256_storeu_si256((__m256i *)(out + i), v);
+      p += 32;
+      i += 32;
+      continue;
+    }
+    if (_mm256_testz_si256(v, v_80)) {
+      _mm256_storeu_si256((__m256i *)(out + i), _mm256_min_epu8(v, v_01));
+      p += 32;
+      i += 32;
+      continue;
+    }
+    break;
+  }
+  *pos_io = p;
+  return i;
+}
+
+__attribute__((target("avx2")))
+static Py_ssize_t decode_i32_fast_avx2(
+    const uint8_t * WAYMAX_RESTRICT buf,
+    Py_ssize_t *pos_io,
+    Py_ssize_t end,
+    int32_t * WAYMAX_RESTRICT out,
+    Py_ssize_t i,
+    Py_ssize_t count) {
+  const __m128i v_007f = _mm_set1_epi16(0x007F);
+  const __m128i v_3f80 = _mm_set1_epi16(0x3F80);
+  Py_ssize_t p = *pos_io;
+  while (count - i >= 8 && end - p >= 16) {
+    __m128i v16 = _mm_loadu_si128((const __m128i *)(buf + p));
+    int mask = _mm_movemask_epi8(v16);
+    if (mask == 0) {
+      if (count - i >= 16) {
+        _mm256_storeu_si256((__m256i *)(out + i), _mm256_cvtepu8_epi32(v16));
+        _mm256_storeu_si256((__m256i *)(out + i + 8), _mm256_cvtepu8_epi32(_mm_srli_si128(v16, 8)));
+        p += 16;
+        i += 16;
+        continue;
+      }
+      _mm256_storeu_si256((__m256i *)(out + i), _mm256_cvtepu8_epi32(v16));
+      p += 8;
+      i += 8;
+      continue;
+    }
+    if ((mask & 0xFF) == 0) {
+      _mm256_storeu_si256((__m256i *)(out + i), _mm256_cvtepu8_epi32(v16));
+      p += 8;
+      i += 8;
+      continue;
+    }
+    if (mask == 0x5555) {
+      __m128i lo = _mm_and_si128(v16, v_007f);
+      __m128i hi = _mm_and_si128(_mm_srli_epi16(v16, 1), v_3f80);
+      __m128i vals16 = _mm_or_si128(lo, hi);
+      _mm256_storeu_si256((__m256i *)(out + i), _mm256_cvtepu16_epi32(vals16));
+      p += 16;
+      i += 8;
+      continue;
+    }
+    break;
+  }
+  *pos_io = p;
+  return i;
+}
 #endif
 
 static inline void deinterleave_3_f32(
@@ -294,6 +516,10 @@ static inline void deinterleave_3_f32(
       ranges_disjoint(src, src_bytes, d1, dst_bytes) &&
       ranges_disjoint(src, src_bytes, d2, dst_bytes)) {
 #if WAYMAX_HAVE_X86_AVX2_DISPATCH
+    if (g_has_avx512f && n_triples >= 16) {
+      deinterleave_3_f32_avx512(src, d0, d1, d2, n_triples);
+      return;
+    }
     if (g_has_avx2 && n_triples >= 8) {
       deinterleave_3_f32_avx2(src, d0, d1, d2, n_triples);
       return;
@@ -323,6 +549,12 @@ static inline int decode_n_packed_int64(const uint8_t *buf, Py_ssize_t *pos_io,
     uint8_t *out = (uint8_t *)dst;
     Py_ssize_t i = 0;
     while (i < count) {
+#if WAYMAX_HAVE_X86_AVX2_DISPATCH
+      if (g_has_avx2 && count - i >= 32 && end - p >= 32 && buf[p] < 0x80) {
+        i = decode_bool_fast_avx2(buf, &p, end, out, i, count);
+        if (i >= count) break;
+      }
+#endif
       while (count - i >= 32 && end - p >= 32) {
         uint64_t w0, w1, w2, w3;
         memcpy(&w0, buf + p + 0, 8);
@@ -433,6 +665,13 @@ static inline int decode_n_packed_int64(const uint8_t *buf, Py_ssize_t *pos_io,
     int32_t *out = (int32_t *)dst;
     Py_ssize_t i = 0;
     while (i < count) {
+#if WAYMAX_HAVE_X86_AVX2_DISPATCH
+      if (g_has_avx2 && count - i >= 8 && end - p >= 16 &&
+          (buf[p] < 0x80 || buf[p + 1] < 0x80)) {
+        i = decode_i32_fast_avx2(buf, &p, end, out, i, count);
+        if (i >= count) break;
+      }
+#endif
       while (count - i >= 8 && end - p >= 8) {
         uint64_t w;
         memcpy(&w, buf + p, 8);
@@ -540,6 +779,13 @@ static inline int decode_n_packed_int64(const uint8_t *buf, Py_ssize_t *pos_io,
           uint64_t w;
           memcpy(&w, buf + p - 1, 8);
           if ((w & 0x8080808080808080ULL) == 0x0080808080808080ULL) {
+#if WAYMAX_HAVE_X86_AVX2_DISPATCH
+            if (g_has_bmi2) {
+              p -= 1;
+              i = decode_i32_8byte_bmi2(buf, &p, end, out, i, count);
+              continue;
+            }
+#endif
             uint32_t v = ((uint32_t)w & 0x7FU)
                        | (((uint32_t)(w >> 8) & 0x7FU) << 7)
                        | (((uint32_t)(w >> 16) & 0x7FU) << 14)
@@ -1157,12 +1403,7 @@ static inline int parse_single_record(
                   Py_ssize_t n_copy = sl->copy_rows * sl->row_len;
                   if (sl->dtype_code == DT_FLOAT32) {
                     if (sl->flags & SLOT_FLAG_WRAP_YAW) {
-                      float *fout = (float *)dst_base;
-                      for (Py_ssize_t i = 0; i < n_copy; i++) {
-                        float fv;
-                        memcpy(&fv, raw + lpos + i * 4, 4);
-                        fout[i] = wrap_yaw_f32(fv);
-                      }
+                      wrap_yaw_f32_array(raw + lpos, (float *)dst_base, n_copy);
                     } else if (n_copy > 0) {
                       memcpy(dst_base, raw + lpos, (size_t)n_copy * 4);
                     }
@@ -1180,11 +1421,7 @@ static inline int parse_single_record(
                     for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
                       const uint8_t *srow = raw + lpos + r * rbytes;
                       float *drow = (float *)(dst_base + (r * sl->row_stride + sl->col_offset) * 4);
-                      for (Py_ssize_t c = 0; c < rlen; c++) {
-                        float fv;
-                        memcpy(&fv, srow + c * 4, 4);
-                        drow[c] = wrap_yaw_f32(fv);
-                      }
+                      wrap_yaw_f32_array(srow, drow, rlen);
                     }
                   } else {
                     for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
@@ -1271,13 +1508,60 @@ static inline int parse_single_record(
                   Py_ssize_t rlen = sl->row_len;
                   Py_ssize_t rstride = sl->row_stride;
                   Py_ssize_t coff = sl->col_offset;
-                  for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
-                    for (Py_ssize_t c = 0; c < rlen; c++) {
-                      uint64_t v = 0;
-                      if (lpos >= pend) return ERR_COUNT_MISMATCH;
-                      if (read_varint(raw, pend, &lpos, &v) < 0) return ERR_CORRUPT;
-                      store_int_at(dst_base, sl->dtype_code,
-                                   c * rstride + coff + r, v);
+                  if (sl->dtype_code == DT_INT32) {
+                    int32_t *iout = (int32_t *)dst_base;
+                    int32_t row_buf[64];
+                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                      Py_ssize_t c = 0;
+                      while (c < rlen) {
+                        Py_ssize_t chunk = (rlen - c > 64) ? 64 : (rlen - c);
+                        int rc = decode_n_packed_int64(raw, &lpos, pend, row_buf, DT_INT32, chunk);
+                        if (rc < 0) return rc;
+                        for (Py_ssize_t j = 0; j < chunk; j++) {
+                          iout[(c + j) * rstride + coff + r] = row_buf[j];
+                        }
+                        c += chunk;
+                      }
+                    }
+                  } else if (sl->dtype_code == DT_BOOL) {
+                    uint8_t *bout = (uint8_t *)dst_base;
+                    uint8_t row_buf[64];
+                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                      Py_ssize_t c = 0;
+                      while (c < rlen) {
+                        Py_ssize_t chunk = (rlen - c > 64) ? 64 : (rlen - c);
+                        int rc = decode_n_packed_int64(raw, &lpos, pend, row_buf, DT_BOOL, chunk);
+                        if (rc < 0) return rc;
+                        for (Py_ssize_t j = 0; j < chunk; j++) {
+                          bout[(c + j) * rstride + coff + r] = row_buf[j];
+                        }
+                        c += chunk;
+                      }
+                    }
+                  } else if (sl->dtype_code == DT_INT64) {
+                    int64_t *lout = (int64_t *)dst_base;
+                    int64_t row_buf[64];
+                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                      Py_ssize_t c = 0;
+                      while (c < rlen) {
+                        Py_ssize_t chunk = (rlen - c > 64) ? 64 : (rlen - c);
+                        int rc = decode_n_packed_int64(raw, &lpos, pend, row_buf, DT_INT64, chunk);
+                        if (rc < 0) return rc;
+                        for (Py_ssize_t j = 0; j < chunk; j++) {
+                          lout[(c + j) * rstride + coff + r] = row_buf[j];
+                        }
+                        c += chunk;
+                      }
+                    }
+                  } else {
+                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                      for (Py_ssize_t c = 0; c < rlen; c++) {
+                        uint64_t v = 0;
+                        if (lpos >= pend) return ERR_COUNT_MISMATCH;
+                        if (read_varint(raw, pend, &lpos, &v) < 0) return ERR_CORRUPT;
+                        store_int_at(dst_base, sl->dtype_code,
+                                     c * rstride + coff + r, v);
+                      }
                     }
                   }
                   int rc = verify_remaining_varints(
@@ -1596,6 +1880,8 @@ PyMODINIT_FUNC PyInit__proto_wire_c(void) {
 #if WAYMAX_HAVE_X86_AVX2_DISPATCH
   __builtin_cpu_init();
   g_has_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
+  g_has_avx512f = __builtin_cpu_supports("avx512f") ? 1 : 0;
+  g_has_bmi2 = __builtin_cpu_supports("bmi2") ? 1 : 0;
 #endif
   return PyModule_Create(&protowiremodule);
 }

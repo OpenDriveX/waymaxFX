@@ -198,10 +198,10 @@ def corners_from_bbox(bbox: jax.Array) -> jax.Array:
   ws = hw * s
   cx, cy = bbox[0], bbox[1]
   return jnp.array([
-      [cx + lc + ws, cy + ls - wc],
-      [cx + lc - ws, cy + ls + wc],
-      [cx - lc - ws, cy - ls + wc],
-      [cx - lc + ws, cy - ls - wc],
+      [(lc + ws) + cx, (ls - wc) + cy],
+      [(lc - ws) + cx, (ls + wc) + cy],
+      [(-lc - ws) + cx, (-ls + wc) + cy],
+      [(-lc + ws) + cx, (-ls - wc) + cy],
   ])
 
 
@@ -220,10 +220,12 @@ def corners_from_bboxes(bboxes: jax.Array) -> jax.Array:
   wc = hw * c
   ws = hw * s
   xs = jnp.stack(
-      [cx + lc + ws, cx + lc - ws, cx - lc - ws, cx - lc + ws], axis=-1
+      [(lc + ws) + cx, (lc - ws) + cx, (-lc - ws) + cx, (-lc + ws) + cx],
+      axis=-1,
   )
   ys = jnp.stack(
-      [cy + ls - wc, cy + ls + wc, cy - ls + wc, cy - ls - wc], axis=-1
+      [(ls - wc) + cy, (ls + wc) + cy, (-ls + wc) + cy, (-ls - wc) + cy],
+      axis=-1,
   )
   return jnp.stack([xs, ys], axis=-1)
 

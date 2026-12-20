@@ -202,33 +202,41 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
           )
           k_first = jnp.where((k_first == inf_k) & ov, jnp.int32(k), k_first)
 
-        # Single associative reduction over partner axis j computing both:
-        #   - k_min_dist: earliest colliding step across all valid partners
-        #   - (k_min_vel, lv_raw): earliest step with finite-speed collision and
-        #     the minimum finite partner speed at that step (matches upstream
-        #     _compute_lead_velocity even when an earlier partner has +inf speed).
-        sp_fin = jnp.isfinite(sp_b)
+        # Pack (k_first, k_vel) into a single int32 so k_first has fanout 1
+        # and decouple v_cand from k_first (using only (..., 1, N) speed),
+        # allowing XLA to fuse the k=0..M SAT loop directly into the j-axis
+        # reduction without materializing any (..., N, N) HBM intermediates.
+        sp_fin = jnp.isfinite(speed)[..., jnp.newaxis, :]
         k_vel = jnp.where(sp_fin, k_first, inf_k)
-        v_cand = jnp.where(sp_fin & (k_first < inf_k), sp_b, jnp.inf)
+        packed_k = (k_first << jnp.int32(8)) | k_vel
+        v_cand = jnp.broadcast_to(
+            jnp.where(sp_fin, speed[..., jnp.newaxis, :], jnp.inf),
+            pair_valid.shape,
+        )
 
         def _combine_lead(a, b):
-          kd_a, kv_a, v_a = a
-          kd_b, kv_b, v_b = b
-          kd = jax.lax.min(kd_a, kd_b)
+          pa, v_a = a
+          pb, v_b = b
+          kd = jax.lax.min(pa >> jnp.int32(8), pb >> jnp.int32(8))
+          kv_a = pa & jnp.int32(0xFF)
+          kv_b = pb & jnp.int32(0xFF)
           kv = jax.lax.min(kv_a, kv_b)
           v = jnp.where(
               kv_a < kv_b,
               v_a,
               jnp.where(kv_b < kv_a, v_b, jax.lax.min(v_a, v_b)),
           )
-          return kd, kv, v
+          return (kd << jnp.int32(8)) | kv, v
 
-        k_min_dist, k_min_vel, lead_vel_raw = jax.lax.reduce(
-            (k_first, k_vel, v_cand),
-            (inf_k, inf_k, jnp.float32(jnp.inf)),
+        init_packed = (inf_k << jnp.int32(8)) | inf_k
+        packed_res, lead_vel_raw = jax.lax.reduce(
+            (packed_k, v_cand),
+            (init_packed, jnp.float32(jnp.inf)),
             _combine_lead,
             (x.ndim,),
         )
+        k_min_dist = packed_res >> jnp.int32(8)
+        k_min_vel = packed_res & jnp.int32(0xFF)
         lead_vel = jnp.where(
             (k_min_vel < inf_k) & jnp.isfinite(lead_vel_raw),
             lead_vel_raw,

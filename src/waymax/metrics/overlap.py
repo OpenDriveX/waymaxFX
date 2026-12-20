@@ -49,23 +49,40 @@ class OverlapMetric(abstract_metric.AbstractMetric):
       self, simulator_state: datatypes.SimulatorState
   ) -> abstract_metric.MetricResult:
     """Fast 1-vs-N SDC-only overlap check (128x less work, bit-exact)."""
-    current_traj = datatypes.dynamic_slice(
-        simulator_state.sim_trajectory,
+    sim_t = simulator_state.sim_trajectory
+    cur_x, cur_y, cur_l, cur_w, cur_yaw, cur_v = datatypes.dynamic_slice(
+        (sim_t.x, sim_t.y, sim_t.length, sim_t.width, sim_t.yaw, sim_t.valid),
         simulator_state.timestep,
         slice_size=1,
         axis=-1,
     )
-    traj_5dof = current_traj.stack_fields(
-        ['x', 'y', 'length', 'width', 'yaw']
-    )[..., 0, :]
+    x = cur_x[..., 0]
+    y = cur_y[..., 0]
+    length = cur_l[..., 0]
+    width = cur_w[..., 0]
+    yaw = cur_yaw[..., 0]
+    valid = cur_v[..., 0]
     is_sdc = simulator_state.object_metadata.is_sdc
-    sdc_box = datatypes.select_by_onehot(traj_5dof, is_sdc, keepdims=False)
-    valid = current_traj.valid[..., 0]  # (..., num_objects)
-    sdc_valid = datatypes.select_by_onehot(valid, is_sdc, keepdims=False)
-    # Match upstream compute_overlap exactly:
+    sdc_x, sdc_y, sdc_l, sdc_w, sdc_yaw, sdc_valid = datatypes.select_by_onehot(
+        (x, y, length, width, yaw, valid), is_sdc, keepdims=False
+    )
+    # Match upstream compute_overlap exactly without materializing (..., N, 5):
     # pairwise_overlap[i, j] = has_overlap(i, j) & (i != j) & valid[i]
     # num_overlap[j] = sum_i pairwise_overlap[i, j]  --> for j=sdc, checks other i's valid[i]!
-    overlaps = geometry.compute_one_to_all_overlaps(sdc_box, traj_5dof)
+    overlaps = geometry._sat_overlap_from_precomputed(
+        sdc_x[..., jnp.newaxis],
+        sdc_y[..., jnp.newaxis],
+        0.5 * jnp.abs(sdc_l[..., jnp.newaxis]),
+        0.5 * jnp.abs(sdc_w[..., jnp.newaxis]),
+        jnp.cos(sdc_yaw[..., jnp.newaxis]),
+        jnp.sin(sdc_yaw[..., jnp.newaxis]),
+        x,
+        y,
+        0.5 * jnp.abs(length),
+        0.5 * jnp.abs(width),
+        jnp.cos(yaw),
+        jnp.sin(yaw),
+    )
     overlaps = overlaps & (~is_sdc) & valid
     overlap_indication = jnp.any(overlaps, axis=-1).astype(jnp.float32)
     return abstract_metric.MetricResult.create_and_validate(

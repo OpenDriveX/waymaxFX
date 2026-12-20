@@ -181,22 +181,111 @@ class OffroadMetric(abstract_metric.AbstractMetric):
       self, simulator_state: datatypes.SimulatorState
   ) -> abstract_metric.MetricResult:
     """Fast 1-agent SDC-only offroad evaluation (128x less work, bit-exact)."""
-    current_object_state = datatypes.dynamic_slice(
-        simulator_state.sim_trajectory,
+    sim_t = simulator_state.sim_trajectory
+    cur_fields = datatypes.dynamic_slice(
+        (sim_t.x, sim_t.y, sim_t.z, sim_t.length, sim_t.width, sim_t.yaw),
         simulator_state.timestep,
         1,
         -1,
     )
-    sdc_traj = datatypes.select_by_onehot(
-        current_object_state,
-        simulator_state.object_metadata.is_sdc,
-        keepdims=True,
+    is_sdc = simulator_state.object_metadata.is_sdc
+    sdc_x, sdc_y, sdc_z, sdc_l, sdc_w, sdc_yaw = datatypes.select_by_onehot(
+        cur_fields, is_sdc, keepdims=True
     )
-    offroad = is_offroad(sdc_traj, simulator_state.roadgraph_points)[..., 0]
+    offroad = _is_offroad_from_fields(
+        sdc_x,
+        sdc_y,
+        sdc_z,
+        sdc_l,
+        sdc_w,
+        sdc_yaw,
+        simulator_state.roadgraph_points,
+    )[..., 0]
     valid = jnp.ones_like(offroad, dtype=jnp.bool_)
     return abstract_metric.MetricResult.create_and_validate(
         offroad.astype(jnp.float32), valid
     )
+
+
+def _is_offroad_from_fields(
+    x: jax.Array,
+    y: jax.Array,
+    z_in: jax.Array,
+    length: jax.Array,
+    width: jax.Array,
+    yaw: jax.Array,
+    roadgraph_points: datatypes.RoadgraphPoints,
+) -> jax.Array:
+  """Checks offroad directly from scalar trajectory fields ``(..., N, 1)``."""
+  cx = x[..., 0]
+  cy = y[..., 0]
+  hl = length[..., 0] * 0.5
+  hw = width[..., 0] * 0.5
+  c = jnp.cos(yaw[..., 0])
+  s = jnp.sin(yaw[..., 0])
+  lc = hl * c
+  ls = hl * s
+  wc = hw * c
+  ws = hw * s
+  corner_x = jnp.stack(
+      [(lc + ws) + cx, (lc - ws) + cx, (-lc - ws) + cx, (-lc + ws) + cx],
+      axis=-1,
+  )
+  corner_y = jnp.stack(
+      [(ls - wc) + cy, (ls + wc) + cy, (-ls + wc) + cy, (-ls - wc) + cy],
+      axis=-1,
+  )
+  shape_prefix = corner_x.shape[:-2]
+  num_agents, num_points = corner_x.shape[-2:]
+  num_q = num_agents * num_points
+
+  if (
+      shape_prefix
+      and roadgraph_points.shape[:-1] == shape_prefix
+      and num_q <= _QUERY_TILE_SIZE
+  ):
+    batch_size = 1
+    for dim in shape_prefix:
+      batch_size *= dim
+    qx = corner_x.reshape(batch_size, num_q)
+    qy = corner_y.reshape(batch_size, num_q)
+    qz = jnp.broadcast_to(
+        z_in[..., jnp.newaxis, :],
+        corner_x[..., jnp.newaxis].shape,
+    ).reshape(batch_size, num_q)
+    num_pts = roadgraph_points.x.shape[-1]
+    p0x = roadgraph_points.x.reshape(batch_size, num_pts)
+    p0y = roadgraph_points.y.reshape(batch_size, num_pts)
+    p0z = roadgraph_points.z.reshape(batch_size, num_pts)
+    dir_x = roadgraph_points.dir_x.reshape(batch_size, num_pts)
+    dir_y = roadgraph_points.dir_y.reshape(batch_size, num_pts)
+    ids = roadgraph_points.ids.reshape(batch_size, num_pts)
+    edge_mask = (
+        roadgraph_points.valid & datatypes.is_road_edge(roadgraph_points.types)
+    ).reshape(batch_size, num_pts)
+    if _mode.is_math_exact() and num_pts > 1:
+      distances = _signed_dist_batched_math_exact(
+          qx, qy, qz, p0x, p0y, p0z, edge_mask, dir_x, dir_y, ids, 2.0
+      )
+    else:
+      distances = _signed_dist_batched_algo_exact(
+          qx, qy, qz, p0x, p0y, p0z, edge_mask, dir_x, dir_y, ids, 2.0
+      )
+    distances = distances.reshape(*shape_prefix, num_agents, num_points)
+    return jnp.any(distances > 0.0, axis=-1)
+
+  z = jnp.ones_like(corner_x[..., jnp.newaxis]) * z_in[..., jnp.newaxis, :]
+  bbox_corners = jnp.concatenate(
+      (jnp.stack([corner_x, corner_y], axis=-1), z), axis=-1
+  )
+  bbox_corners = jnp.reshape(bbox_corners, [*shape_prefix, num_q, 3])
+  compute_fn = compute_signed_distance_to_nearest_road_edge_point
+  for _ in shape_prefix:
+    compute_fn = jax.vmap(compute_fn)
+
+  distances = compute_fn(bbox_corners, roadgraph_points)
+  distances = jnp.reshape(distances, [*shape_prefix, num_agents, num_points])
+  return jnp.any(distances > 0.0, axis=-1)
 
 
 def is_offroad(
@@ -270,12 +359,66 @@ def _argmin_algo_1d(
     edge_mask: jax.Array,
     z_stretch: float,
 ) -> jax.Array:
+  if qx.shape[0] == 4 and jax.default_backend() != 'cpu':
+    idx_i = jnp.arange(p0x.shape[0], dtype=jnp.int32)
+    ops = []
+    for c in range(4):
+      dx = p0x - qx[c]
+      dy = p0y - qy[c]
+      dz = (p0z - qz[c]) * z_stretch
+      sq = jnp.where(edge_mask, dx * dx + dy * dy + dz * dz, jnp.inf)
+      sq = jnp.where(jnp.isnan(sq), jnp.asarray(-jnp.inf, dtype=sq.dtype), sq)
+      ops.extend((sq, idx_i))
+    init = (
+        jnp.asarray(jnp.inf, dtype=ops[0].dtype),
+        jnp.int32(jnp.iinfo(jnp.int32).max),
+    ) * 4
+    res = jax.lax.reduce(
+        tuple(ops), init, _argmin_4way_reducer, dimensions=(0,)
+    )
+    return jnp.stack([res[2 * c + 1] for c in range(4)], axis=0)
   dx = p0x[jnp.newaxis, :] - qx[:, jnp.newaxis]
   dy = p0y[jnp.newaxis, :] - qy[:, jnp.newaxis]
   dz = (p0z[jnp.newaxis, :] - qz[:, jnp.newaxis]) * z_stretch
   sq_dist = dx * dx + dy * dy + dz * dz
   sq_dist = jnp.where(edge_mask[jnp.newaxis, :], sq_dist, jnp.inf)
   return jnp.argmin(sq_dist, axis=-1).astype(jnp.int32)
+
+
+def _argmin_algo_batched(
+    qx: jax.Array,
+    qy: jax.Array,
+    qz: jax.Array,
+    p0x: jax.Array,
+    p0y: jax.Array,
+    p0z: jax.Array,
+    edge_mask: jax.Array,
+    z_stretch: float,
+) -> jax.Array:
+  """Batched exact upstream argmin with single-pass 4-corner fusion on GPU/TPU."""
+  if qx.shape[1] == 4 and jax.default_backend() != 'cpu':
+    idx_i = jnp.broadcast_to(
+        jnp.arange(p0x.shape[1], dtype=jnp.int32)[jnp.newaxis, :], p0x.shape
+    )
+    ops = []
+    for c in range(4):
+      dx = p0x - qx[:, c : c + 1]
+      dy = p0y - qy[:, c : c + 1]
+      dz = (p0z - qz[:, c : c + 1]) * z_stretch
+      sq = jnp.where(edge_mask, dx * dx + dy * dy + dz * dz, jnp.inf)
+      sq = jnp.where(jnp.isnan(sq), jnp.asarray(-jnp.inf, dtype=sq.dtype), sq)
+      ops.extend((sq, idx_i))
+    init = (
+        jnp.asarray(jnp.inf, dtype=ops[0].dtype),
+        jnp.int32(jnp.iinfo(jnp.int32).max),
+    ) * 4
+    res = jax.lax.reduce(
+        tuple(ops), init, _argmin_4way_reducer, dimensions=(1,)
+    )
+    return jnp.stack([res[2 * c + 1] for c in range(4)], axis=-1)
+  return jax.vmap(
+      lambda x, y, z, a, b, c, e: _argmin_algo_1d(x, y, z, a, b, c, e, z_stretch)
+  )(qx, qy, qz, p0x, p0y, p0z, edge_mask)
 
 
 def _signed_dist_block_algo_exact(
@@ -379,14 +522,14 @@ def _signed_dist_batched_algo_exact(
   num_pts = p0x.shape[1]
 
   def _argmin_batch(px, py, pz, em):
-    return jax.vmap(
-        lambda x, y, z, a, b, c, e: _argmin_algo_1d(
-            x, y, z, a, b, c, e, z_stretch
-        )
-    )(qx, qy, qz, px, py, pz, em)
+    return _argmin_algo_batched(qx, qy, qz, px, py, pz, em, z_stretch)
 
   b_idx = jnp.arange(batch_size)[:, jnp.newaxis]
-  if qx.shape[1] > 16 and num_pts > _ROAD_EDGE_WINDOW_SIZE:
+  use_window = num_pts > _ROAD_EDGE_WINDOW_SIZE and (
+      qx.shape[1] > 16
+      or (jax.default_backend() != 'cpu' and batch_size * num_pts >= 6_000_000)
+  )
+  if use_window:
     has_edge, pad_first, max_span = _edge_span_batched(edge_mask)
 
     def _run_win(width: int):

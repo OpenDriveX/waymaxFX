@@ -205,9 +205,8 @@ class InvertibleBicycleModel(DynamicsModel):
       new_x = x + chord * jnp.cos(mid_yaw)
       new_y = y + chord * jnp.sin(mid_yaw)
     else:
-      half_a_t2 = 0.5 * accel * (t**2)
-      new_x = x + vel_x * t + half_a_t2 * jnp.cos(yaw)
-      new_y = y + vel_y * t + half_a_t2 * jnp.sin(yaw)
+      new_x = x + vel_x * t + 0.5 * accel * jnp.cos(yaw) * (t**2)
+      new_y = y + vel_y * t + 0.5 * accel * jnp.sin(yaw) * (t**2)
 
     return datatypes.TrajectoryUpdate(
         x=new_x,

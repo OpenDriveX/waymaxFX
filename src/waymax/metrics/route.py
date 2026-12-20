@@ -30,6 +30,57 @@ from waymax.utils import geometry
 FULL_PROGRESS_VALUE = 1.0
 
 
+def _argmin_1way_reducer(a, b):
+  """Associative exact ``(min_val, argmin_idx)`` reducer matching min & argmin."""
+  d1, i1 = a
+  d2, i2 = b
+  n1 = jnp.isnan(d1)
+  n2 = jnp.isnan(d2)
+  take2 = jnp.where(
+      n1 | n2,
+      n2 & (~n1 | (i2 < i1)),
+      (d2 < d1) | ((d2 == d1) & (i2 < i1)),
+  )
+  return jnp.where(take2, d2, d1), jnp.where(take2, i2, i1)
+
+
+def _compute_sdc_paths_min_sq_and_idx(
+    sdc_x: jax.Array,
+    sdc_y: jax.Array,
+    sdc_paths: datatypes.Paths,
+) -> tuple[jax.Array, jax.Array | None]:
+  """Squared distance (and exact argmin point index in algo_exact) per SDC path."""
+  if _mode.is_math_exact():
+    num_paths = sdc_paths.num_paths
+    qx = jnp.broadcast_to(sdc_x[..., jnp.newaxis], sdc_x.shape + (num_paths,))
+    qy = jnp.broadcast_to(sdc_y[..., jnp.newaxis], sdc_y.shape + (num_paths,))
+    return (
+        geometry._polyline_min_sq_xy(
+            qx, qy, sdc_paths.x, sdc_paths.y, sdc_paths.valid, sdc_paths.ids
+        ),
+        None,
+    )
+  dx = sdc_paths.x - jnp.expand_dims(sdc_x, axis=(-1, -2))
+  dy = sdc_paths.y - jnp.expand_dims(sdc_y, axis=(-1, -2))
+  sq = jnp.where(sdc_paths.valid, dx * dx + dy * dy, jnp.inf)
+  if jax.default_backend() == 'cpu':
+    return jnp.min(sq, axis=-1), None
+  num_pts = sq.shape[-1]
+  if num_pts == 0:
+    return (
+        jnp.full(sq.shape[:-1], jnp.inf, dtype=sq.dtype),
+        jnp.zeros(sq.shape[:-1], dtype=jnp.int32),
+    )
+  idx_i = jnp.broadcast_to(jnp.arange(num_pts, dtype=jnp.int32), sq.shape)
+  min_sq, argmin_idx = jax.lax.reduce(
+      (sq, idx_i),
+      (jnp.asarray(jnp.inf, dtype=sq.dtype), jnp.int32(jnp.iinfo(jnp.int32).max)),
+      _argmin_1way_reducer,
+      dimensions=(sq.ndim - 1,),
+  )
+  return min_sq, argmin_idx
+
+
 def _compute_sdc_paths_min_sq(
     sdc_x: jax.Array,
     sdc_y: jax.Array,
@@ -79,9 +130,16 @@ class ProgressionMetric(abstract_metric.AbstractMetric):
     sdc_y = datatypes.select_by_onehot(cur_y, is_sdc, keepdims=False)
     sdc_valid = datatypes.select_by_onehot(cur_valid, is_sdc, keepdims=False)
 
-    min_sq_per_path = _compute_sdc_paths_min_sq(sdc_x, sdc_y, sdc_paths)
+    min_sq_per_path, curr_pidx_per_path = _compute_sdc_paths_min_sq_and_idx(
+        sdc_x, sdc_y, sdc_paths
+    )
     return self._compute_from_min_sq(
-        simulator_state, sdc_x, sdc_y, sdc_valid, min_sq_per_path
+        simulator_state,
+        sdc_x,
+        sdc_y,
+        sdc_valid,
+        min_sq_per_path,
+        curr_pidx_per_path=curr_pidx_per_path,
     )
 
   def _compute_from_min_sq(
@@ -93,6 +151,7 @@ class ProgressionMetric(abstract_metric.AbstractMetric):
       min_sq_per_path: jax.Array,
       sdc_start_end_xy: tuple[jax.Array, jax.Array, jax.Array, jax.Array]
       | None = None,
+      curr_pidx_per_path: jax.Array | None = None,
   ) -> abstract_metric.MetricResult:
     sdc_paths = simulator_state.sdc_paths
     if sdc_paths is None:
@@ -169,7 +228,15 @@ class ProgressionMetric(abstract_metric.AbstractMetric):
 
       start_dist = get_arclength_for_pts(sdc_x_start, sdc_y_start)
       end_dist = get_arclength_for_pts(sdc_x_end, sdc_y_end)
-      curr_dist = get_arclength_for_pts(sdc_x, sdc_y)
+      if curr_pidx_per_path is not None:
+        curr_pidx = jnp.take_along_axis(
+            curr_pidx_per_path, indices=idx[..., 0], axis=-1
+        )
+        curr_dist = jnp.take_along_axis(ref_arc, indices=curr_pidx, axis=-1)[
+            ..., 0
+        ]
+      else:
+        curr_dist = get_arclength_for_pts(sdc_x, sdc_y)
 
     valid = jnp.isfinite(min_sq_path)
     denom = end_dist - start_dist

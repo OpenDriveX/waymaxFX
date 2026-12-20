@@ -192,6 +192,27 @@ def get_data_generator[T](
       scenario_host_bytes=scenario_host_bytes,
       use_cache=True,
   )
+  # When streaming large pinned host slabs to a discrete CUDA GPU, bound the
+  # host-side decoded queue so total in-flight slab triples stay within the
+  # pinned memory budget (avoiding repeated cudaHostRegister cold-pin storms
+  # and unpinned >40 MiB fallbacks at large batch sizes like B=256/512 while
+  # keeping full double/triple-buffered CPU-decode / PCIe-DMA overlap).
+  effective_dataset_prefetch = resolved_prefetch
+  if (
+      postprocess_fn is not None
+      and getattr(postprocess_fn, '_direct_assembler', False)
+      and not config.distributed
+      and batch_dims
+      and _pinned_host.is_cuda_gpu_active(jax.devices())
+  ):
+    est_batch_bytes = math.prod(batch_dims) * scenario_host_bytes
+    pin_budget = _pinned_host._compute_budget_bytes()
+    if pin_budget > 0 and est_batch_bytes > 64 * 1024 * 1024:
+      max_triples = max(2, int(pin_budget // est_batch_bytes))
+      # 1 triple in H2D + 1 decoding in producer -> queue holds at most max_triples - 2
+      effective_dataset_prefetch = max(
+          1, min(resolved_prefetch, max_triples - 2, 2)
+      )
 
   dataset = tf_examples_dataset(
       path=config.path,
@@ -207,7 +228,7 @@ def get_data_generator[T](
       tf_data_service_address=config.tf_data_service_address,
       batch_by_scenario=config.batch_by_scenario,
       num_workers=eff_num_workers,
-      prefetch_size=resolved_prefetch,
+      prefetch_size=effective_dataset_prefetch,
   )
 
   if postprocess_fn is None:

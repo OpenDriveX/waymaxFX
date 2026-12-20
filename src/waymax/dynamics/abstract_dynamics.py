@@ -179,11 +179,15 @@ def apply_trajectory_update_to_state(
       inputs=sim_trajectory, start_index=timestep, slice_size=1, axis=-1
   )
   # For is_controlled objects that do not have valid trajectory_update, fall
-  # back to trajectory with same velocity.
-  fallback_trajectory = current_traj.replace(
-      x=current_traj.x + current_traj.vel_x * datatypes.TIME_INTERVAL,
-      y=current_traj.y + current_traj.vel_y * datatypes.TIME_INTERVAL,
-      yaw=jnp.arctan2(current_traj.vel_y, current_traj.vel_x),
+  # back to trajectory with same velocity (only build when use_fallback=True).
+  fallback_trajectory = (
+      current_traj.replace(
+          x=current_traj.x + current_traj.vel_x * datatypes.TIME_INTERVAL,
+          y=current_traj.y + current_traj.vel_y * datatypes.TIME_INTERVAL,
+          yaw=jnp.arctan2(current_traj.vel_y, current_traj.vel_x),
+      )
+      if use_fallback
+      else None
   )
   # For non-controlled objects.
   default_next_traj = datatypes.dynamic_slice(

@@ -272,40 +272,49 @@ class ExamplesDataset:
       return batch
 
     try:
+      single_file_reuse = len(self._files) == 1 and self._repeat != 1
+      cached_single: tuple[mmap.mmap, memoryview, int] | None = None
       epoch = 0
       while self._repeat is None or epoch < self._repeat:
         for path in self._files:
           if stop_event is not None and stop_event.is_set():
             return
           mm: mmap.mmap | None = None
+          mv_file: memoryview | None = None
           fsize = 0
-          with open(path, 'rb') as f:
-            try:
-              fsize = os.fstat(f.fileno()).st_size
-              if fsize > 0:
-                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-                if hasattr(mm, 'madvise') and hasattr(mmap, 'MADV_SEQUENTIAL'):
-                  try:
-                    mm.madvise(mmap.MADV_SEQUENTIAL)
-                  except (OSError, ValueError):
-                    pass
-            except (OSError, ValueError):
-              mm = None
-          if (
-              fsize == 0
-              and mm is None
-              and os.path.isfile(path)
-              and os.path.getsize(path) == 0
-          ):
-            continue
-          if mm is None:
-            for raw in iter_tfrecord_bytes([path]):
-              rec_buf.append(raw)
-              if len(rec_buf) == bs:
-                yield _emit_batch(is_full=True)
-            continue
-          mv_file = memoryview(mm)
-          cur_res = (mm, mv_file)
+          if single_file_reuse and cached_single is not None:
+            mm, mv_file, fsize = cached_single
+          else:
+            with open(path, 'rb') as f:
+              try:
+                fsize = os.fstat(f.fileno()).st_size
+                if fsize > 0:
+                  mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+                  if hasattr(mm, 'madvise') and hasattr(mmap, 'MADV_SEQUENTIAL'):
+                    try:
+                      mm.madvise(mmap.MADV_SEQUENTIAL)
+                    except (OSError, ValueError):
+                      pass
+              except (OSError, ValueError):
+                mm = None
+            if (
+                fsize == 0
+                and mm is None
+                and os.path.isfile(path)
+                and os.path.getsize(path) == 0
+            ):
+              continue
+            if mm is None:
+              for raw in iter_tfrecord_bytes([path]):
+                rec_buf.append(raw)
+                if len(rec_buf) == bs:
+                  yield _emit_batch(is_full=True)
+              continue
+            mv_file = memoryview(mm)
+            cur_res = (mm, mv_file)
+            if single_file_reuse:
+              cached_single = (mm, mv_file, fsize)
+          assert mv_file is not None
           pos = 0
           while pos < fsize:
             if stop_event is not None and stop_event.is_set():
@@ -322,12 +331,14 @@ class ExamplesDataset:
             pos = end_pos
             if len(rec_buf) == bs:
               yield _emit_batch(is_full=True)
-          done_res = cur_res
-          cur_res = None
-          if not rec_mvs:
-            _close_res(done_res)
-          else:
-            finished_mmaps.append(done_res)
+          if not single_file_reuse:
+            done_res = cur_res
+            cur_res = None
+            if done_res is not None:
+              if not rec_mvs:
+                _close_res(done_res)
+              else:
+                finished_mmaps.append(done_res)
         epoch += 1
 
       if rec_buf and not self._drop_remainder:

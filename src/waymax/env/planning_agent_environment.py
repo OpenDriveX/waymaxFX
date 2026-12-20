@@ -25,6 +25,7 @@ from waymax import datatypes, metrics, rewards
 from waymax import dynamics as _dynamics
 from waymax import mode as _mode
 from waymax.agents import actor_core
+from waymax.dynamics import abstract_dynamics as _abstract_dynamics
 from waymax.env import abstract_environment
 from waymax.env import typedefs as types
 from waymax.env.planning_agent_types import (
@@ -208,19 +209,28 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
     # Lazily cached single scan of sdc_paths shared across active default route
     # metrics (sdc_wrongway, sdc_progression, sdc_off_route).
     sdc_paths_min_sq: jax.Array | None = None
+    sdc_paths_curr_pidx: jax.Array | None = None
+    need_curr_pidx = 'sdc_progression' in metrics_to_run
 
-    def _get_sdc_paths_min_sq() -> jax.Array:
-      nonlocal sdc_paths_min_sq
+    def _get_sdc_paths_min_sq() -> tuple[jax.Array, jax.Array | None]:
+      nonlocal sdc_paths_min_sq, sdc_paths_curr_pidx
       if sdc_paths_min_sq is None:
         if state.sdc_paths is None:
           raise ValueError(
               'SimulatorState.sdc_paths required to compute route metrics.'
           )
         sdc_x, sdc_y, _ = _get_sdc_cur_xy_valid()
-        sdc_paths_min_sq = _route_metrics._compute_sdc_paths_min_sq(
-            sdc_x, sdc_y, state.sdc_paths
-        )
-      return sdc_paths_min_sq
+        if need_curr_pidx:
+          sdc_paths_min_sq, sdc_paths_curr_pidx = (
+              _route_metrics._compute_sdc_paths_min_sq_and_idx(
+                  sdc_x, sdc_y, state.sdc_paths
+              )
+          )
+        else:
+          sdc_paths_min_sq = _route_metrics._compute_sdc_paths_min_sq(
+              sdc_x, sdc_y, state.sdc_paths
+          )
+      return sdc_paths_min_sq, sdc_paths_curr_pidx
 
     for metric_name in metrics_to_run:
       if metric_name == 'offroad':
@@ -248,7 +258,7 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
           )
           dx = sdc_x - log_x[..., 0]
           dy = sdc_y - log_y[..., 0]
-          val = jnp.sqrt(dx * dx + dy * dy)
+          val = jnp.linalg.vector_norm(jnp.stack((dx, dy), axis=-1), axis=-1)
           metric_dict['log_divergence'] = (
               metrics.MetricResult.create_and_validate(val, sdc_v & log_v[..., 0])
           )
@@ -278,9 +288,8 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
       elif metric_name == 'sdc_wrongway':
         m_obj = _metric_factory._METRICS_REGISTRY.get('sdc_wrongway')
         if isinstance(m_obj, _roadgraph_metrics.WrongWayMetric):
-          metric_dict['sdc_wrongway'] = m_obj._compute_from_min_sq(
-              _get_sdc_paths_min_sq()
-          )
+          min_sq, _ = _get_sdc_paths_min_sq()
+          metric_dict['sdc_wrongway'] = m_obj._compute_from_min_sq(min_sq)
           continue
       elif metric_name == 'sdc_progression':
         m_obj = _metric_factory._METRICS_REGISTRY.get('sdc_progression')
@@ -289,26 +298,29 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
           log_t = state.log_trajectory
           log_x_row = _gather_sdc_traj_field(log_t.x)
           log_y_row = _gather_sdc_traj_field(log_t.y)
+          min_sq, curr_pidx = _get_sdc_paths_min_sq()
           metric_dict['sdc_progression'] = m_obj._compute_from_min_sq(
               state,
               sdc_x,
               sdc_y,
               sdc_v,
-              _get_sdc_paths_min_sq(),
+              min_sq,
               sdc_start_end_xy=(
                   log_x_row[..., 0],
                   log_y_row[..., 0],
                   log_x_row[..., -1],
                   log_y_row[..., -1],
               ),
+              curr_pidx_per_path=curr_pidx,
           )
           continue
       elif metric_name == 'sdc_off_route':
         m_obj = _metric_factory._METRICS_REGISTRY.get('sdc_off_route')
         if isinstance(m_obj, _route_metrics.OffRouteMetric):
           _, _, sdc_v = _get_sdc_cur_xy_valid()
+          min_sq, _ = _get_sdc_paths_min_sq()
           metric_dict['sdc_off_route'] = m_obj._compute_from_min_sq(
-              state.sdc_paths, sdc_v, _get_sdc_paths_min_sq()
+              state.sdc_paths, sdc_v, min_sq
           )
           continue
       remaining_names.append(metric_name)
@@ -465,9 +477,9 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
     planning_agent_controlled = state.object_metadata.is_sdc
 
     # Fast path when no reactive sim agents are present:
-    # skip O(N^2) _initialized_overlap and compute built-in pointwise dynamics
-    # only on the single SDC when at most one SDC is active (falling back to
-    # full-object compute_update for multi-SDC masks or custom DynamicsModel).
+    # skip O(N^2) _initialized_overlap and apply the planning agent dynamics
+    # directly into apply_trajectory_update_to_state (avoiding a redundant
+    # StateDynamics round-trip and eliminating GPU jax.lax.cond sync overhead).
     if not self._sim_agent_actors:
       cur_traj = state.current_sim_trajectory
       wrapped_dyn = self._planning_agent_dynamics.wrapped_dynamics
@@ -483,40 +495,26 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
           )
           and 'compute_update' not in wrapped_dyn.__dict__
       )
-
-      def _full_update() -> datatypes.Action:
-        return self._planning_agent_dynamics.compute_update(
-            action, cur_traj
-        ).as_action()
-
       if is_builtin_pointwise:
-
-        def _sdc_only_update() -> datatypes.Action:
-          sdc_cur_traj = datatypes.select_by_onehot(
-              cur_traj, planning_agent_controlled, keepdims=True
-          )
-          sdc_action = datatypes.Action(
-              data=action.data[..., jnp.newaxis, :],
-              valid=action.valid[..., jnp.newaxis, :],
-          )
-          sdc_update = wrapped_dyn.compute_update(sdc_action, sdc_cur_traj)
-          bcast_shape = cur_traj.shape
-          return jax.tree.map(
-              lambda x: jnp.broadcast_to(x, bcast_shape), sdc_update
-          ).as_action()
-
-        single_sdc = jnp.all(
-            jnp.sum(planning_agent_controlled, axis=-1) <= 1
+        tiled_action = datatypes.Action(
+            data=jnp.broadcast_to(
+                action.data[..., jnp.newaxis, :],
+                cur_traj.shape[:-1] + (action.data.shape[-1],),
+            ),
+            valid=jnp.broadcast_to(
+                action.valid[..., jnp.newaxis, :],
+                cur_traj.shape[:-1] + (action.valid.shape[-1],),
+            ),
         )
-        planning_agent_action = jax.lax.cond(
-            single_sdc, _sdc_only_update, _full_update
-        )
+        traj_update = wrapped_dyn.compute_update(tiled_action, cur_traj)
       else:
-        planning_agent_action = _full_update()
-
-      new_traj = self._state_dynamics.forward(  # pytype: disable=wrong-arg-types
-          action=planning_agent_action,
-          trajectory=state.sim_trajectory,
+        traj_update = self._planning_agent_dynamics.compute_update(
+            action, cur_traj
+        )
+      traj_update.validate()
+      new_traj = _abstract_dynamics.apply_trajectory_update_to_state(
+          trajectory_update=traj_update,
+          sim_trajectory=state.sim_trajectory,
           reference_trajectory=state.log_trajectory,
           is_controlled=planning_agent_controlled,
           timestep=state.timestep,
