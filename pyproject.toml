@@ -58,7 +58,7 @@ where = ["src"]
 include = ["waymax*"]
 
 [tool.setuptools.package-data]
-waymax = ["dataloader/testdata/*"]
+waymax = ["py.typed", "dataloader/testdata/*"]
 
 [tool.pytest.ini_options]
 python_files = ["*_test.py", "test_*.py"]

@@ -15,8 +15,8 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Check lockfile and ruff lint
         run: |
           uv lock --check
@@ -29,8 +29,8 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
       - name: Build sdist and C99 accelerator wheel
@@ -53,3 +53,39 @@ jobs:
         run: |
           cd /tmp
           "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}/tests/"
+  test-cross-platform:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - name: Build and install C99 accelerator wheel
+        shell: bash
+        run: |
+          uv build --wheel --out-dir dist
+          uv venv --clear .venv --python 3.13
+          PY=".venv/bin/python"
+          [ -f ".venv/Scripts/python.exe" ] && PY=".venv/Scripts/python.exe"
+          uv pip install --python "$PY" dist/waymaxfx-*.whl pytest
+      - name: Verify C99 extension, py.typed, and lightweight cross-platform tests
+        shell: bash
+        env:
+          JAX_PLATFORMS: cpu
+          MPLBACKEND: Agg
+        run: |
+          PY="${GITHUB_WORKSPACE}/.venv/bin/python"
+          [ -f "${GITHUB_WORKSPACE}/.venv/Scripts/python.exe" ] && PY="${GITHUB_WORKSPACE}/.venv/Scripts/python.exe"
+          "$PY" -c "
+          import pathlib, waymax
+          from waymax.dataloader import _proto_wire_c
+          assert (pathlib.Path(waymax.__file__).parent / 'py.typed').is_file()
+          assert waymax.get_precision_mode() == 'algo_exact'
+          print('waymaxFX C99 extension OK:', _proto_wire_c.__file__)
+          "
+          "$PY" -m pytest -q             "${GITHUB_WORKSPACE}/tests/dataloader/womd_dataloader_test.py"             "${GITHUB_WORKSPACE}/tests/test_dual_mode.py"             "${GITHUB_WORKSPACE}/tests/hardware_test.py"
