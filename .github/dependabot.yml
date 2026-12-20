@@ -2,6 +2,9 @@ version: 2
 updates:
   - package-ecosystem: "uv"
     directory: "/"
+    commit-message:
+      prefix: "build"
+      include: "scope"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -22,6 +25,9 @@ updates:
 
   - package-ecosystem: "github-actions"
     directory: "/"
+    commit-message:
+      prefix: "ci"
+      include: "scope"
     schedule:
       interval: "weekly"
       day: "monday"
