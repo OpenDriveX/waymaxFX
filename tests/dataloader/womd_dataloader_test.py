@@ -971,7 +971,10 @@ class WomdDataloaderTest(test_utils.TestCase):
       ph.clear_pinned_slab_pool()
       ph._PINNING_DISABLED = False
       ph._SHUTTING_DOWN = False
-      with mock.patch.object(ph, '_load_cudart', return_value=_FakeCudart()):
+      with (
+          mock.patch.object(ph, '_load_cudart', return_value=_FakeCudart()),
+          mock.patch('resource.getrlimit', return_value=(-1, -1)),
+      ):
         holder = None
         for _ in range(10):
           slabs = ph.acquire_pinned_slabs((1024, 512, 256), dts)
@@ -1100,6 +1103,7 @@ class WomdDataloaderTest(test_utils.TestCase):
       )
       with (
           mock.patch('builtins.open', return_value=io.StringIO(large_meminfo)),
+          mock.patch('resource.getrlimit', return_value=(-1, -1)),
           mock.patch.object(
               hardware,
               '_detect_cgroup_limits',
@@ -1109,6 +1113,7 @@ class WomdDataloaderTest(test_utils.TestCase):
         self.assertEqual(ph._compute_budget_bytes(), 0)
       with (
           mock.patch('builtins.open', return_value=io.StringIO(large_meminfo)),
+          mock.patch('resource.getrlimit', return_value=(-1, -1)),
           mock.patch.object(
               hardware,
               '_detect_cgroup_limits',
@@ -1141,7 +1146,10 @@ class WomdDataloaderTest(test_utils.TestCase):
       ph.clear_pinned_slab_pool()
       ph._PINNING_DISABLED = False
       ph._SHUTTING_DOWN = False
-      with mock.patch.object(ph, '_load_cudart', return_value=_FakeCudart()):
+      with (
+          mock.patch.object(ph, '_load_cudart', return_value=_FakeCudart()),
+          mock.patch('resource.getrlimit', return_value=(-1, -1)),
+      ):
         # B2a: np.empty raising MemoryError rolls back _LIVE_BYTES strictly to 0.
         with (
             mock.patch.object(ph.np, 'empty', side_effect=MemoryError('oom')),
