@@ -413,7 +413,7 @@ ffi::Error OffroadAlgoImpl(
   const int32_t Q = static_cast<int32_t>(q_dims.back());
   const int32_t P = static_cast<int32_t>(p_dims.back());
   const int32_t B = (Q > 0) ? static_cast<int32_t>(qx.element_count() / Q) : 0;
-  if (B == 0 || Q == 0) return ffi::Error::Success();
+  if (B == 0 || Q == 0 || P <= 0) return ffi::Error::Success();
   if (Q == 4) {
     offroad_algo_q4_kernel<<<B, 256, 0, stream>>>(
         qx.typed_data(), qy.typed_data(), qz.typed_data(),
@@ -634,7 +634,7 @@ __global__ void metrics_all7_sdc_algo_kernel(
     float* __restrict__ out_offroute_v, uint8_t* __restrict__ out_offroute_m,
     int32_t B, int32_t N, int32_t T, int32_t P, int32_t M_paths, int32_t L_pts,
     int32_t ts_is_scalar,
-    float kim_dt, float kim_max_acc, float kim_max_steer) {
+    float kim_dt, float kim_max_acc, float kim_max_steer, int32_t init_steps) {
   const int32_t b = blockIdx.x;
   if (b >= B) return;
   const int32_t tid = threadIdx.x;  // 256 threads
@@ -665,30 +665,31 @@ __global__ void metrics_all7_sdc_algo_kernel(
     for (int32_t i = 0; i < N; ++i) {
       if (!is_sdc[b_off + i]) continue;
       const int64_t off = (b_off + i) * T;
-      cx += sim_x[off + t_cur];
-      cy += sim_y[off + t_cur];
-      cz += sim_z[off + t_cur];
-      l += sim_l[off + t_cur];
-      w += sim_w[off + t_cur];
-      yaw += sim_yaw[off + t_cur];
-      vx += sim_vx[off + t_cur];
-      vy += sim_vy[off + t_cur];
-      sv |= sim_v[off + t_cur];
-      lx_cur += log_x[off + t_cur];
-      ly_cur += log_y[off + t_cur];
-      lv |= log_v[off + t_cur];
-      lx0 += log_x[off + 0];
-      ly0 += log_y[off + 0];
-      lx_end += log_x[off + (T - 1)];
-      ly_end += log_y[off + (T - 1)];
-      vx0 += sim_vx[off + t0];
-      vy0 += sim_vy[off + t0];
-      vx1 += sim_vx[off + t1];
-      vy1 += sim_vy[off + t1];
-      y0_raw += sim_yaw[off + t0];
-      y1_raw += sim_yaw[off + t1];
-      kv0 |= sim_v[off + t0];
-      kv1 |= sim_v[off + t1];
+      cx = sim_x[off + t_cur];
+      cy = sim_y[off + t_cur];
+      cz = sim_z[off + t_cur];
+      l = sim_l[off + t_cur];
+      w = sim_w[off + t_cur];
+      yaw = sim_yaw[off + t_cur];
+      vx = sim_vx[off + t_cur];
+      vy = sim_vy[off + t_cur];
+      sv = sim_v[off + t_cur];
+      lx_cur = log_x[off + t_cur];
+      ly_cur = log_y[off + t_cur];
+      lv = log_v[off + t_cur];
+      lx0 = log_x[off + 0];
+      ly0 = log_y[off + 0];
+      lx_end = log_x[off + (T - 1)];
+      ly_end = log_y[off + (T - 1)];
+      vx0 = sim_vx[off + t0];
+      vy0 = sim_vy[off + t0];
+      vx1 = sim_vx[off + t1];
+      vy1 = sim_vy[off + t1];
+      y0_raw = sim_yaw[off + t0];
+      y1_raw = sim_yaw[off + t1];
+      kv0 = sim_v[off + t0];
+      kv1 = sim_v[off + t1];
+      break;
     }
 
     s_sdc[0] = cx; s_sdc[1] = cy; s_sdc[2] = cz;
@@ -734,8 +735,13 @@ __global__ void metrics_all7_sdc_algo_kernel(
     float s_eff = kv ? steer : 0.0f;
     bool infeas = (fabsf(a_eff) > kim_max_acc + kKimEpsilon) ||
                   (fabsf(s_eff) > kim_max_steer + kKimEpsilon);
-    out_kim_v[b] = infeas ? 1.0f : 0.0f;
-    out_kim_m[b] = kv;
+    if (t_raw <= init_steps - 1) {
+      out_kim_v[b] = 0.0f;
+      out_kim_m[b] = 0;
+    } else {
+      out_kim_v[b] = infeas ? 1.0f : 0.0f;
+      out_kim_m[b] = kv;
+    }
   }
   __syncthreads();
 
@@ -1040,7 +1046,7 @@ ffi::Error MetricsAll7SdcAlgoImpl(
     ffi::ResultBuffer<ffi::F32> out_ww_v, ffi::ResultBuffer<ffi::PRED> out_ww_m,
     ffi::ResultBuffer<ffi::F32> out_prog_v, ffi::ResultBuffer<ffi::PRED> out_prog_m,
     ffi::ResultBuffer<ffi::F32> out_offroute_v, ffi::ResultBuffer<ffi::PRED> out_offroute_m,
-    float kim_dt, float kim_max_acc, float kim_max_steer) {
+    float kim_dt, float kim_max_acc, float kim_max_steer, int32_t init_steps) {
   auto sd = sim_x.dimensions();
   const int32_t T = static_cast<int32_t>(sd[sd.size() - 1]);
   const int32_t N = static_cast<int32_t>(sd[sd.size() - 2]);
@@ -1050,7 +1056,9 @@ ffi::Error MetricsAll7SdcAlgoImpl(
   const int32_t L_pts = static_cast<int32_t>(spd[spd.size() - 1]);
   const int32_t M_paths = static_cast<int32_t>(spd[spd.size() - 2]);
   const int32_t ts_is_scalar = (timestep.element_count() == 1) ? 1 : 0;
-  if (B == 0) return ffi::Error::Success();
+  if (B == 0 || N == 0 || T == 0 || P == 0 || M_paths == 0 || L_pts == 0) {
+    return ffi::Error::Success();
+  }
   metrics_all7_sdc_algo_kernel<<<B, 256, 0, stream>>>(
       sim_x.typed_data(), sim_y.typed_data(), sim_z.typed_data(),
       sim_vx.typed_data(), sim_vy.typed_data(), sim_yaw.typed_data(),
@@ -1074,7 +1082,7 @@ ffi::Error MetricsAll7SdcAlgoImpl(
       out_ww_v->typed_data(), reinterpret_cast<uint8_t*>(out_ww_m->typed_data()),
       out_prog_v->typed_data(), reinterpret_cast<uint8_t*>(out_prog_m->typed_data()),
       out_offroute_v->typed_data(), reinterpret_cast<uint8_t*>(out_offroute_m->typed_data()),
-      B, N, T, P, M_paths, L_pts, ts_is_scalar, kim_dt, kim_max_acc, kim_max_steer);
+      B, N, T, P, M_paths, L_pts, ts_is_scalar, kim_dt, kim_max_acc, kim_max_steer, init_steps);
   return ffi::Error::Success();
 }
 
@@ -1276,8 +1284,9 @@ __global__ void idm_lead_kernel(
         const int32_t k_max = (k_lim <= num_pts) ? k_lim : num_pts;
         int32_t kf = inf_k;
         for (int32_t k = 0; k <= k_max; ++k) {
-          float xk = (k == 0) ? xa : (ca * (static_cast<float>(k) * inv_n) + xa);
-          float yk = (k == 0) ? ya : (sa * (static_cast<float>(k) * inv_n) + ya);
+          float sk_k = (k == num_pts) ? lookahead_dist : (static_cast<float>(k) * inv_n);
+          float xk = (k == 0) ? xa : (ca * sk_k + xa);
+          float yk = (k == 0) ? ya : (sa * sk_k + ya);
           float dx = xb - xk, dy = yb - yk;
           if ((fabsf(dx * ca + dy * sa) < ra1) &
               (fabsf(-dx * sa + dy * ca) < ra2) &
@@ -1305,7 +1314,7 @@ __global__ void idm_lead_kernel(
     float lead_dist = -1.0f;
     if (k_min_dist < inf_k) {
       int32_t ks = k_min_dist <= num_pts ? k_min_dist : num_pts;
-      float sk = static_cast<float>(ks) * inv_n;
+      float sk = (ks == num_pts) ? lookahead_dist : (static_cast<float>(ks) * inv_n);
       float fx = (ks == 0) ? sx[i] : (sc[i] * sk + sx[i]);
       float fy = (ks == 0) ? sy[i] : (ss[i] * sk + sy[i]);
       float dx = sx[i] - fx, dy = sy[i] - fy;
@@ -1584,7 +1593,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::PRED>>()
         .Attr<float>("kim_dt")
         .Attr<float>("kim_max_acc")
-        .Attr<float>("kim_max_steer"));
+        .Attr<float>("kim_max_steer")
+        .Attr<int32_t>("init_steps"));
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     WaymaxScatterStepInplaceFfi, ScatterStepInplaceImpl,

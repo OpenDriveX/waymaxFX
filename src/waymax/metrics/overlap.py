@@ -97,8 +97,23 @@ class OverlapMetric(abstract_metric.AbstractMetric):
     valid = current_traj.valid[..., 0:1]  # Shape: (..., num_objects, 1)
     if (
         current_traj.num_objects <= 256
-        and current_traj.x.dtype == jnp.float32
-        and _ck.can_use_cuda_ffi(current_traj.x, current_traj.yaw)
+        and all(
+            a.dtype == jnp.float32
+            for a in (
+                current_traj.x,
+                current_traj.y,
+                current_traj.length,
+                current_traj.width,
+                current_traj.yaw,
+            )
+        )
+        and _ck.can_use_cuda_ffi(
+            current_traj.x,
+            current_traj.y,
+            current_traj.length,
+            current_traj.width,
+            current_traj.yaw,
+        )
     ):
       any_ov = _ck.overlap_any_all_cuda(
           current_traj.x[..., 0],

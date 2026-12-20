@@ -227,6 +227,7 @@ def metrics_all7_sdc_algo_cuda(
     kim_dt: float = 0.1,
     kim_max_acc: float = 10.4,
     kim_max_steer: float = 0.3,
+    init_steps: int = 1,
 ) -> tuple[jax.Array, ...]:
   """Fused single-kernel evaluation of all 7 standard SDC metrics (algo_exact)."""
   is_available()
@@ -273,6 +274,7 @@ def metrics_all7_sdc_algo_cuda(
       kim_dt=np.float32(kim_dt),
       kim_max_acc=np.float32(kim_max_acc),
       kim_max_steer=np.float32(kim_max_steer),
+      init_steps=np.int32(init_steps),
   )
 
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 import jax
 from jax import numpy as jnp
 
+from waymax import _cuda_kernels as _ck
 from waymax import datatypes
 from waymax import mode as _mode
 from waymax.metrics import abstract_metric
@@ -63,7 +64,9 @@ def _compute_sdc_paths_min_sq_and_idx(
   dx = sdc_paths.x - jnp.expand_dims(sdc_x, axis=(-1, -2))
   dy = sdc_paths.y - jnp.expand_dims(sdc_y, axis=(-1, -2))
   sq = jnp.where(sdc_paths.valid, dx * dx + dy * dy, jnp.inf)
-  if jax.default_backend() == 'cpu':
+  if jax.default_backend() == 'cpu' or _ck._has_ad_tracer(
+      (sdc_x, sdc_y, sdc_paths.x, sdc_paths.y)
+  ):
     return jnp.min(sq, axis=-1), None
   num_pts = sq.shape[-1]
   if num_pts == 0:

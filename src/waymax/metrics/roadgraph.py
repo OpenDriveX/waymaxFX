@@ -265,9 +265,14 @@ def _is_offroad_from_fields(
     rg_valid = roadgraph_points.valid.reshape(batch_size, num_pts)
     if (
         not _mode.is_math_exact()
-        and p0x.dtype == jnp.float32
-        and qx.dtype == jnp.float32
-        and _ck.can_use_cuda_ffi(qx, p0x)
+        and num_pts > 0
+        and ids.dtype == jnp.int32
+        and rg_types.dtype == jnp.int32
+        and all(
+            a.dtype == jnp.float32
+            for a in (qx, qy, qz, p0x, p0y, p0z, dir_x, dir_y)
+        )
+        and _ck.can_use_cuda_ffi(qx, qy, qz, p0x, p0y, p0z, dir_x, dir_y)
     ):
       distances = _ck.offroad_algo_cuda(
           qx, qy, qz, p0x, p0y, p0z, dir_x, dir_y, ids, rg_types, rg_valid, 2.0
@@ -349,9 +354,14 @@ def is_offroad(
     rg_valid = roadgraph_points.valid.reshape(batch_size, num_pts)
     if (
         not _mode.is_math_exact()
-        and p0x.dtype == jnp.float32
-        and qx.dtype == jnp.float32
-        and _ck.can_use_cuda_ffi(qx, p0x)
+        and num_pts > 0
+        and ids.dtype == jnp.int32
+        and rg_types.dtype == jnp.int32
+        and all(
+            a.dtype == jnp.float32
+            for a in (qx, qy, qz, p0x, p0y, p0z, dir_x, dir_y)
+        )
+        and _ck.can_use_cuda_ffi(qx, qy, qz, p0x, p0y, p0z, dir_x, dir_y)
     ):
       distances = _ck.offroad_algo_cuda(
           qx, qy, qz, p0x, p0y, p0z, dir_x, dir_y, ids, rg_types, rg_valid, 2.0
@@ -406,7 +416,11 @@ def _argmin_algo_1d(
     edge_mask: jax.Array,
     z_stretch: float,
 ) -> jax.Array:
-  if qx.shape[0] == 4 and jax.default_backend() != 'cpu':
+  if (
+      qx.shape[0] == 4
+      and jax.default_backend() != 'cpu'
+      and not _ck._has_ad_tracer((qx, qy, qz, p0x, p0y, p0z))
+  ):
     idx_i = jnp.arange(p0x.shape[0], dtype=jnp.int32)
     ops = []
     for c in range(4):
@@ -443,7 +457,11 @@ def _argmin_algo_batched(
     z_stretch: float,
 ) -> jax.Array:
   """Batched exact upstream argmin with single-pass 4-corner fusion on GPU/TPU."""
-  if qx.shape[1] == 4 and jax.default_backend() != 'cpu':
+  if (
+      qx.shape[1] == 4
+      and jax.default_backend() != 'cpu'
+      and not _ck._has_ad_tracer((qx, qy, qz, p0x, p0y, p0z))
+  ):
     idx_i = jnp.broadcast_to(
         jnp.arange(p0x.shape[1], dtype=jnp.int32)[jnp.newaxis, :], p0x.shape
     )
@@ -826,7 +844,9 @@ def _argmin_math_1d(
   # Single-pass 4-corner fused segment reduction for SDC-style 4-corner queries:
   # evaluates segment geometry (sx, sy, sz, cand_valid, inv_len_sq) ONCE per
   # roadgraph segment instead of 4x, cutting math_exact compute and temp VRAM.
-  if qx.shape[0] == 4:
+  if qx.shape[0] == 4 and not _ck._has_ad_tracer(
+      (qx, qy, qz, p0x, p0y, p0z_raw)
+  ):
     idx_i = jnp.arange(p0x_a.shape[0], dtype=jnp.int32)
     ops = []
     for c in range(4):
@@ -1185,7 +1205,7 @@ def _argmin_math_batched(
   # Single-pass 4-corner fused segment reduction for SDC-style 4-corner queries:
   # evaluates segment geometry ONCE per segment across all 4 corners (2.3x faster
   # and ~30% less XLA temp VRAM on RTX 4090 with 100% bit-exact argmin parity).
-  if num_q == 4:
+  if num_q == 4 and not _ck._has_ad_tracer((qx, qy, qz, p0x, p0y, p0z_raw)):
     idx_i = jnp.broadcast_to(
         jnp.arange(p0x_a.shape[1], dtype=jnp.int32)[jnp.newaxis, :],
         p0x_a.shape,
@@ -1265,9 +1285,13 @@ def _signed_dist_batched_math_exact(
       rg_types is not None
       and rg_valid is not None
       and num_pts > 1
-      and p0x.dtype == jnp.float32
-      and qx.dtype == jnp.float32
-      and _ck.can_use_cuda_ffi(qx, p0x)
+      and ids.dtype == jnp.int32
+      and rg_types.dtype == jnp.int32
+      and all(
+          a.dtype == jnp.float32
+          for a in (qx, qy, qz, p0x, p0y, p0z_raw, dir_x, dir_y)
+      )
+      and _ck.can_use_cuda_ffi(qx, qy, qz, p0x, p0y, p0z_raw, dir_x, dir_y)
   ):
     best_idx = _ck.argmin_math_cuda(
         qx, qy, qz, p0x, p0y, p0z_raw, ids, rg_types, rg_valid, z_stretch
@@ -1546,9 +1570,14 @@ def compute_signed_distance_to_nearest_road_edge_point(
 
   if (
       not _mode.is_math_exact()
-      and p0x.dtype == jnp.float32
-      and flat_q.dtype == jnp.float32
-      and _ck.can_use_cuda_ffi(flat_q, p0x)
+      and p0x.shape[-1] > 0
+      and ids.dtype == jnp.int32
+      and roadgraph_points.types.dtype == jnp.int32
+      and all(
+          a.dtype == jnp.float32
+          for a in (flat_q, p0x, p0y, p0z, dir_x, dir_y)
+      )
+      and _ck.can_use_cuda_ffi(flat_q, p0x, p0y, p0z, dir_x, dir_y)
   ):
     out = _ck.offroad_algo_cuda(
         flat_q[:, 0],

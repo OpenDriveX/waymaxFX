@@ -255,9 +255,11 @@ def _project_to_a_trajectory(
   qx = xy[..., 0]  # (..., 1)
   qy = xy[..., 1]  # (..., 1)
   if (
-      traj.x.dtype == jnp.float32
-      and qx.dtype == jnp.float32
-      and _ck.can_use_cuda_ffi(qx, traj.x)
+      all(
+          a.dtype == jnp.float32
+          for a in (qx, qy, traj.x, traj.y, traj.yaw)
+      )
+      and _ck.can_use_cuda_ffi(qx, qy, traj.x, traj.y, traj.yaw)
   ):
     px, py, pyaw, preached = _ck.project_traj_cuda(
         qx[..., 0],

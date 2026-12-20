@@ -165,8 +165,23 @@ def _initialized_overlap(log_trajectory: datatypes.Trajectory) -> jax.Array:
   y = log_trajectory.y[..., 0]
   if (
       log_trajectory.num_objects <= 256
-      and x.dtype == jnp.float32
-      and _ck.can_use_cuda_ffi(x, log_trajectory.yaw)
+      and all(
+          a.dtype == jnp.float32
+          for a in (
+              x,
+              y,
+              log_trajectory.length,
+              log_trajectory.width,
+              log_trajectory.yaw,
+          )
+      )
+      and _ck.can_use_cuda_ffi(
+          x,
+          y,
+          log_trajectory.length,
+          log_trajectory.width,
+          log_trajectory.yaw,
+      )
   ):
     return _ck.overlap_any_all_cuda(
         x,

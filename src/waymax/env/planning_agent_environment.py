@@ -61,13 +61,42 @@ def _can_use_fused_all7_sdc_cuda(
   if (
       _mode.is_math_exact()
       or state.sdc_paths is None
-      or state.sdc_paths.num_paths > 128
+      or state.sim_trajectory.num_objects <= 0
       or state.sim_trajectory.num_timesteps < 2
-      or state.sim_trajectory.x.dtype != jnp.float32
-      or state.roadgraph_points.x.dtype != jnp.float32
-      or state.sdc_paths.x.dtype != jnp.float32
+      or state.roadgraph_points.num_points <= 0
+      or state.sdc_paths.num_paths <= 0
+      or state.sdc_paths.num_paths > 128
+      or state.sdc_paths.num_points_per_path <= 0
       or set(metrics_to_run) != _STANDARD_ALL7_METRICS
   ):
+    return False, 0.1, 10.4, 0.3
+  sim_t = state.sim_trajectory
+  log_t = state.log_trajectory
+  rg = state.roadgraph_points
+  sp = state.sdc_paths
+  f32_arrays = (
+      sim_t.x,
+      sim_t.y,
+      sim_t.z,
+      sim_t.vel_x,
+      sim_t.vel_y,
+      sim_t.yaw,
+      sim_t.length,
+      sim_t.width,
+      log_t.x,
+      log_t.y,
+      rg.x,
+      rg.y,
+      rg.z,
+      rg.dir_x,
+      rg.dir_y,
+      sp.x,
+      sp.y,
+      sp.arc_length,
+  )
+  if any(a.dtype != jnp.float32 for a in f32_arrays):
+    return False, 0.1, 10.4, 0.3
+  if rg.ids.dtype != jnp.int32 or rg.types.dtype != jnp.int32:
     return False, 0.1, 10.4, 0.3
   reg = _metric_factory._METRICS_REGISTRY
   m_or = reg.get('offroad')
@@ -90,9 +119,7 @@ def _can_use_fused_all7_sdc_cuda(
       and m_of.MAX_RELATIVE_DISTANCE_TO_OFF_ROUTE_PATH == 2
   ):
     return False, 0.1, 10.4, 0.3
-  if not _ck.can_use_cuda_ffi(
-      state.sim_trajectory.x, state.roadgraph_points.x, state.sdc_paths.x
-  ):
+  if not _ck.can_use_cuda_ffi(*f32_arrays):
     return False, 0.1, 10.4, 0.3
   return True, float(m_km._dt), float(m_km._max_acc), float(m_km._max_steering)
 
@@ -267,6 +294,7 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
           kim_dt=kim_dt,
           kim_max_acc=kim_max_acc,
           kim_max_steer=kim_max_steer,
+          init_steps=self.config.init_steps,
       )
       return {
           'offroad': metrics.MetricResult.create_and_validate(m14[0], m14[1]),

@@ -11,6 +11,7 @@ import os
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 import waymax
 from waymax import _cuda_kernels as ck
@@ -396,3 +397,128 @@ def test_cuda_ffi_vmap_ad_fallback_and_parity():
           assert np.allclose(
               np.asarray(cm[k]), np.asarray(rm[k]), atol=1e-5, rtol=0.0
           )
+
+
+def test_cuda_ffi_kim_warmup_mask_partial_grad_and_int64_timestamps():
+  """Regression tests for #50: kim init_steps mask, partial-input grad, int64 ts."""
+  ds_cfg = config.DatasetConfig(
+      path=test_utils.ROUTE_DATA_PATH,
+      max_num_objects=128,
+      max_num_rg_points=30000,
+      include_sdc_paths=True,
+      num_paths=test_utils.ROUTE_NUM_PATHS,
+      num_points_per_path=test_utils.ROUTE_NUM_POINTS_PER_PATH,
+      batch_dims=(4,),
+      repeat=1,
+  )
+  st = next(dataloader.simulator_state_generator(ds_cfg))
+  m_cfg = config.MetricsConfig(
+      metrics_to_run=(
+          'log_divergence',
+          'overlap',
+          'offroad',
+          'sdc_wrongway',
+          'sdc_progression',
+          'sdc_off_route',
+          'kinematic_infeasibility',
+      )
+  )
+  dyn = dynamics.InvertibleBicycleModel(normalize_actions=False)
+  with waymax.precision_mode('algo_exact'):
+    ecfg = config.EnvironmentConfig(
+        max_num_objects=128, metrics=m_cfg, init_steps=11
+    )
+    pe = env.PlanningAgentEnvironment(dyn, ecfg)
+    s0 = jax.jit(pe.reset)(st)
+
+    # 1. kinematic_infeasibility must be masked (valid=False, value=0) at t <= init_steps - 1
+    for t_val in (0, 10):
+      st_t = s0.replace(timestep=jnp.int32(t_val))
+      m_t = jax.jit(pe.metrics)(st_t)
+      assert not np.any(np.asarray(m_t['kinematic_infeasibility'].valid))
+      assert np.all(np.asarray(m_t['kinematic_infeasibility'].value) == 0.0)
+
+    # 2. jax.grad w.r.t. sim_trajectory.y (not x!) must fall back cleanly to pure JAX
+    # Offset y by +1.0 so log_divergence > 0 (avoids d/dy sqrt(0) = NaN at reset).
+    y_pert = s0.sim_trajectory.y + 1.0
+
+    def _loss_y(y):
+      return jnp.sum(
+          pe.metrics(
+              s0.replace(sim_trajectory=s0.sim_trajectory.replace(y=y))
+          )['log_divergence'].value
+      )
+
+    g_y = jax.grad(_loss_y)(y_pert)
+    assert g_y.shape == s0.sim_trajectory.y.shape
+    assert np.all(np.isfinite(np.asarray(g_y)))
+    assert np.isclose(float(np.sum(np.asarray(g_y))), 4.0, atol=1e-5)
+
+    # 3. int64 timestamp_micros must not be silently truncated to int32
+    from waymax.dynamics import abstract_dynamics
+
+    with jax.enable_x64():
+      big_ts = jnp.full(
+          s0.sim_trajectory.timestamp_micros.shape,
+          (1 << 40) + 12345,
+          dtype=jnp.int64,
+      )
+      sim_t64 = s0.sim_trajectory.replace(timestamp_micros=big_ts)
+      log_t64 = s0.log_trajectory.replace(timestamp_micros=big_ts)
+      cur = datatypes.dynamic_slice(sim_t64, s0.timestep, 1, -1)
+      upd = datatypes.TrajectoryUpdate(
+          x=cur.x,
+          y=cur.y,
+          yaw=cur.yaw,
+          vel_x=cur.vel_x,
+          vel_y=cur.vel_y,
+          valid=cur.valid,
+      )
+      out_t64 = jax.jit(abstract_dynamics.apply_trajectory_update_to_state)(
+          upd,
+          sim_t64,
+          log_t64,
+          s0.object_metadata.is_sdc,
+          s0.timestep,
+      )
+      assert out_t64.timestamp_micros.dtype == jnp.int64
+      assert int(out_t64.timestamp_micros[0, 0, 11]) == (1 << 40) + 12345
+
+    # 4. Empty roadgraph (P == 0) must reject cleanly instead of OOB-reading on GPU
+    empty_rg = jax.tree_util.tree_map(lambda a: a[..., :0], s0.roadgraph_points)
+    s0_empty_rg = s0.replace(roadgraph_points=empty_rg)
+    with pytest.raises((TypeError, ValueError)):
+      jax.jit(pe.metrics)(s0_empty_rg)
+
+    # 5. Multi-SDC mask: verify CUDA kernel picks the first True index (break),
+    # matching _gather_sdc_traj_field (jnp.argmax) on all 5 argmax-based metrics.
+    multi_sdc = s0.object_metadata.is_sdc.at[:, -1].set(True)
+    s0_msdc = s0.replace(
+        object_metadata=s0.object_metadata.replace(is_sdc=multi_sdc)
+    )
+    m_cuda = jax.jit(pe.metrics)(s0_msdc)
+    prev_env = os.environ.get('WAYMAX_DISABLE_CUDA_KERNELS')
+    try:
+      os.environ['WAYMAX_DISABLE_CUDA_KERNELS'] = '1'
+      m_jax = jax.jit(pe.metrics)(s0_msdc)
+    finally:
+      if prev_env is None:
+        os.environ.pop('WAYMAX_DISABLE_CUDA_KERNELS', None)
+      else:
+        os.environ['WAYMAX_DISABLE_CUDA_KERNELS'] = prev_env
+    for k in (
+        'log_divergence',
+        'sdc_wrongway',
+        'sdc_progression',
+        'sdc_off_route',
+        'kinematic_infeasibility',
+    ):
+      np.testing.assert_allclose(
+          np.asarray(m_cuda[k].value),
+          np.asarray(m_jax[k].value),
+          atol=1e-5,
+          rtol=0.0,
+      )
+      np.testing.assert_array_equal(
+          np.asarray(m_cuda[k].valid), np.asarray(m_jax[k].valid)
+      )

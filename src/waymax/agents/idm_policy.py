@@ -149,8 +149,20 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
       dist = float(self.additional_lookahead_distance)
       if (
           num_obj <= 256
-          and x.dtype == jnp.float32
-          and _ck.can_use_cuda_ffi(x, y, yaw)
+          and all(
+              a.dtype == jnp.float32
+              for a in (
+                  x,
+                  y,
+                  obj_curr_traj.length,
+                  obj_curr_traj.width,
+                  yaw,
+                  speed,
+              )
+          )
+          and _ck.can_use_cuda_ffi(
+              x, y, obj_curr_traj.length, obj_curr_traj.width, yaw, speed
+          )
       ):
         lead_dist, lead_vel = _ck.idm_lead_cuda(
             x,
@@ -242,15 +254,27 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
             )
             return (kd << jnp.int32(8)) | kv, v
 
-          init_packed = (inf_k << jnp.int32(8)) | inf_k
-          packed_res, lead_vel_raw = jax.lax.reduce(
-              (packed_k, v_cand),
-              (init_packed, jnp.float32(jnp.inf)),
-              _combine_lead,
-              (x.ndim,),
-          )
-          k_min_dist = packed_res >> jnp.int32(8)
-          k_min_vel = packed_res & jnp.int32(0xFF)
+          if _ck._has_ad_tracer((v_cand,)):
+            k_min_dist = jnp.min(k_first, axis=-1)
+            k_min_vel = jnp.min(k_vel, axis=-1)
+            lead_vel_raw = jnp.min(
+                jnp.where(
+                    k_vel == k_min_vel[..., jnp.newaxis],
+                    v_cand,
+                    jnp.asarray(jnp.inf, dtype=v_cand.dtype),
+                ),
+                axis=-1,
+            )
+          else:
+            init_packed = (inf_k << jnp.int32(8)) | inf_k
+            packed_res, lead_vel_raw = jax.lax.reduce(
+                (packed_k, v_cand),
+                (init_packed, jnp.asarray(jnp.inf, dtype=v_cand.dtype)),
+                _combine_lead,
+                (x.ndim,),
+            )
+            k_min_dist = packed_res >> jnp.int32(8)
+            k_min_vel = packed_res & jnp.int32(0xFF)
           lead_vel = jnp.where(
               (k_min_vel < inf_k) & jnp.isfinite(lead_vel_raw),
               lead_vel_raw,
@@ -275,15 +299,19 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
                 & (jnp.abs(-dx * sb + dy * cb) < rb2)
             )
             vel_k = jnp.where(ov, sp_b, jnp.inf)
-            any_k, min_v_k = jax.lax.reduce(
-                (ov, vel_k),
-                (jnp.bool_(False), jnp.float32(jnp.inf)),
-                lambda a, b: (
-                    jax.lax.bitwise_or(a[0], b[0]),
-                    jax.lax.min(a[1], b[1]),
-                ),
-                (x.ndim,),
-            )
+            if _ck._has_ad_tracer((vel_k,)):
+              any_k = jnp.any(ov, axis=-1)
+              min_v_k = jnp.min(vel_k, axis=-1)
+            else:
+              any_k, min_v_k = jax.lax.reduce(
+                  (ov, vel_k),
+                  (jnp.bool_(False), jnp.asarray(jnp.inf, dtype=vel_k.dtype)),
+                  lambda a, b: (
+                      jax.lax.bitwise_or(a[0], b[0]),
+                      jax.lax.min(a[1], b[1]),
+                  ),
+                  (x.ndim,),
+              )
             best_k = jnp.where((best_k == inf_k) & any_k, k_idx, best_k)
             best_v = jnp.where(
                 (~jnp.isfinite(best_v)) & jnp.isfinite(min_v_k), min_v_k, best_v
