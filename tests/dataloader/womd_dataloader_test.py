@@ -15,7 +15,9 @@
 """Tests for womd_dataloader."""
 
 import os
+import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -25,6 +27,16 @@ import numpy as np
 from waymax import config as _config
 from waymax.dataloader import proto_wire, tfrecord, womd_dataloader, womd_factories
 from waymax.utils import test_utils
+
+
+def _mock_rlimit_memlock(soft: int, hard: int):
+  """Cross-platform mock for POSIX resource.getrlimit (works on Windows too)."""
+  fake_res = types.SimpleNamespace(
+      RLIMIT_MEMLOCK=8,
+      RLIM_INFINITY=-1,
+      getrlimit=lambda _r: (soft, hard),
+  )
+  return mock.patch.dict(sys.modules, {'resource': fake_res})
 
 
 class WomdDataloaderTest(test_utils.TestCase):
@@ -973,7 +985,7 @@ class WomdDataloaderTest(test_utils.TestCase):
       ph._SHUTTING_DOWN = False
       with (
           mock.patch.object(ph, '_load_cudart', return_value=_FakeCudart()),
-          mock.patch('resource.getrlimit', return_value=(-1, -1)),
+          _mock_rlimit_memlock(-1, -1),
       ):
         holder = None
         for _ in range(10):
@@ -1082,7 +1094,7 @@ class WomdDataloaderTest(test_utils.TestCase):
         )
         with (
             mock.patch('builtins.open', return_value=io.StringIO(meminfo_txt)),
-            mock.patch('resource.getrlimit', return_value=(-1, -1)),
+            _mock_rlimit_memlock(-1, -1),
         ):
           self.assertEqual(
               ph._compute_budget_bytes(), expected, msg=f'avail_mib={avail_mib}'
@@ -1092,7 +1104,7 @@ class WomdDataloaderTest(test_utils.TestCase):
       meminfo_64g = f'MemTotal: {64 * 1024 * 1024} kB\nMemAvailable: {64 * 1024 * 1024} kB\n'
       with (
           mock.patch('builtins.open', return_value=io.StringIO(meminfo_64g)),
-          mock.patch('resource.getrlimit', return_value=(1024 * mib, 1024 * mib)),
+          _mock_rlimit_memlock(1024 * mib, 1024 * mib),
       ):
         self.assertEqual(ph._compute_budget_bytes(), 512 * mib)
 
@@ -1103,7 +1115,7 @@ class WomdDataloaderTest(test_utils.TestCase):
       )
       with (
           mock.patch('builtins.open', return_value=io.StringIO(large_meminfo)),
-          mock.patch('resource.getrlimit', return_value=(-1, -1)),
+          _mock_rlimit_memlock(-1, -1),
           mock.patch.object(
               hardware,
               '_detect_cgroup_limits',
@@ -1113,7 +1125,7 @@ class WomdDataloaderTest(test_utils.TestCase):
         self.assertEqual(ph._compute_budget_bytes(), 0)
       with (
           mock.patch('builtins.open', return_value=io.StringIO(large_meminfo)),
-          mock.patch('resource.getrlimit', return_value=(-1, -1)),
+          _mock_rlimit_memlock(-1, -1),
           mock.patch.object(
               hardware,
               '_detect_cgroup_limits',
@@ -1148,7 +1160,7 @@ class WomdDataloaderTest(test_utils.TestCase):
       ph._SHUTTING_DOWN = False
       with (
           mock.patch.object(ph, '_load_cudart', return_value=_FakeCudart()),
-          mock.patch('resource.getrlimit', return_value=(-1, -1)),
+          _mock_rlimit_memlock(-1, -1),
       ):
         # B2a: np.empty raising MemoryError rolls back _LIVE_BYTES strictly to 0.
         with (
