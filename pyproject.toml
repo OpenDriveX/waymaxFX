@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "waymaxFX"
-version = "0.2.0"
+version = "0.2.1"
 description = "Fast, drop-in fork of Waymax for autonomous driving simulation in JAX."
 readme = "README.md"
 license = "LicenseRef-Waymax-Non-Commercial"
