@@ -1066,6 +1066,23 @@ def _iter_compact_gpu_batches(
   sentinel = object()
   errors: list[BaseException] = []
 
+  def _put_or_stop(q: queue.Queue[Any], val: Any) -> bool:
+    while not stop_ev.is_set():
+      try:
+        q.put(val, timeout=0.05)
+        return True
+      except queue.Full:
+        continue
+    return False
+
+  def _get_or_stop(q: queue.Queue[Any]) -> Any:
+    while not stop_ev.is_set():
+      try:
+        return q.get(timeout=0.05)
+      except queue.Empty:
+        continue
+    return sentinel
+
   def _decode_worker() -> None:
     reader = None
     try:
@@ -1080,8 +1097,8 @@ def _iter_compact_gpu_batches(
           -1 if max_scenarios is None else int(max_scenarios),
       )
       while not stop_ev.is_set():
-        slabs = slot_pool.get()
-        if stop_ev.is_set():
+        slabs = _get_or_stop(slot_pool)
+        if slabs is sentinel or stop_ev.is_set():
           break
         sf, si, su = slabs
         try:
@@ -1106,20 +1123,24 @@ def _iter_compact_gpu_batches(
           break
         if drop_remainder and vc < flat_b:
           break
-        q_decoded.put((slabs, vc, uf, ui, uu, tuple(sids) if sids is not None else None))
+        if not _put_or_stop(
+            q_decoded,
+            (slabs, vc, uf, ui, uu, tuple(sids) if sids is not None else None),
+        ):
+          break
     except BaseException as exc:  # noqa: BLE001
       errors.append(exc)
       stop_ev.set()
     finally:
       if reader is not None:
         reader.close()
-      q_decoded.put(sentinel)
+      _put_or_stop(q_decoded, sentinel)
 
   def _h2d_unpack_worker() -> None:
     try:
       while not stop_ev.is_set():
-        item = q_decoded.get()
-        if item is sentinel:
+        item = _get_or_stop(q_decoded)
+        if item is sentinel or stop_ev.is_set():
           break
         slabs, vc, uf, ui, uu, sids = item
         sf, si, su = slabs
@@ -1134,22 +1155,24 @@ def _iter_compact_gpu_batches(
         df.block_until_ready()
         di.block_until_ready()
         du.block_until_ready()
-        slot_pool.put(slabs)
+        if not _put_or_stop(slot_pool, slabs):
+          break
 
         if pad_last_batch or vc == flat_b:
           state = unpack_fn(df, di, du)
         else:
-          tail_shape = (vc, *batch_shape[1:]) if len(batch_shape) > 1 else (vc,)
+          tail_shape = _tail_batch_shape(batch_shape, vc)
           tail_unpack = _make_gpu_unpack_fn(
               tail_shape, max_obj, max_rg, max_tl, include_sdc_paths, eff_np, eff_pp
           )
           state = tail_unpack(df, di, du)
-        q_gpu.put((state, vc, sids))
+        if not _put_or_stop(q_gpu, (state, vc, sids)):
+          break
     except BaseException as exc:  # noqa: BLE001
       errors.append(exc)
       stop_ev.set()
     finally:
-      q_gpu.put(sentinel)
+      _put_or_stop(q_gpu, sentinel)
 
   t_dec = threading.Thread(target=_decode_worker, daemon=True)
   t_h2d = threading.Thread(target=_h2d_unpack_worker, daemon=True)
@@ -1157,7 +1180,7 @@ def _iter_compact_gpu_batches(
   t_h2d.start()
   try:
     while True:
-      item = q_gpu.get()
+      item = _get_or_stop(q_gpu)
       if item is sentinel:
         break
       yield item
@@ -1165,20 +1188,25 @@ def _iter_compact_gpu_batches(
       raise errors[0]
   finally:
     stop_ev.set()
-    # Unblock threads if consumer exited early (e.g., break / islice).
-    while not q_gpu.empty():
-      try:
-        q_gpu.get_nowait()
-      except queue.Empty:
-        break
-    while not q_decoded.empty():
-      try:
-        q_decoded.get_nowait()
-      except queue.Empty:
-        break
-    slot_pool.put((np.empty(0, np.float32), np.empty(0, np.int32), np.empty(0, np.uint8)))
+    # Unblock threads immediately if consumer exited early (e.g., break / close).
+    for q in (q_gpu, q_decoded):
+      while True:
+        try:
+          q.get_nowait()
+        except queue.Empty:
+          break
     t_dec.join(timeout=5.0)
     t_h2d.join(timeout=5.0)
+
+
+def _tail_batch_shape(batch_shape: tuple[int, ...], vc: int) -> tuple[int, ...]:
+  """Computes a valid leading shape with product == ``vc`` for unpadded tails."""
+  if len(batch_shape) <= 1:
+    return (vc,)
+  inner = math.prod(batch_shape[1:])
+  if inner > 0 and vc % inner == 0:
+    return (vc // inner, *batch_shape[1:])
+  return (vc,)
 
 
 def _alloc_dense_host_buffers(
@@ -1288,7 +1316,7 @@ def _iter_dense_c_batches(
         out_shape = batch_shape
       else:
         use_bufs = [b[:vc] if b is not None else None for b in bufs]
-        out_shape = (vc, *batch_shape[1:]) if len(batch_shape) > 1 else (vc,)
+        out_shape = _tail_batch_shape(batch_shape, vc)
       state = _build_sim_state_from_dense_host(
           use_bufs, out_shape, include_sdc_paths, device=device
       )
@@ -1334,7 +1362,7 @@ def _iter_python_fallback_batches(
     out_shape = (
         batch_shape
         if (pad_last_batch or vc == flat_b)
-        else ((vc, *batch_shape[1:]) if len(batch_shape) > 1 else (vc,))
+        else _tail_batch_shape(batch_shape, vc)
     )
     state = _build_sim_state_from_dense_host(
         stacked, out_shape, include_sdc_paths, device=device
@@ -1410,13 +1438,13 @@ def iter_scenario_batches(
     # Delegate tf.train.Example streams to the standard zero-TF dataloader.
     from waymax.dataloader import womd_dataloader
 
-    # If multiple explicit paths were passed, wrap single-path string or expand.
+    # Preserve all resolved paths (including explicit file lists, globs, dirs).
     if isinstance(path, (str, os.PathLike)) and (
         len(paths) == 1 or '@' in os.path.basename(os.fspath(path))
     ):
-      cfg_path = os.fspath(path)
+      cfg_path: Any = os.fspath(path)
     else:
-      cfg_path = paths[0]
+      cfg_path = tuple(paths) if len(paths) > 1 else paths[0]
     cfg = _config.DatasetConfig(
         path=cfg_path,
         data_format=_config.DataFormat.TFRECORD,

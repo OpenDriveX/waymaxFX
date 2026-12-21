@@ -106,7 +106,8 @@ class OverlapMetric(abstract_metric.AbstractMetric):
     """Computes the overlap metric."""
     valid = current_traj.valid[..., 0:1]  # Shape: (..., num_objects, 1)
     if (
-        current_traj.num_objects <= 256
+        not _mode.is_math_exact()
+        and current_traj.num_objects <= 256
         and all(
             a.dtype == jnp.float32
             for a in (

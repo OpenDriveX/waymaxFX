@@ -704,6 +704,284 @@ class R15ScenarioAndEvalTest(test_utils.TestCase):
         finally:
           rdr.close()
 
+  def test_audit_regressions_all9(self):
+    # Bug 1: multi-file TFRECORD sequence must not silently drop paths[1:]
+    raw_rec = next(tfrecord.iter_tfrecord_bytes([test_utils.ROUTE_DATA_PATH]))
+    with tempfile.TemporaryDirectory() as td:
+      p0 = os.path.join(td, 'a.tfrecord')
+      p1 = os.path.join(td, 'b.tfrecord')
+      tfrecord.write_tfrecord(p0, [raw_rec])
+      tfrecord.write_tfrecord(p1, [raw_rec])
+      got_multi = list(
+          womd_scenario.iter_scenario_batches(
+              [p0, p1],
+              batch_dims=(1,),
+              data_format='auto',
+              max_num_objects=32,
+              include_sdc_paths=True,
+              num_paths=test_utils.ROUTE_NUM_PATHS,
+              num_points_per_path=test_utils.ROUTE_NUM_POINTS_PER_PATH,
+              drop_remainder=False,
+              repeat=1,
+          )
+      )
+      self.assertEqual(sum(vc for _, vc, _ in got_multi), 2)
+
+      # Bug 2: multi-dim batch_dims=(4, 2) unpadded tail with vc=5 (not divisible by 2)
+      # and vc=4 (divisible by 2) across C/GPU and Python fallback.
+      ps5 = os.path.join(td, 's5.tfrecord')
+      tfrecord.write_tfrecord(ps5, [_make_synthetic_scenario_proto(i) for i in range(5)])
+      b_tail5 = list(
+          womd_scenario.iter_scenario_batches(
+              ps5,
+              batch_dims=(4, 2),
+              max_num_objects=16,
+              max_num_rg_points=128,
+              max_num_tls=4,
+              include_sdc_paths=True,
+              num_paths=4,
+              num_points_per_path=32,
+              pad_last_batch=False,
+              drop_remainder=False,
+              num_workers=2,
+          )
+      )
+      self.assertEqual(len(b_tail5), 1)
+      self.assertEqual(b_tail5[0][1], 5)
+      self.assertEqual(b_tail5[0][0].shape, (5,))
+      b_tail5[0][0].validate()
+
+      py_tail5 = list(
+          womd_scenario._iter_python_fallback_batches(
+              [ps5],
+              batch_shape=(4, 2),
+              flat_b=8,
+              max_obj=16,
+              max_rg=128,
+              max_tl=4,
+              include_sdc_paths=True,
+              num_paths=4,
+              pts_per_path=32,
+              pad_last_batch=False,
+              drop_remainder=False,
+              return_scenario_ids=False,
+              max_scenarios=None,
+              device=None,
+          )
+      )
+      self.assertEqual(py_tail5[0][0].shape, (5,))
+
+      # Divisible tail vc=4 with batch_dims=(4, 2) reshapes cleanly to (2, 2).
+      b_tail4 = list(
+          womd_scenario.iter_scenario_batches(
+              ps5,
+              batch_dims=(4, 2),
+              max_num_objects=16,
+              max_num_rg_points=128,
+              max_num_tls=4,
+              include_sdc_paths=False,
+              pad_last_batch=False,
+              drop_remainder=False,
+              max_scenarios=4,
+              num_workers=1,
+          )
+      )
+      self.assertEqual(b_tail4[0][0].shape, (2, 2))
+
+      # Bug 7: out-of-order MapFeature before Track + MapFeature after Track
+      # must match Python fallback priority & rg_ids bit-for-bit.
+      f_far = _enc_varint_field(1, 10) + _enc_len(
+          3,
+          _enc_varint_field(2, 2)
+          + _enc_len(8, _enc_map_point(1.0, 0.0, 0.0))
+          + _enc_len(8, _enc_map_point(2.0, 0.0, 0.0)),
+      )
+      f_near = _enc_varint_field(1, 20) + _enc_len(
+          3,
+          _enc_varint_field(2, 2)
+          + _enc_len(8, _enc_map_point(1000.0, 0.0, 0.0))
+          + _enc_len(8, _enc_map_point(1001.0, 0.0, 0.0)),
+      )
+      sdc_track = (
+          _enc_varint_field(1, 1)
+          + _enc_varint_field(2, 1)
+          + b''.join(
+              _enc_len(
+                  3,
+                  _enc_object_state(1000.0, 0.0, 0.0, 4.5, 2.0, 1.5, 0.0, 1.0, 0.0, True),
+              )
+              for _ in range(91)
+          )
+      )
+      ooo_rec = (
+          _enc_len(5, b'ooo_scen')
+          + _enc_varint_field(6, 0)
+          + _enc_varint_field(10, 10)
+          + _enc_len(8, f_far)    # precedes Track -> closer to (0,0) than f_near!
+          + _enc_len(2, sdc_track)  # SDC at (1000, 0)
+          + _enc_len(8, f_near)   # follows Track -> closer to SDC (1000, 0)!
+      )
+      pooo = os.path.join(td, 'ooo.tfrecord')
+      tfrecord.write_tfrecord(pooo, [ooo_rec])
+      st_ooo, _, _ = next(
+          womd_scenario.iter_scenario_batches(
+              pooo,
+              batch_dims=(1,),
+              max_num_objects=4,
+              max_num_rg_points=8,
+              max_num_tls=1,
+              include_sdc_paths=False,
+              num_workers=1,
+          )
+      )
+      py_ooo, _, _ = next(
+          womd_scenario._iter_python_fallback_batches(
+              [pooo],
+              batch_shape=(1,),
+              flat_b=1,
+              max_obj=4,
+              max_rg=8,
+              max_tl=1,
+              include_sdc_paths=False,
+              num_paths=0,
+              pts_per_path=0,
+              pad_last_batch=True,
+              drop_remainder=False,
+              return_scenario_ids=False,
+              max_scenarios=1,
+              device=None,
+          )
+      )
+      np.testing.assert_array_equal(
+          np.asarray(st_ooo.roadgraph_points.ids),
+          np.asarray(py_ooo.roadgraph_points.ids),
+      )
+      self.assertEqual(list(np.asarray(st_ooo.roadgraph_points.ids)[0, :4]), [20, 20, 10, 10])
+
+      # Bug 9a: early close of iter_scenario_batches does not hang or leak threads.
+      pmany = os.path.join(td, 'many.tfrecord')
+      tfrecord.write_tfrecord(pmany, [_make_synthetic_scenario_proto(i) for i in range(12)])
+      gen_early = womd_scenario.iter_scenario_batches(
+          pmany,
+          batch_dims=(2,),
+          max_num_objects=16,
+          max_num_rg_points=128,
+          max_num_tls=4,
+          include_sdc_paths=True,
+          num_paths=4,
+          num_points_per_path=32,
+          num_workers=2,
+          prefetch_size=2,
+      )
+      _ = next(gen_early)
+      gen_early.close()
+
+      # Bug 9b: num_paths > 255 must not truncate paths >= 256 on GPU unpack.
+      many_lanes = [
+          _enc_len(5, b'many_lanes'),
+          _enc_varint_field(6, 0),
+          _enc_varint_field(10, 10),
+          _enc_len(2, sdc_track),
+      ]
+      for li in range(262):
+        ln_pts = [
+            _enc_varint_field(2, 2),
+            _enc_len(8, _enc_map_point(1000.0 + li * 0.1, 0.0, 0.0)),
+            _enc_len(8, _enc_map_point(1001.0 + li * 0.1, 0.0, 0.0)),
+        ]
+        many_lanes.append(_enc_len(8, _enc_varint_field(1, 500 + li) + _enc_len(3, b''.join(ln_pts))))
+      pmp = os.path.join(td, 'many_paths.tfrecord')
+      tfrecord.write_tfrecord(pmp, [b''.join(many_lanes)])
+      st_mp, _, _ = next(
+          womd_scenario.iter_scenario_batches(
+              pmp,
+              batch_dims=(1,),
+              max_num_objects=4,
+              max_num_rg_points=600,
+              max_num_tls=1,
+              include_sdc_paths=True,
+              num_paths=260,
+              num_points_per_path=4,
+              num_workers=1,
+          )
+      )
+      assert st_mp.sdc_paths is not None
+      self.assertTrue(bool(np.asarray(st_mp.sdc_paths.valid)[0, 259, 0]))
+      self.assertGreaterEqual(int(np.asarray(st_mp.sdc_paths.ids)[0, 259, 0]), 500)
+
+    # Bug 3, 4, 5, 6: env & metric edge cases
+    with tempfile.TemporaryDirectory() as td:
+      p4 = os.path.join(td, 'env4.tfrecord')
+      tfrecord.write_tfrecord(p4, [_make_synthetic_scenario_proto(i) for i in range(4)])
+      st4, _, _ = next(
+          womd_scenario.iter_scenario_batches(
+              p4,
+              batch_dims=(4,),
+              max_num_objects=16,
+              max_num_rg_points=128,
+              max_num_tls=4,
+              include_sdc_paths=True,
+              num_paths=4,
+              num_points_per_path=32,
+              num_workers=1,
+          )
+      )
+    dyn = dynamics.InvertibleBicycleModel()
+    all7 = (
+        'log_divergence',
+        'overlap',
+        'offroad',
+        'sdc_wrongway',
+        'sdc_progression',
+        'sdc_off_route',
+        'kinematic_infeasibility',
+    )
+    pe16 = env.PlanningAgentEnvironment(
+        dyn,
+        config.EnvironmentConfig(
+            max_num_objects=16,
+            metrics=config.MetricsConfig(metrics_to_run=all7),
+            init_steps=11,
+        ),
+    )
+
+    # Bug 3: roadgraph_points=None must not crash _can_use_fused_all7_sdc_cuda.
+    from waymax.env import planning_agent_environment as _pae_mod
+
+    s0 = pe16.reset(st4)
+    s_norg = s0.replace(roadgraph_points=None)
+    ok_norg, _, _, _ = _pae_mod._can_use_fused_all7_sdc_cuda(all7, s_norg)
+    self.assertFalse(ok_norg)
+
+    # Bug 4: broadcastable action.data (1, 2) on batched state (4,) must not OOB.
+    act_bcast = datatypes.Action(
+        data=jnp.zeros((1, 2), dtype=jnp.float32),
+        valid=jnp.ones((1, 1), dtype=jnp.bool_),
+    )
+    s1_bcast = jax.jit(pe16.step)(s0, act_bcast)
+    self.assertEqual(s1_bcast.shape, (4,))
+
+    # Bug 5: OverlapMetric.compute_overlap in math_exact matches compute_sdc.
+    from waymax.metrics import overlap as _ov_mod
+
+    with mode.precision_mode('math_exact'):
+      ov_all = jax.jit(_ov_mod.OverlapMetric().compute)(s0)
+      ov_sdc = jax.jit(_ov_mod.OverlapMetric().compute_sdc)(s0)
+      ov_sel = datatypes.select_by_onehot(ov_all, s0.object_metadata.is_sdc, keepdims=False)
+      np.testing.assert_array_equal(np.asarray(ov_sdc.value), np.asarray(ov_sel.value))
+
+    # Bug 6: evaluate_expert_rollout must assert env.config.max_num_objects == scenario num_objects.
+    pe32 = env.PlanningAgentEnvironment(
+        dyn,
+        config.EnvironmentConfig(
+            max_num_objects=32,
+            metrics=config.MetricsConfig(metrics_to_run=all7),
+            init_steps=11,
+        ),
+    )
+    with self.assertRaises(AssertionError):
+      env.evaluate_expert_rollout(st4, pe32, dyn, rollout_num_steps=5)
+
 
 if __name__ == '__main__':
   unittest.main()

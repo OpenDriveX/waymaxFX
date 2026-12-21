@@ -375,6 +375,9 @@ def evaluate_expert_rollout(
     assert isinstance(env, _pae.PlanningAgentEnvironment)
     assert isinstance(dynamics_model, dynamics.InvertibleBicycleModel)
     assert scenario.sdc_paths is not None
+    _wm_checks.assert_equal(
+        env.config.max_num_objects, scenario.log_trajectory.num_objects
+    )
     log_t = scenario.log_trajectory
     rg = scenario.roadgraph_points
     sp = scenario.sdc_paths

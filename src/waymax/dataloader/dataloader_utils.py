@@ -81,7 +81,7 @@ def generate_sharded_filenames(path: str) -> Sequence[str]:
 
 
 def tf_examples_dataset(
-    path: str,
+    path: str | Sequence[str],
     data_format: _config.DataFormat,
     preprocess_fn: Callable[[bytes], dict[str, np.ndarray]],
     shuffle_seed: int | None = None,
@@ -105,9 +105,14 @@ def tf_examples_dataset(
         'tf_data_service_address is not supported in zero-TensorFlow waymaxFX.'
     )
 
-  files_to_load = [path]
-  if '@' in os.path.basename(path):
-    files_to_load = list(generate_sharded_filenames(path))
+  if isinstance(path, (str, os.PathLike)):
+    raw_path = os.fspath(path)
+    if '@' in os.path.basename(raw_path):
+      files_to_load = list(generate_sharded_filenames(raw_path))
+    else:
+      files_to_load = [raw_path]
+  else:
+    files_to_load = [os.fspath(p) for p in path]
   if shuffle_seed:
     rng = random.Random(shuffle_seed)
     rng.shuffle(files_to_load)

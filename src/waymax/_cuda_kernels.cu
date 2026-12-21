@@ -1902,7 +1902,7 @@ __global__ void unpack_paths_kernel(
       }
       px_prev = cx; py_prev = cy; pz_prev = cz;
     }
-  } else if (tid >= 1 && tid <= pf_cnt) {
+  } else if (tid >= 1) {
     const float* f_pp_x = slab_f32 + f0 + static_cast<int64_t>(tr_cnt) * (6 * kMaxT + 3) +
                           static_cast<int64_t>(rp_cnt) * 3 +
                           static_cast<int64_t>(tl_cnt) * 3 * kMaxT;
@@ -1911,28 +1911,30 @@ __global__ void unpack_paths_kernel(
     const int32_t* i_pf_hdr = slab_i32 + i0 + static_cast<int64_t>(tr_cnt) * 2 +
                               static_cast<int64_t>(rf_cnt) * 4 +
                               static_cast<int64_t>(tl_cnt) * (kMaxT + 1);
-    const int32_t f = tid - 1;
-    const int32_t* ph = i_pf_hdr + static_cast<int64_t>(f) * 4;
-    const int32_t p_idx = ph[0];
-    const int32_t pt_off = ph[1];
-    const int32_t pt_cnt = ph[2];
-    const int32_t pid = ph[3];
-    if (p_idx >= 1 && p_idx < num_paths) {
-      const int64_t base_p = dst_p + static_cast<int64_t>(p_idx) * pts_per_path;
-      const int32_t n_cp = pt_cnt < pts_per_path ? pt_cnt : pts_per_path;
-      float l_arc = 0.0f;
-      for (int32_t k = 0; k < n_cp; ++k) {
-        if (k > 0) {
-          const float dx = __fsub_rn(f_pp_x[pt_off + k], f_pp_x[pt_off + k - 1]);
-          const float dy = __fsub_rn(f_pp_y[pt_off + k], f_pp_y[pt_off + k - 1]);
-          l_arc = __fadd_rn(l_arc, sqrtf(__fadd_rn(__fmul_rn(dx, dx), __fmul_rn(dy, dy))));
+    const int32_t stride = (blockDim.x > 1) ? static_cast<int32_t>(blockDim.x - 1) : 1;
+    for (int32_t f = tid - 1; f < pf_cnt; f += stride) {
+      const int32_t* ph = i_pf_hdr + static_cast<int64_t>(f) * 4;
+      const int32_t p_idx = ph[0];
+      const int32_t pt_off = ph[1];
+      const int32_t pt_cnt = ph[2];
+      const int32_t pid = ph[3];
+      if (p_idx >= 1 && p_idx < num_paths) {
+        const int64_t base_p = dst_p + static_cast<int64_t>(p_idx) * pts_per_path;
+        const int32_t n_cp = pt_cnt < pts_per_path ? pt_cnt : pts_per_path;
+        float l_arc = 0.0f;
+        for (int32_t k = 0; k < n_cp; ++k) {
+          if (k > 0) {
+            const float dx = __fsub_rn(f_pp_x[pt_off + k], f_pp_x[pt_off + k - 1]);
+            const float dy = __fsub_rn(f_pp_y[pt_off + k], f_pp_y[pt_off + k - 1]);
+            l_arc = __fadd_rn(l_arc, sqrtf(__fadd_rn(__fmul_rn(dx, dx), __fmul_rn(dy, dy))));
+          }
+          p_x[base_p + k] = f_pp_x[pt_off + k];
+          p_y[base_p + k] = f_pp_y[pt_off + k];
+          p_z[base_p + k] = f_pp_z[pt_off + k];
+          p_id[base_p + k] = pid;
+          p_valid[base_p + k] = 1;
+          p_arc[base_p + k] = l_arc;
         }
-        p_x[base_p + k] = f_pp_x[pt_off + k];
-        p_y[base_p + k] = f_pp_y[pt_off + k];
-        p_z[base_p + k] = f_pp_z[pt_off + k];
-        p_id[base_p + k] = pid;
-        p_valid[base_p + k] = 1;
-        p_arc[base_p + k] = l_arc;
       }
     }
   }

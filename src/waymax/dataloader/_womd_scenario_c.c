@@ -553,6 +553,7 @@ static void parse_scenario_to_scratch(
   int sdc_idx = 0, cur_t = 10, n_ooi = 0;
   int max_ttp_set = 0;
   int have_pre_sdc = 0;
+  int all_feats_used_pre_sdc = 1;
   int pre_sdc_idx = -1;
   float pre_sdc_x0 = 0.0f, pre_sdc_y0 = 0.0f;
   for (int t = 0; t < MAX_T; ++t) pm->ts_us[t] = t * 100000;
@@ -582,6 +583,9 @@ static void parse_scenario_to_scratch(
           }
         }
         have_pre_sdc = 1;
+      }
+      if (!have_pre_sdc) {
+        all_feats_used_pre_sdc = 0;
       }
       const float sx_pre = pre_sdc_x0, sy_pre = pre_sdc_y0;
       float f_md2 = 1e30f;
@@ -852,8 +856,8 @@ static void parse_scenario_to_scratch(
     }
   }
 
-  /* Recompute min_dist2 only if SDC coords were unavailable or changed after fn=8. */
-  if (!have_pre_sdc || pre_sdc_idx != sdc_idx ||
+  /* Recompute min_dist2 if any feature preceded tracks or SDC coords changed. */
+  if (!all_feats_used_pre_sdc || !have_pre_sdc || pre_sdc_idx != sdc_idx ||
       pre_sdc_x0 != sdc_x0 || pre_sdc_y0 != sdc_y0) {
     for (int i = 0; i < n_feats; ++i) {
       int off = feats[i].pt_off, cnt = feats[i].pt_cnt;
@@ -1470,7 +1474,9 @@ typedef struct {
   pthread_mutex_t mu;
   pthread_cond_t cv_start;
   pthread_cond_t cv_done;
+  int pool_sync_init;
   int pool_started;
+  int n_threads_started;
   int gen;
   int active_workers;
 #endif
@@ -1732,22 +1738,28 @@ static int gather_batch_spans(ScenarioReaderObject *self, int B, int pad_last) {
 
 static void ScenarioReader_close_internal(ScenarioReaderObject *self) {
 #if WAYMAX_HAVE_POSIX
-  if (self->pool_started) {
+  if (self->n_threads_started > 0) {
     pthread_mutex_lock(&self->mu);
     self->job.phase = -1;
     self->gen++;
     pthread_cond_broadcast(&self->cv_start);
     pthread_mutex_unlock(&self->mu);
-    for (int i = 0; i < self->num_workers - 1; ++i) {
+    for (int i = 0; i < self->n_threads_started; ++i) {
       pthread_join(self->threads[i], NULL);
     }
+    self->n_threads_started = 0;
+  }
+  if (self->threads) {
     free(self->threads);
     self->threads = NULL;
+  }
+  if (self->pool_sync_init) {
     pthread_mutex_destroy(&self->mu);
     pthread_cond_destroy(&self->cv_start);
     pthread_cond_destroy(&self->cv_done);
-    self->pool_started = 0;
+    self->pool_sync_init = 0;
   }
+  self->pool_started = 0;
 #endif
   release_held_shards(self);
   free(self->held_shards);
@@ -1856,6 +1868,8 @@ static int ScenarioReader_init(ScenarioReaderObject *self, PyObject *args, PyObj
     pthread_mutex_init(&self->mu, NULL);
     pthread_cond_init(&self->cv_start, NULL);
     pthread_cond_init(&self->cv_done, NULL);
+    self->pool_sync_init = 1;
+    self->n_threads_started = 0;
     self->gen = 0;
     self->active_workers = 0;
     self->threads = (pthread_t *)calloc((size_t)(num_workers - 1), sizeof(pthread_t));
@@ -1876,6 +1890,7 @@ static int ScenarioReader_init(ScenarioReaderObject *self, PyObject *args, PyObj
         PyErr_SetString(PyExc_RuntimeError, "Failed to start C worker thread");
         return -1;
       }
+      self->n_threads_started++;
     }
     self->pool_started = 1;
   }
@@ -2097,6 +2112,9 @@ static PyObject *ScenarioReader_next_batch_dense(ScenarioReaderObject *self, PyO
     self->job.spans = self->spans;
     self->job.dense_sids = sids_buf;
     run_parallel_phase(self, 3);
+    if (self->job.err != 0) {
+      err_code = -4;
+    }
     release_held_shards(self);
   }
   Py_END_ALLOW_THREADS

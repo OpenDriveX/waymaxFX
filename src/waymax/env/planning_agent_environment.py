@@ -60,6 +60,7 @@ def _can_use_fused_all7_sdc_cuda(
   """Returns (eligible, kim_dt, kim_max_acc, kim_max_steer) for fused all-7 CUDA."""
   if (
       _mode.is_math_exact()
+      or state.roadgraph_points is None
       or state.sdc_paths is None
       or state.sim_trajectory.num_objects <= 0
       or state.sim_trajectory.num_timesteps < 2
@@ -695,34 +696,36 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
       )
       sim_t = state.sim_trajectory
       log_t = state.log_trajectory
+      f32_step_arrays = (
+          sim_t.x,
+          sim_t.y,
+          sim_t.z,
+          sim_t.vel_x,
+          sim_t.vel_y,
+          sim_t.yaw,
+          sim_t.length,
+          sim_t.width,
+          sim_t.height,
+          log_t.x,
+          log_t.y,
+          log_t.vel_x,
+          log_t.vel_y,
+          log_t.yaw,
+          action.data,
+      )
       if (
           is_builtin_bicycle
           and not _mode.is_math_exact()
           and sim_t.num_objects > 0
           and sim_t.num_timesteps > 0
-          and action.data.shape[-1] == 2
-          and sim_t.x.dtype == jnp.float32
-          and log_t.x.dtype == jnp.float32
-          and action.data.dtype == jnp.float32
+          and action.data.shape == (*state.shape, 2)
+          and all(a.dtype == jnp.float32 for a in f32_step_arrays)
           and sim_t.timestamp_micros.dtype == jnp.int32
           and log_t.timestamp_micros.dtype == jnp.int32
-          and _ck.can_use_cuda_ffi(
-              sim_t.x,
-              sim_t.y,
-              sim_t.z,
-              sim_t.vel_x,
-              sim_t.vel_y,
-              sim_t.yaw,
-              sim_t.length,
-              sim_t.width,
-              sim_t.height,
-              log_t.x,
-              log_t.y,
-              log_t.vel_x,
-              log_t.vel_y,
-              log_t.yaw,
-              action.data,
-          )
+          and sim_t.valid.dtype == jnp.bool_
+          and log_t.valid.dtype == jnp.bool_
+          and planning_agent_controlled.dtype == jnp.bool_
+          and _ck.can_use_cuda_ffi(*f32_step_arrays)
       ):
         u11 = _ck.bicycle_step_sdc_inplace_cuda(
             sim_t.x,
