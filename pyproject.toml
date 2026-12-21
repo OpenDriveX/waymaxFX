@@ -58,7 +58,7 @@ where = ["src"]
 include = ["waymax*"]
 
 [tool.setuptools.package-data]
-waymax = ["py.typed", "dataloader/testdata/*"]
+waymax = ["py.typed", "dataloader/testdata/*", "_cuda_kernels.cu"]
 
 [tool.pytest.ini_options]
 python_files = ["*_test.py", "test_*.py"]

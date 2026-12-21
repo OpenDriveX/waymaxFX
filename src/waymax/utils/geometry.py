@@ -287,6 +287,43 @@ def _unpack_obb(bboxes: jax.Array):
   return x, y, hl, hw, jnp.cos(yaw), jnp.sin(yaw)
 
 
+def _upstream_4corner_overlap(
+    bboxes_a: jax.Array, bboxes_b: jax.Array
+) -> jax.Array:
+  """Exact upstream 4-corner global-coordinate projection SAT (algo_exact)."""
+  corners_a = corners_from_bboxes(bboxes_a)
+  corners_b = corners_from_bboxes(bboxes_b)
+
+  def _proj_overlap(first_yaw, c_first, c_second):
+    c = jnp.cos(first_yaw)
+    s = jnp.sin(first_yaw)
+    # normals_t = [[c, -s], [s, c]]
+    # axis 0: x*c + y*s, axis 1: x*(-s) + y*c
+    pa0 = c_first[..., 0] * c[..., jnp.newaxis] + c_first[..., 1] * s[..., jnp.newaxis]
+    pa1 = c_first[..., 0] * (-s[..., jnp.newaxis]) + c_first[..., 1] * c[..., jnp.newaxis]
+    pb0 = c_second[..., 0] * c[..., jnp.newaxis] + c_second[..., 1] * s[..., jnp.newaxis]
+    pb1 = c_second[..., 0] * (-s[..., jnp.newaxis]) + c_second[..., 1] * c[..., jnp.newaxis]
+    d0 = jnp.minimum(jnp.max(pa0, axis=-1), jnp.max(pb0, axis=-1)) - jnp.maximum(
+        jnp.min(pa0, axis=-1), jnp.min(pb0, axis=-1)
+    )
+    d1 = jnp.minimum(jnp.max(pa1, axis=-1), jnp.max(pb1, axis=-1)) - jnp.maximum(
+        jnp.min(pa1, axis=-1), jnp.min(pb1, axis=-1)
+    )
+    return (d0 > 0) & (d1 > 0)
+
+  non_deg = (
+      (bboxes_a[..., 2] != 0.0)
+      & (bboxes_a[..., 3] != 0.0)
+      & (bboxes_b[..., 2] != 0.0)
+      & (bboxes_b[..., 3] != 0.0)
+  )
+  return (
+      non_deg
+      & _proj_overlap(bboxes_a[..., 4], corners_a, corners_b)
+      & _proj_overlap(bboxes_b[..., 4], corners_b, corners_a)
+  )
+
+
 def has_overlap(bboxes_a: jax.Array, bboxes_b: jax.Array) -> jax.Array:
   """Checks if 5 dof bboxes (with any prefix shape) overlap with each other."""
   chex.assert_shape(bboxes_a, (..., 5))

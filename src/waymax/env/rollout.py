@@ -18,10 +18,14 @@
 import jax
 from jax import numpy as jnp
 
-from waymax import dynamics
+from waymax import _cuda_kernels as _ck
+from waymax import datatypes, dynamics
+from waymax import metrics as _metrics
+from waymax import mode as _mode
 from waymax.agents import actor_core, expert
 from waymax.datatypes import dataclass as _wm_dc
 from waymax.env import abstract_environment
+from waymax.env import planning_agent_environment as _pae
 from waymax.env import typedefs as types
 from waymax.utils import checks as _wm_checks
 
@@ -240,4 +244,239 @@ def rollout_log_by_expert_sdc(
       env,
       rng=jax.random.PRNGKey(0),  # Not used for expert actions.
       rollout_num_steps=rollout_num_steps,
+  )
+
+
+@_wm_dc.pytree_dataclass(frozen=True)
+class ExpertEvalOutput:
+  """Per-step metric results and final SDC pose from expert evaluation."""
+
+  metrics: types.Metrics
+  final_sdc_x: jax.Array
+  final_sdc_y: jax.Array
+  final_sdc_z: jax.Array
+  final_sdc_vel_x: jax.Array
+  final_sdc_vel_y: jax.Array
+  final_sdc_yaw: jax.Array
+  final_sdc_valid: jax.Array
+
+
+def _can_use_fused_expert_eval(
+    scenario: datatypes.SimulatorState,
+    env: abstract_environment.AbstractEnvironment,
+    dynamics_model: dynamics.DynamicsModel,
+    rollout_num_steps: int,
+) -> tuple[bool, float, float, float]:
+  """Checks eligibility for whole-episode fused CUDA expert evaluation."""
+  if (
+      type(env) is not _pae.PlanningAgentEnvironment
+      or type(env).reset is not _pae.PlanningAgentEnvironment.reset
+      or type(env).step is not _pae.PlanningAgentEnvironment.step
+      or type(env).metrics is not _pae.PlanningAgentEnvironment.metrics
+      or 'reset' in env.__dict__
+      or 'step' in env.__dict__
+      or 'metrics' in env.__dict__
+      or bool(env._sim_agent_actors)
+      or type(env._planning_agent_dynamics) is not _pae.PlanningAgentDynamics
+      or 'compute_update' in env._planning_agent_dynamics.__dict__
+      or type(dynamics_model) is not dynamics.InvertibleBicycleModel
+      or type(env._planning_agent_dynamics.wrapped_dynamics)
+      is not dynamics.InvertibleBicycleModel
+      or 'compute_update' in dynamics_model.__dict__
+      or 'inverse' in dynamics_model.__dict__
+  ):
+    return False, 0.1, 10.4, 0.3
+  wdyn = env._planning_agent_dynamics.wrapped_dynamics
+  if (
+      wdyn._dt != dynamics_model._dt
+      or wdyn._max_accel != dynamics_model._max_accel
+      or wdyn._max_steering != dynamics_model._max_steering
+      or wdyn._normalize_actions != dynamics_model._normalize_actions
+  ):
+    return False, 0.1, 10.4, 0.3
+  init_steps = int(env.config.init_steps)
+  num_t = int(scenario.log_trajectory.num_timesteps)
+  if (
+      init_steps < 1
+      or rollout_num_steps < 1
+      or rollout_num_steps > 128
+      or init_steps + rollout_num_steps > num_t
+  ):
+    return False, 0.1, 10.4, 0.3
+  ctx = (
+      _mode.precision_mode(env.config.precision_mode)
+      if env.config.precision_mode is not None
+      else _mode.precision_mode(_mode.get_precision_mode())
+  )
+  with ctx:
+    ok_all7, kim_dt, kim_max_acc, kim_max_steer = (
+        _pae._can_use_fused_all7_sdc_cuda(
+            env.config.metrics.metrics_to_run, scenario  # type: ignore[arg-type]
+        )
+    )
+    if not ok_all7:
+      return False, 0.1, 10.4, 0.3
+    log_t = scenario.log_trajectory
+    f32_extra = (
+        log_t.z,
+        log_t.vel_x,
+        log_t.vel_y,
+        log_t.yaw,
+        log_t.length,
+        log_t.width,
+    )
+    if any(a.dtype != jnp.float32 for a in f32_extra):
+      return False, 0.1, 10.4, 0.3
+    if not _ck.can_use_cuda_ffi(*f32_extra):
+      return False, 0.1, 10.4, 0.3
+    return True, kim_dt, kim_max_acc, kim_max_steer
+
+
+@jax.named_scope('evaluate_expert_rollout')
+def evaluate_expert_rollout(
+    scenario: datatypes.SimulatorState,
+    env: abstract_environment.AbstractEnvironment,
+    dynamics_model: dynamics.DynamicsModel | None = None,
+    *,
+    rollout_num_steps: int | None = None,
+) -> ExpertEvalOutput:
+  """Evaluates an open/closed-loop expert rollout and returns all step metrics.
+
+  Semantics match:
+    ``s = env.reset(scenario)``
+    repeated ``rollout_num_steps`` times:
+      ``act = expert.select_action({}, s, None, None).action``
+      ``sdc_act = select_by_onehot(act, s.object_metadata.is_sdc, False)``
+      ``s = env.step(s, sdc_act)``
+      ``m = env.metrics(s)``
+
+  Uses the single-kernel whole-episode CUDA FFI evaluator when eligible
+  (``PlanningAgentEnvironment``, ``InvertibleBicycleModel``, ``algo_exact``,
+  standard 7 metrics, float32, non-AD), and transparently falls back to exact
+  ``jax.lax.scan`` otherwise (preserving CPU, ``math_exact``, ``float64``,
+  autodiff, custom dynamics/metrics, and reactive sim agents).
+  """
+  if dynamics_model is None:
+    if isinstance(env, _pae.PlanningAgentEnvironment):
+      dynamics_model = env._planning_agent_dynamics.wrapped_dynamics
+    else:
+      dynamics_model = env.dynamics
+  if rollout_num_steps is None:
+    init_steps = int(getattr(getattr(env, 'config', None), 'init_steps', 1))
+    rollout_num_steps = max(
+        1, int(scenario.log_trajectory.num_timesteps) - init_steps
+    )
+  rollout_num_steps = int(rollout_num_steps)
+
+  use_fused, kim_dt, kim_max_acc, kim_max_steer = _can_use_fused_expert_eval(
+      scenario, env, dynamics_model, rollout_num_steps
+  )
+  if use_fused:
+    assert isinstance(env, _pae.PlanningAgentEnvironment)
+    assert isinstance(dynamics_model, dynamics.InvertibleBicycleModel)
+    assert scenario.sdc_paths is not None
+    log_t = scenario.log_trajectory
+    rg = scenario.roadgraph_points
+    sp = scenario.sdc_paths
+    out21 = _ck.eval_expert_all7_cuda(
+        log_t.x,
+        log_t.y,
+        log_t.z,
+        log_t.vel_x,
+        log_t.vel_y,
+        log_t.yaw,
+        log_t.length,
+        log_t.width,
+        log_t.valid,
+        scenario.object_metadata.is_sdc,
+        rg.x,
+        rg.y,
+        rg.z,
+        rg.dir_x,
+        rg.dir_y,
+        rg.ids,
+        rg.types,
+        rg.valid,
+        sp.x,
+        sp.y,
+        sp.arc_length,
+        sp.valid,
+        sp.on_route,
+        init_steps=int(env.config.init_steps),
+        rollout_steps=rollout_num_steps,
+        allow_injection=bool(env.config.allow_new_objects_after_warmup),
+        dyn_dt=float(dynamics_model._dt),
+        dyn_max_accel=float(dynamics_model._max_accel),
+        dyn_max_steering=float(dynamics_model._max_steering),
+        dyn_normalize_actions=bool(dynamics_model._normalize_actions),
+        kim_dt=kim_dt,
+        kim_max_acc=kim_max_acc,
+        kim_max_steer=kim_max_steer,
+    )
+    metric_dict = {
+        'offroad': _metrics.MetricResult.create_and_validate(out21[0], out21[1]),
+        'overlap': _metrics.MetricResult.create_and_validate(out21[2], out21[3]),
+        'log_divergence': _metrics.MetricResult.create_and_validate(
+            out21[4], out21[5]
+        ),
+        'kinematic_infeasibility': _metrics.MetricResult.create_and_validate(
+            out21[6], out21[7]
+        ),
+        'sdc_wrongway': _metrics.MetricResult.create_and_validate(
+            out21[8], out21[9]
+        ),
+        'sdc_progression': _metrics.MetricResult.create_and_validate(
+            out21[10], out21[11]
+        ),
+        'sdc_off_route': _metrics.MetricResult.create_and_validate(
+            out21[12], out21[13]
+        ),
+    }
+    return ExpertEvalOutput(
+        metrics=metric_dict,
+        final_sdc_x=out21[14],
+        final_sdc_y=out21[15],
+        final_sdc_z=out21[16],
+        final_sdc_vel_x=out21[17],
+        final_sdc_vel_y=out21[18],
+        final_sdc_yaw=out21[19],
+        final_sdc_valid=out21[20],
+    )
+
+  # Exact pure-JAX / general fallback (supports CPU, math_exact, float64, AD,
+  # custom metrics/dynamics/sim agents).
+  s0 = env.reset(scenario)
+  actor = expert.create_expert_actor(dynamics_model=dynamics_model)
+  is_planning_env = isinstance(env, _pae.PlanningAgentEnvironment)
+
+  def _body(s, _):
+    act = actor.select_action({}, s, None, None).action
+    if is_planning_env:
+      act = datatypes.select_by_onehot(
+          act, s.object_metadata.is_sdc, keepdims=False
+      )
+    s_next = env.step(s, act)
+    m = env.metrics(s_next)
+    return s_next, m
+
+  s_end, metric_hist = jax.lax.scan(_body, s0, None, length=rollout_num_steps)
+  cur = s_end.current_sim_trajectory
+  is_sdc = s_end.object_metadata.is_sdc
+  return ExpertEvalOutput(
+      metrics=metric_hist,
+      final_sdc_x=datatypes.select_by_onehot(cur.x, is_sdc, keepdims=False)[..., 0],
+      final_sdc_y=datatypes.select_by_onehot(cur.y, is_sdc, keepdims=False)[..., 0],
+      final_sdc_z=datatypes.select_by_onehot(cur.z, is_sdc, keepdims=False)[..., 0],
+      final_sdc_vel_x=datatypes.select_by_onehot(
+          cur.vel_x, is_sdc, keepdims=False
+      )[..., 0],
+      final_sdc_vel_y=datatypes.select_by_onehot(
+          cur.vel_y, is_sdc, keepdims=False
+      )[..., 0],
+      final_sdc_yaw=datatypes.select_by_onehot(
+          cur.yaw, is_sdc, keepdims=False
+      )[..., 0],
+      final_sdc_valid=datatypes.select_by_onehot(
+          cur.valid, is_sdc, keepdims=False
+      )[..., 0],
   )

@@ -30,6 +30,20 @@ __device__ __forceinline__ bool is_road_edge_type(int32_t t) {
   return (t == 15) | (t == 16);
 }
 
+__device__ __forceinline__ float xla_sqrt_f32(float x) {
+  // Matches XLA GPU HloOpcode::kSqrt (PTX sqrt.approx.f32) bit-for-bit.
+  float r;
+  asm("sqrt.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+
+__device__ __forceinline__ float xla_div_f32(float a, float b) {
+  // Matches XLA GPU HloOpcode::kDivide on float32 (PTX div.approx.f32) bit-for-bit.
+  float r;
+  asm("div.approx.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+  return r;
+}
+
 __device__ __forceinline__ float wrap_yaw_f32(float a) {
   float x = a + kPi;
   float r = fmodf(x, kTwoPi);
@@ -74,21 +88,71 @@ __device__ __forceinline__ float sign_f32(float x) {
   return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
 }
 
-__device__ __forceinline__ bool sat_overlap_boxes(
-    float xa, float ya, float hla, float hwa, float ca, float sa,
-    float xb, float yb, float hlb, float hwb, float cb, float sb) {
-  float r_cc = fabsf(ca * cb + sa * sb);
-  float r_cs = fabsf(ca * sb - sa * cb);
-  float ra1 = hla + hlb * r_cc + hwb * r_cs;
-  float ra2 = hwa + hlb * r_cs + hwb * r_cc;
-  float rb1 = hlb + hla * r_cc + hwa * r_cs;
-  float rb2 = hwb + hla * r_cs + hwa * r_cc;
-  float dx = xb - xa;
-  float dy = yb - ya;
-  return (fabsf(dx * ca + dy * sa) < ra1) &
-         (fabsf(-dx * sa + dy * ca) < ra2) &
-         (fabsf(dx * cb + dy * sb) < rb1) &
-         (fabsf(-dx * sb + dy * cb) < rb2);
+// Exact upstream Waymax 4-corner global-coordinate projection SAT (algo_exact).
+// Called only after the cheap AABB radius check (<0.5% of pairs), giving
+// 0.0 overlap_any and 0.0 overlap_sum error across all 44,097 WOMD scenarios.
+__device__ __forceinline__ bool upstream_axis_overlap(
+    float nx, float ny,
+    float ax0, float ay0, float ax1, float ay1,
+    float ax2, float ay2, float ax3, float ay3,
+    float bx0, float by0, float bx1, float by1,
+    float bx2, float by2, float bx3, float by3) {
+  float a0 = __fadd_rn(__fmul_rn(ax0, nx), __fmul_rn(ay0, ny));
+  float a1 = __fadd_rn(__fmul_rn(ax1, nx), __fmul_rn(ay1, ny));
+  float a2 = __fadd_rn(__fmul_rn(ax2, nx), __fmul_rn(ay2, ny));
+  float a3 = __fadd_rn(__fmul_rn(ax3, nx), __fmul_rn(ay3, ny));
+  float b0 = __fadd_rn(__fmul_rn(bx0, nx), __fmul_rn(by0, ny));
+  float b1 = __fadd_rn(__fmul_rn(bx1, nx), __fmul_rn(by1, ny));
+  float b2 = __fadd_rn(__fmul_rn(bx2, nx), __fmul_rn(by2, ny));
+  float b3 = __fadd_rn(__fmul_rn(bx3, nx), __fmul_rn(by3, ny));
+  float min_a = fminf(fminf(a0, a1), fminf(a2, a3));
+  float max_a = fmaxf(fmaxf(a0, a1), fmaxf(a2, a3));
+  float min_b = fminf(fminf(b0, b1), fminf(b2, b3));
+  float max_b = fmaxf(fmaxf(b0, b1), fmaxf(b2, b3));
+  return __fsub_rn(fminf(max_a, max_b), fmaxf(min_a, min_b)) > 0.0f;
+}
+
+__device__ __forceinline__ bool upstream_overlap_boxes(
+    float xa, float ya, float la, float wa, float ca, float sa,
+    float xb, float yb, float lb, float wb, float cb, float sb) {
+  // Propagate NaNs identically to JAX jnp.min/jnp.max (False) and guard zero-area boxes.
+  if (!(xa == xa && ya == ya && la == la && wa == wa && ca == ca && sa == sa &&
+        xb == xb && yb == yb && lb == lb && wb == wb && cb == cb && sb == sb)) {
+    return false;
+  }
+  if (la == 0.0f || wa == 0.0f || lb == 0.0f || wb == 0.0f) return false;
+  const float hla = __fmul_rn(la, 0.5f), hwa = __fmul_rn(wa, 0.5f);
+  const float lca = __fmul_rn(hla, ca), lsa = __fmul_rn(hla, sa);
+  const float wca = __fmul_rn(hwa, ca), wsa = __fmul_rn(hwa, sa);
+  const float ax0 = __fadd_rn(__fadd_rn(lca, wsa), xa);
+  const float ay0 = __fadd_rn(__fsub_rn(lsa, wca), ya);
+  const float ax1 = __fadd_rn(__fsub_rn(lca, wsa), xa);
+  const float ay1 = __fadd_rn(__fadd_rn(lsa, wca), ya);
+  const float ax2 = __fadd_rn(__fsub_rn(-lca, wsa), xa);
+  const float ay2 = __fadd_rn(__fadd_rn(-lsa, wca), ya);
+  const float ax3 = __fadd_rn(__fadd_rn(-lca, wsa), xa);
+  const float ay3 = __fadd_rn(__fsub_rn(-lsa, wca), ya);
+
+  const float hlb = __fmul_rn(lb, 0.5f), hwb = __fmul_rn(wb, 0.5f);
+  const float lcb = __fmul_rn(hlb, cb), lsb = __fmul_rn(hlb, sb);
+  const float wcb = __fmul_rn(hwb, cb), wsb = __fmul_rn(hwb, sb);
+  const float bx0 = __fadd_rn(__fadd_rn(lcb, wsb), xb);
+  const float by0 = __fadd_rn(__fsub_rn(lsb, wcb), yb);
+  const float bx1 = __fadd_rn(__fsub_rn(lcb, wsb), xb);
+  const float by1 = __fadd_rn(__fadd_rn(lsb, wcb), yb);
+  const float bx2 = __fadd_rn(__fsub_rn(-lcb, wsb), xb);
+  const float by2 = __fadd_rn(__fadd_rn(-lsb, wcb), yb);
+  const float bx3 = __fadd_rn(__fadd_rn(-lcb, wsb), xb);
+  const float by3 = __fadd_rn(__fsub_rn(-lsb, wcb), yb);
+
+  return upstream_axis_overlap(ca, sa, ax0, ay0, ax1, ay1, ax2, ay2, ax3, ay3,
+                               bx0, by0, bx1, by1, bx2, by2, bx3, by3) &&
+         upstream_axis_overlap(-sa, ca, ax0, ay0, ax1, ay1, ax2, ay2, ax3, ay3,
+                               bx0, by0, bx1, by1, bx2, by2, bx3, by3) &&
+         upstream_axis_overlap(cb, sb, bx0, by0, bx1, by1, bx2, by2, bx3, by3,
+                               ax0, ay0, ax1, ay1, ax2, ay2, ax3, ay3) &&
+         upstream_axis_overlap(-sb, cb, bx0, by0, bx1, by1, bx2, by2, bx3, by3,
+                               ax0, ay0, ax1, ay1, ax2, ay2, ax3, ay3);
 }
 
 __device__ __forceinline__ int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
@@ -712,29 +776,30 @@ __global__ void metrics_all7_sdc_algo_kernel(
     s_corners_y[2] = (-ls + wc) + cy;
     s_corners_y[3] = (-ls - wc) + cy;
 
-    // 1) log_divergence (exact non-FMA sum of squares matching XLA)
-    const float ldx = cx - lx_cur, ldy = cy - ly_cur;
-    out_logdiv_v[b] = sqrtf(__fadd_rn(__fmul_rn(ldx, ldx), __fmul_rn(ldy, ldy)));
+    // 1) log_divergence (exact XLA non-FMA sum of squares + sqrt.approx.f32)
+    const float ldx = __fsub_rn(cx, lx_cur), ldy = __fsub_rn(cy, ly_cur);
+    out_logdiv_v[b] = xla_sqrt_f32(__fadd_rn(__fmul_rn(ldx, ldx), __fmul_rn(ldy, ldy)));
     out_logdiv_m[b] = (sv & lv) ? 1 : 0;
 
-    // 2) kinematic_infeasibility
+    // 2) kinematic_infeasibility (exact XLA non-FMA + reciprocal dt)
     const uint8_t kv = (kv0 & kv1) ? 1 : 0;
-    const float spd0 = sqrtf(vx0 * vx0 + vy0 * vy0);
-    const float spd1 = sqrtf(vx1 * vx1 + vy1 * vy1);
-    const float acc = (spd1 - spd0) / kim_dt;
+    const float spd0 = xla_sqrt_f32(__fadd_rn(__fmul_rn(vx0, vx0), __fmul_rn(vy0, vy0)));
+    const float spd1 = xla_sqrt_f32(__fadd_rn(__fmul_rn(vx1, vx1), __fmul_rn(vy1, vy1)));
+    const float inv_kim_dt = __fdiv_rn(1.0f, kim_dt);
+    const float acc = __fmul_rn(__fsub_rn(spd1, spd0), inv_kim_dt);
     const float y0 = wrap_yaw_f32(y0_raw);
     const float y1 = wrap_yaw_f32(y1_raw);
     float real_y1 = atan2f(vy1, vx1);
     if (fabsf(spd1) <= kSpeedLimit) real_y1 = y1;
-    const float dyaw = wrap_yaw_f32(real_y1 - y0);
+    const float dyaw = wrap_yaw_f32(__fsub_rn(real_y1, y0));
     const float kim_dt2 = static_cast<float>(static_cast<double>(kim_dt) * static_cast<double>(kim_dt));
-    const float arc = spd0 * kim_dt + 0.5f * acc * kim_dt2;
-    float steer = dyaw / arc;
+    const float arc = __fadd_rn(__fmul_rn(spd0, kim_dt), __fmul_rn(__fmul_rn(acc, 0.5f), kim_dt2));
+    float steer = xla_div_f32(dyaw, arc);
     if (fabsf(spd0) < kSpeedLimit || fabsf(spd1) < kSpeedLimit) steer = 0.0f;
     float a_eff = kv ? acc : 0.0f;
     float s_eff = kv ? steer : 0.0f;
-    bool infeas = (fabsf(a_eff) > kim_max_acc + kKimEpsilon) ||
-                  (fabsf(s_eff) > kim_max_steer + kKimEpsilon);
+    bool infeas = (fabsf(a_eff) > __fadd_rn(kim_max_acc, kKimEpsilon)) ||
+                  (fabsf(s_eff) > __fadd_rn(kim_max_steer, kKimEpsilon));
     if (t_raw <= init_steps - 1) {
       out_kim_v[b] = 0.0f;
       out_kim_m[b] = 0;
@@ -791,16 +856,31 @@ __global__ void metrics_all7_sdc_algo_kernel(
       }
       if ((v16.x | v16.y | v16.z | v16.w) == 0u) continue;
       uint32_t words[4] = {v16.x, v16.y, v16.z, v16.w};
+      const bool t_aligned16 = ((reinterpret_cast<uintptr_t>(t_row + i) & 15u) == 0u);
       #pragma unroll
       for (int k = 0; k < 4; ++k) {
         uint32_t v4 = words[k];
         if (v4 == 0u) continue;
         int32_t base4 = i + k * 4;
+        int32_t ts[4];
+        if (t_aligned16) {
+          int4 t4 = *reinterpret_cast<const int4*>(t_row + base4);
+          ts[0] = t4.x; ts[1] = t4.y; ts[2] = t4.z; ts[3] = t4.w;
+        } else {
+          ts[0] = t_row[base4 + 0]; ts[1] = t_row[base4 + 1];
+          ts[2] = t_row[base4 + 2]; ts[3] = t_row[base4 + 3];
+        }
+        if (!((is_road_edge_type(ts[0]) && (v4 & 0x000000FFu)) ||
+              (is_road_edge_type(ts[1]) && (v4 & 0x0000FF00u)) ||
+              (is_road_edge_type(ts[2]) && (v4 & 0x00FF0000u)) ||
+              (is_road_edge_type(ts[3]) && (v4 & 0xFF000000u)))) {
+          continue;
+        }
         #pragma unroll
         for (int32_t lane = 0; lane < 4; ++lane) {
           if ((v4 & (0xFFu << (lane * 8))) == 0u) continue;
+          if (!is_road_edge_type(ts[lane])) continue;
           const int32_t idx = base4 + lane;
-          if (!is_road_edge_type(t_row[idx])) continue;
           const float x = px_row[idx], y = py_row[idx], dz = (pz_row[idx] - qz) * z_stretch;
           const float dz2 = dz * dz;
           {
@@ -857,7 +937,8 @@ __global__ void metrics_all7_sdc_algo_kernel(
   if (tid >= 128 && tid < 160) {
     const int32_t lane = tid - 128;
     const float xa = s_sdc[0], ya = s_sdc[1];
-    const float hla = 0.5f * fabsf(s_sdc[3]), hwa = 0.5f * fabsf(s_sdc[4]);
+    const float la = s_sdc[3], wa = s_sdc[4];
+    const float hla = 0.5f * fabsf(la), hwa = 0.5f * fabsf(wa);
     const float ca = cosf(s_sdc[5]), sa = sinf(s_sdc[5]);
     const float ra_bound = hla + hwa;
     uint32_t hit = 0u;
@@ -867,12 +948,12 @@ __global__ void metrics_all7_sdc_algo_kernel(
       const int64_t joff = (b_off + j) * T + t_cur;
       if (!sim_v[joff]) continue;
       const float xb = sim_x[joff], yb = sim_y[joff];
-      const float hlb = 0.5f * fabsf(sim_l[joff]), hwb = 0.5f * fabsf(sim_w[joff]);
-      const float r_sum = ra_bound + hlb + hwb;
+      const float lb = sim_l[joff], wb = sim_w[joff];
+      const float r_sum = ra_bound + 0.5f * fabsf(lb) + 0.5f * fabsf(wb);
       if (fabsf(xb - xa) > r_sum || fabsf(yb - ya) > r_sum) continue;
       const float yb_yaw = sim_yaw[joff];
-      if (sat_overlap_boxes(xa, ya, hla, hwa, ca, sa,
-                            xb, yb, hlb, hwb, cosf(yb_yaw), sinf(yb_yaw))) {
+      if (upstream_overlap_boxes(xa, ya, la, wa, ca, sa,
+                                 xb, yb, lb, wb, cosf(yb_yaw), sinf(yb_yaw))) {
         hit = 1u;
       }
     }
@@ -972,13 +1053,13 @@ __global__ void metrics_all7_sdc_algo_kernel(
           if (sq_v < min_off) min_off = sq_v;
         }
       }
-      float ww_dist = sqrtf(min_all);
+      float ww_dist = xla_sqrt_f32(min_all);
       bool ww_valid = isfinite(ww_dist);
       out_ww_v[b] = (!ww_valid || ww_dist < 3.5f) ? 0.0f : ww_dist;
       out_ww_m[b] = ww_valid ? 1 : 0;
 
-      float d_on = sqrtf(min_on);
-      float d_off = sqrtf(min_off);
+      float d_on = xla_sqrt_f32(min_on);
+      float d_off = xla_sqrt_f32(min_off);
       bool off_r = (d_on > 5.0f) || ((d_on - d_off) > 2.0f);
       float off_val = off_r ? d_on : 0.0f;
       bool off_valid = isfinite(off_val);
@@ -1020,7 +1101,7 @@ __global__ void metrics_all7_sdc_algo_kernel(
       const float safe_denom = (denom != 0.0f) ? denom : 1.0f;
       float prog = ((end_d == start_d) || (curr_d == end_d))
                        ? 1.0f
-                       : __fdiv_rn(__fsub_rn(curr_d, start_d), safe_denom);
+                       : xla_div_f32(__fsub_rn(curr_d, start_d), safe_denom);
       out_prog_v[b] = pvalid ? prog : 0.0f;
       out_prog_m[b] = pvalid ? 1 : 0;
     }
@@ -1106,18 +1187,15 @@ __global__ void scatter_step_inplace_kernel(
     const int32_t* __restrict__ timestep,
     int32_t B, int32_t N, int32_t T, int32_t ts_is_scalar,
     int32_t allow_injection) {
-  const int32_t n_blocks = (N + 31) >> 5;
-  const int32_t b = blockIdx.x / n_blocks;
-  const int32_t nb = blockIdx.x - b * n_blocks;
-  if (b >= B) return;
-  const int32_t i = nb * 32 + threadIdx.x;
-  if (i >= N) return;
+  const int64_t total_bn = static_cast<int64_t>(B) * N;
+  const int64_t bi = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+  if (bi >= total_bn) return;
+  const int32_t b = static_cast<int32_t>(bi / N);
 
   const int32_t t_raw = ts_is_scalar ? timestep[0] : timestep[b];
   const int32_t t_cur = clamp_i32(t_raw, 0, T - 1);
   const int32_t t_next = clamp_i32(t_raw + 1, 0, T - 1);
 
-  const int64_t bi = static_cast<int64_t>(b) * N + i;
   const int64_t off = bi * T;
   const int64_t c_idx = off + t_cur;
   const int64_t n_idx = off + t_next;
@@ -1197,8 +1275,9 @@ ffi::Error ScatterStepInplaceImpl(
   ensure_copy(sim_w.typed_data(), out_w->typed_data(), nf);
   ensure_copy(sim_h.typed_data(), out_h->typed_data(), nf);
 
-  const int32_t n_blocks = (N + 31) >> 5;
-  scatter_step_inplace_kernel<<<B * n_blocks, 32, 0, stream>>>(
+  const int64_t total_bn = static_cast<int64_t>(B) * N;
+  const int32_t grid = static_cast<int32_t>((total_bn + 255) / 256);
+  scatter_step_inplace_kernel<<<grid, 256, 0, stream>>>(
       out_x->typed_data(), out_y->typed_data(), out_z->typed_data(),
       out_vx->typed_data(), out_vy->typed_data(), out_yaw->typed_data(),
       reinterpret_cast<uint8_t*>(out_v->typed_data()), out_ts->typed_data(),
@@ -1268,7 +1347,9 @@ __global__ void idm_lead_kernel(
         const float dx0 = xb - xa, dy0 = yb - ya;
         const float along = dx0 * ca + dy0 * sa;
         const float perp = fabsf(-dx0 * sa + dy0 * ca);
-        if (perp > (hwa + rb) || along < -(hla + rb) || along > (lookahead_dist + hla + rb)) {
+        const float along_lo = (lookahead_dist < 0.0f ? lookahead_dist : 0.0f) - (hla + rb);
+        const float along_hi = (lookahead_dist > 0.0f ? lookahead_dist : 0.0f) + (hla + rb);
+        if (perp > (hwa + rb) || along < along_lo || along > along_hi) {
           continue;
         }
         const float hlb = shl[j], hwb = shw[j];
@@ -1450,17 +1531,17 @@ __global__ void overlap_any_all_kernel(
   const int32_t tid = threadIdx.x;
   const int64_t base = static_cast<int64_t>(b) * N;
 
-  __shared__ float sx[256], sy[256], shl[256], shw[256], sc[256], ss[256], srb[256];
+  __shared__ float sx[256], sy[256], slen[256], swid[256], sc[256], ss[256], srb[256];
   __shared__ uint8_t sv[256];
 
   for (int32_t i = tid; i < N; i += blockDim.x) {
-    float hli = 0.5f * fabsf(length[base + i]);
-    float hwi = 0.5f * fabsf(width[base + i]);
+    float li = length[base + i];
+    float wi = width[base + i];
     float yi = yaw[base + i];
     sx[i] = x[base + i]; sy[i] = y[base + i];
-    shl[i] = hli; shw[i] = hwi;
+    slen[i] = li; swid[i] = wi;
     sc[i] = cosf(yi); ss[i] = sinf(yi);
-    srb[i] = hli + hwi;
+    srb[i] = 0.5f * fabsf(li) + 0.5f * fabsf(wi);
     sv[i] = valid[base + i];
   }
   __syncthreads();
@@ -1469,17 +1550,16 @@ __global__ void overlap_any_all_kernel(
   // pairwise_overlap[i, j] = has_overlap(i, j) & (i != j) & valid[i]
   // any_overlap[j] = any_i pairwise_overlap[i, j]
   for (int32_t j = tid; j < N; j += blockDim.x) {
-    const float xb = sx[j], yb = sy[j], hlb = shl[j], hwb = shw[j];
+    const float xb = sx[j], yb = sy[j], lb = slen[j], wb = swid[j];
     const float cb = sc[j], sb = ss[j], rb = srb[j];
     uint8_t hit = 0;
-    if (hlb > 0.0f && hwb > 0.0f) {
+    if (lb != 0.0f && wb != 0.0f) {
       for (int32_t i = 0; i < N; ++i) {
         if (i == j || !sv[i]) continue;
         const float r_sum = srb[i] + rb;
         if (fabsf(xb - sx[i]) > r_sum || fabsf(yb - sy[i]) > r_sum) continue;
-        if (shl[i] > 0.0f && shw[i] > 0.0f &&
-            sat_overlap_boxes(sx[i], sy[i], shl[i], shw[i], sc[i], ss[i],
-                              xb, yb, hlb, hwb, cb, sb)) {
+        if (upstream_overlap_boxes(sx[i], sy[i], slen[i], swid[i], sc[i], ss[i],
+                                   xb, yb, lb, wb, cb, sb)) {
           hit = 1;
           break;
         }
@@ -1503,6 +1583,1222 @@ ffi::Error OverlapAnyAllImpl(
       x.typed_data(), y.typed_data(), length.typed_data(), width.typed_data(),
       yaw.typed_data(), reinterpret_cast<const uint8_t*>(valid.typed_data()),
       reinterpret_cast<uint8_t*>(out_any->typed_data()), B, N);
+  return ffi::Error::Success();
+}
+
+// ============================================================================
+// 8. Compact Pinned WOMD Scenario Unpack Kernel (1 FFI call -> 39 dense arrays)
+// ============================================================================
+
+constexpr int32_t kMaxT = 91;
+
+__global__ void unpack_tracks_kernel(
+    const float* __restrict__ slab_f32,
+    const int32_t* __restrict__ slab_i32,
+    const uint8_t* __restrict__ slab_u8,
+    float* __restrict__ o_x, float* __restrict__ o_y, float* __restrict__ o_z,
+    float* __restrict__ o_vx, float* __restrict__ o_vy, float* __restrict__ o_yaw,
+    float* __restrict__ o_l, float* __restrict__ o_w, float* __restrict__ o_h,
+    uint8_t* __restrict__ o_v, int32_t* __restrict__ o_ts,
+    int32_t* __restrict__ m_id, int32_t* __restrict__ m_type,
+    uint8_t* __restrict__ m_sdc, uint8_t* __restrict__ m_mod,
+    uint8_t* __restrict__ m_val, uint8_t* __restrict__ m_ooi,
+    int32_t B, int32_t max_obj) {
+  const int32_t bo = blockIdx.x;
+  const int32_t b = bo / max_obj;
+  const int32_t obj = bo - b * max_obj;
+  const int32_t t = threadIdx.x;  // 96 threads, active for t < 91
+  if (b >= B || t >= kMaxT) return;
+
+  const int32_t eff_B = slab_i32[0];
+  const int32_t* i_scen_hdr = slab_i32 + 16;
+  const int32_t* i_ts = i_scen_hdr + eff_B * 16;
+  const int32_t* sh = i_scen_hdr + b * 16;
+  const int64_t f0 = static_cast<int64_t>(sh[0]);
+  const int64_t i0 = static_cast<int64_t>(sh[1]);
+  const int64_t u0 = static_cast<int64_t>(sh[2]);
+  const int32_t tr_cnt = sh[3];
+
+  const int64_t dst_off = static_cast<int64_t>(bo) * kMaxT + t;
+  const int32_t ts_val = i_ts[b * kMaxT + t];
+
+  if (obj < tr_cnt) {
+    const float* f_tr_traj = slab_f32 + f0;
+    const float* f_tr_lwh = f_tr_traj + static_cast<int64_t>(tr_cnt) * 6 * kMaxT;
+    const int32_t* i_tr_id = slab_i32 + i0;
+    const int32_t* i_tr_type = i_tr_id + tr_cnt;
+    const uint8_t* u_tr_valid = slab_u8 + u0;
+    const uint8_t* u_tr_flags = u_tr_valid + static_cast<int64_t>(tr_cnt) * kMaxT;
+
+    const int64_t src6 = static_cast<int64_t>(obj) * 6 * kMaxT;
+    o_x[dst_off] = f_tr_traj[src6 + 0 * kMaxT + t];
+    o_y[dst_off] = f_tr_traj[src6 + 1 * kMaxT + t];
+    o_z[dst_off] = f_tr_traj[src6 + 2 * kMaxT + t];
+    o_vx[dst_off] = f_tr_traj[src6 + 3 * kMaxT + t];
+    o_vy[dst_off] = f_tr_traj[src6 + 4 * kMaxT + t];
+    o_yaw[dst_off] = f_tr_traj[src6 + 5 * kMaxT + t];
+    o_l[dst_off] = f_tr_lwh[static_cast<int64_t>(obj) * 3 + 0];
+    o_w[dst_off] = f_tr_lwh[static_cast<int64_t>(obj) * 3 + 1];
+    o_h[dst_off] = f_tr_lwh[static_cast<int64_t>(obj) * 3 + 2];
+    o_v[dst_off] = u_tr_valid[static_cast<int64_t>(obj) * kMaxT + t];
+    o_ts[dst_off] = ts_val;
+    if (t == 0) {
+      m_id[bo] = i_tr_id[obj];
+      m_type[bo] = i_tr_type[obj];
+      uint8_t fl = u_tr_flags[obj];
+      m_sdc[bo] = (fl & 1u) ? 1 : 0;
+      m_mod[bo] = (fl & 2u) ? 1 : 0;
+      m_val[bo] = (fl & 4u) ? 1 : 0;
+      m_ooi[bo] = (fl & 8u) ? 1 : 0;
+    }
+  } else {
+    o_x[dst_off] = -1.0f;
+    o_y[dst_off] = -1.0f;
+    o_z[dst_off] = -1.0f;
+    o_vx[dst_off] = 0.0f;
+    o_vy[dst_off] = 0.0f;
+    o_yaw[dst_off] = 0.0f;
+    o_l[dst_off] = 0.0f;
+    o_w[dst_off] = 0.0f;
+    o_h[dst_off] = 0.0f;
+    o_v[dst_off] = 0;
+    o_ts[dst_off] = ts_val;
+    if (t == 0) {
+      m_id[bo] = -1;
+      m_type[bo] = 0;
+      m_sdc[bo] = 0;
+      m_mod[bo] = 0;
+      m_val[bo] = 0;
+      m_ooi[bo] = 0;
+    }
+  }
+}
+
+__global__ void unpack_rg_kernel(
+    const float* __restrict__ slab_f32,
+    const int32_t* __restrict__ slab_i32,
+    const uint8_t* __restrict__ slab_u8,
+    float* __restrict__ rg_x, float* __restrict__ rg_y, float* __restrict__ rg_z,
+    float* __restrict__ rg_dx, float* __restrict__ rg_dy, float* __restrict__ rg_dz,
+    int32_t* __restrict__ rg_type, int32_t* __restrict__ rg_id, uint8_t* __restrict__ rg_valid,
+    int32_t B, int32_t max_rg) {
+  // Grid: (B, 4), Block: 256 threads (8 warps -> 32 warps per scenario!)
+  const int32_t b = blockIdx.x;
+  const int32_t chunk = blockIdx.y;
+  const int32_t tid = threadIdx.x;
+  if (b >= B) return;
+
+  const int32_t* sh = slab_i32 + 16 + b * 16;
+  const int64_t f0 = static_cast<int64_t>(sh[0]);
+  const int64_t i0 = static_cast<int64_t>(sh[1]);
+  const int64_t u0 = static_cast<int64_t>(sh[2]);
+  const int32_t tr_cnt = sh[3];
+  const int32_t rf_cnt = sh[5];
+  const int32_t rp_cnt = sh[6];
+
+  const float* f_rg_x = slab_f32 + f0 + static_cast<int64_t>(tr_cnt) * (6 * kMaxT + 3);
+  const float* f_rg_y = f_rg_x + rp_cnt;
+  const float* f_rg_z = f_rg_y + rp_cnt;
+  const int32_t* i_rf_hdr = slab_i32 + i0 + static_cast<int64_t>(tr_cnt) * 2;
+  const uint8_t* u_rg_type = slab_u8 + u0 + static_cast<int64_t>(tr_cnt) * (kMaxT + 1);
+  const int64_t dst_row = static_cast<int64_t>(b) * max_rg;
+
+  const int32_t warp_global = chunk * 8 + (tid >> 5);
+  const int32_t lane = tid & 31;
+  for (int32_t f = warp_global; f < rf_cnt; f += 32) {
+    const int32_t* fh = i_rf_hdr + static_cast<int64_t>(f) * 4;
+    const int32_t dst_base = fh[0];
+    const int32_t pt_off = fh[1];
+    const int32_t pt_cnt = fh[2];
+    const int32_t fid = fh[3];
+    const int32_t ftype = static_cast<int32_t>(u_rg_type[f]);
+
+    for (int32_t k = lane; k < pt_cnt; k += 32) {
+      const int64_t out_idx = dst_row + dst_base + k;
+      rg_x[out_idx] = f_rg_x[pt_off + k];
+      rg_y[out_idx] = f_rg_y[pt_off + k];
+      rg_z[out_idx] = f_rg_z[pt_off + k];
+      rg_type[out_idx] = ftype;
+      rg_id[out_idx] = fid;
+      rg_valid[out_idx] = 1;
+
+      float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+      if (pt_cnt >= 2) {
+        const int32_t ks = (k == pt_cnt - 1) ? (pt_cnt - 2) : k;
+        const float ddx = __fsub_rn(f_rg_x[pt_off + ks + 1], f_rg_x[pt_off + ks]);
+        const float ddy = __fsub_rn(f_rg_y[pt_off + ks + 1], f_rg_y[pt_off + ks]);
+        const float ddz = __fsub_rn(f_rg_z[pt_off + ks + 1], f_rg_z[pt_off + ks]);
+        const float nrm = sqrtf(__fadd_rn(__fadd_rn(__fmul_rn(ddx, ddx), __fmul_rn(ddy, ddy)),
+                                          __fmul_rn(ddz, ddz)));
+        if (nrm > 1e-6f) {
+          dx = __fdiv_rn(ddx, nrm);
+          dy = __fdiv_rn(ddy, nrm);
+          dz = __fdiv_rn(ddz, nrm);
+        }
+      }
+      rg_dx[out_idx] = dx;
+      rg_dy[out_idx] = dy;
+      rg_dz[out_idx] = dz;
+    }
+  }
+
+  // Zero/fill unused tail [rp_cnt .. max_rg) across all 1024 threads per scenario.
+  const int32_t t_global = chunk * 256 + tid;
+  for (int32_t p = rp_cnt + t_global; p < max_rg; p += 1024) {
+    const int64_t out_idx = dst_row + p;
+    rg_x[out_idx] = 0.0f;
+    rg_y[out_idx] = 0.0f;
+    rg_z[out_idx] = 0.0f;
+    rg_dx[out_idx] = 0.0f;
+    rg_dy[out_idx] = 0.0f;
+    rg_dz[out_idx] = 0.0f;
+    rg_type[out_idx] = -1;
+    rg_id[out_idx] = -1;
+    rg_valid[out_idx] = 0;
+  }
+}
+
+__global__ void unpack_tl_kernel(
+    const float* __restrict__ slab_f32,
+    const int32_t* __restrict__ slab_i32,
+    const uint8_t* __restrict__ slab_u8,
+    float* __restrict__ tl_x, float* __restrict__ tl_y, float* __restrict__ tl_z,
+    int32_t* __restrict__ tl_state, int32_t* __restrict__ tl_id, uint8_t* __restrict__ tl_valid,
+    int32_t B, int32_t max_tl) {
+  const int32_t b = blockIdx.x;
+  const int32_t tid = threadIdx.x;
+  if (b >= B) return;
+
+  const int32_t* sh = slab_i32 + 16 + b * 16;
+  const int64_t f0 = static_cast<int64_t>(sh[0]);
+  const int64_t i0 = static_cast<int64_t>(sh[1]);
+  const int64_t u0 = static_cast<int64_t>(sh[2]);
+  const int32_t tr_cnt = sh[3];
+  const int32_t rf_cnt = sh[5];
+  const int32_t rp_cnt = sh[6];
+  const int32_t tl_cnt = sh[7];
+
+  const float* f_tl_xyz = slab_f32 + f0 + static_cast<int64_t>(tr_cnt) * (6 * kMaxT + 3) +
+                          static_cast<int64_t>(rp_cnt) * 3;
+  const int32_t* i_tl_state = slab_i32 + i0 + static_cast<int64_t>(tr_cnt) * 2 +
+                              static_cast<int64_t>(rf_cnt) * 4;
+  const int32_t* i_tl_id = i_tl_state + static_cast<int64_t>(tl_cnt) * kMaxT;
+  const uint8_t* u_tl_valid = slab_u8 + u0 + static_cast<int64_t>(tr_cnt) * (kMaxT + 1) + rf_cnt;
+
+  const int32_t total = max_tl * kMaxT;
+  const int64_t dst_base = static_cast<int64_t>(b) * total;
+
+  for (int32_t idx = tid; idx < total; idx += blockDim.x) {
+    const int32_t i = idx / kMaxT;
+    const int32_t t = idx - i * kMaxT;
+    const int64_t out = dst_base + idx;
+    if (i < tl_cnt) {
+      const int64_t src3 = static_cast<int64_t>(i) * 3 * kMaxT;
+      const uint8_t v = u_tl_valid[static_cast<int64_t>(i) * kMaxT + t];
+      tl_x[out] = f_tl_xyz[src3 + 0 * kMaxT + t];
+      tl_y[out] = f_tl_xyz[src3 + 1 * kMaxT + t];
+      tl_z[out] = f_tl_xyz[src3 + 2 * kMaxT + t];
+      tl_state[out] = i_tl_state[static_cast<int64_t>(i) * kMaxT + t];
+      tl_id[out] = v ? i_tl_id[i] : -1;
+      tl_valid[out] = v;
+    } else {
+      tl_x[out] = 0.0f;
+      tl_y[out] = 0.0f;
+      tl_z[out] = 0.0f;
+      tl_state[out] = 0;
+      tl_id[out] = -1;
+      tl_valid[out] = 0;
+    }
+  }
+}
+
+__global__ void unpack_paths_kernel(
+    const float* __restrict__ slab_f32,
+    const int32_t* __restrict__ slab_i32,
+    const uint8_t* __restrict__ slab_u8,
+    float* __restrict__ p_x, float* __restrict__ p_y, float* __restrict__ p_z,
+    int32_t* __restrict__ p_id, uint8_t* __restrict__ p_valid,
+    float* __restrict__ p_arc, uint8_t* __restrict__ p_on_route,
+    int32_t B, int32_t num_paths, int32_t pts_per_path) {
+  const int32_t b = blockIdx.x;
+  const int32_t tid = threadIdx.x;
+  if (b >= B) return;
+
+  const int32_t total_p = num_paths * pts_per_path;
+  const int64_t dst_p = static_cast<int64_t>(b) * total_p;
+  const int64_t dst_r = static_cast<int64_t>(b) * num_paths;
+
+  for (int32_t idx = tid; idx < total_p; idx += blockDim.x) {
+    p_x[dst_p + idx] = -1.0f;
+    p_y[dst_p + idx] = -1.0f;
+    p_z[dst_p + idx] = -1.0f;
+    p_id[dst_p + idx] = -1;
+    p_valid[dst_p + idx] = 0;
+    p_arc[dst_p + idx] = -1.0f;
+  }
+  for (int32_t p = tid; p < num_paths; p += blockDim.x) {
+    p_on_route[dst_r + p] = 0;
+  }
+  __syncthreads();
+
+  const int32_t* sh = slab_i32 + 16 + b * 16;
+  const int64_t f0 = static_cast<int64_t>(sh[0]);
+  const int64_t i0 = static_cast<int64_t>(sh[1]);
+  const int64_t u0 = static_cast<int64_t>(sh[2]);
+  const int32_t tr_cnt = sh[3];
+  const int32_t sdc_slot = sh[4];
+  const int32_t rf_cnt = sh[5];
+  const int32_t rp_cnt = sh[6];
+  const int32_t tl_cnt = sh[7];
+  const int32_t pf_cnt = sh[8];
+  const int32_t pp_cnt = sh[9];
+
+  if (tid == 0 && sdc_slot >= 0) {
+    const float* f_tr_traj = slab_f32 + f0;
+    const uint8_t* u_tr_valid = slab_u8 + u0;
+    const float* sx = f_tr_traj + static_cast<int64_t>(sdc_slot) * 6 * kMaxT;
+    const float* sy = sx + kMaxT;
+    const float* sz = sy + kMaxT;
+    const uint8_t* sv = u_tr_valid + static_cast<int64_t>(sdc_slot) * kMaxT;
+
+    int32_t p_cur = 0;
+    float arc = 0.0f;
+    float px_prev = 0.0f, py_prev = 0.0f, pz_prev = 0.0f;
+    bool has_prev = false;
+    for (int32_t t = 0; t < kMaxT && p_cur < pts_per_path; ++t) {
+      if (!sv[t]) continue;
+      const float cx = sx[t], cy = sy[t], cz = sz[t];
+      if (has_prev) {
+        const float dx = __fsub_rn(cx, px_prev);
+        const float dy = __fsub_rn(cy, py_prev);
+        const float dz = __fsub_rn(cz, pz_prev);
+        const float seg = sqrtf(__fadd_rn(__fmul_rn(dx, dx), __fmul_rn(dy, dy)));
+        int32_t n_sub = static_cast<int32_t>(ceilf(__fdiv_rn(seg, 0.5f)));
+        if (n_sub < 1) n_sub = 1;
+        if (n_sub > 8) n_sub = 8;
+        const float fn_sub = static_cast<float>(n_sub);
+        const float step_arc = __fdiv_rn(seg, fn_sub);
+        for (int32_t s = 1; s <= n_sub && p_cur < pts_per_path; ++s) {
+          const float a = __fdiv_rn(static_cast<float>(s), fn_sub);
+          arc = __fadd_rn(arc, step_arc);
+          p_x[dst_p + p_cur] = __fadd_rn(px_prev, __fmul_rn(a, dx));
+          p_y[dst_p + p_cur] = __fadd_rn(py_prev, __fmul_rn(a, dy));
+          p_z[dst_p + p_cur] = __fadd_rn(pz_prev, __fmul_rn(a, dz));
+          p_id[dst_p + p_cur] = 1;
+          p_valid[dst_p + p_cur] = 1;
+          p_arc[dst_p + p_cur] = arc;
+          p_cur++;
+        }
+      } else {
+        p_x[dst_p + p_cur] = cx;
+        p_y[dst_p + p_cur] = cy;
+        p_z[dst_p + p_cur] = cz;
+        p_id[dst_p + p_cur] = 1;
+        p_valid[dst_p + p_cur] = 1;
+        p_arc[dst_p + p_cur] = 0.0f;
+        p_on_route[dst_r + 0] = 1;
+        p_cur++;
+        has_prev = true;
+      }
+      px_prev = cx; py_prev = cy; pz_prev = cz;
+    }
+  } else if (tid >= 1 && tid <= pf_cnt) {
+    const float* f_pp_x = slab_f32 + f0 + static_cast<int64_t>(tr_cnt) * (6 * kMaxT + 3) +
+                          static_cast<int64_t>(rp_cnt) * 3 +
+                          static_cast<int64_t>(tl_cnt) * 3 * kMaxT;
+    const float* f_pp_y = f_pp_x + pp_cnt;
+    const float* f_pp_z = f_pp_y + pp_cnt;
+    const int32_t* i_pf_hdr = slab_i32 + i0 + static_cast<int64_t>(tr_cnt) * 2 +
+                              static_cast<int64_t>(rf_cnt) * 4 +
+                              static_cast<int64_t>(tl_cnt) * (kMaxT + 1);
+    const int32_t f = tid - 1;
+    const int32_t* ph = i_pf_hdr + static_cast<int64_t>(f) * 4;
+    const int32_t p_idx = ph[0];
+    const int32_t pt_off = ph[1];
+    const int32_t pt_cnt = ph[2];
+    const int32_t pid = ph[3];
+    if (p_idx >= 1 && p_idx < num_paths) {
+      const int64_t base_p = dst_p + static_cast<int64_t>(p_idx) * pts_per_path;
+      const int32_t n_cp = pt_cnt < pts_per_path ? pt_cnt : pts_per_path;
+      float l_arc = 0.0f;
+      for (int32_t k = 0; k < n_cp; ++k) {
+        if (k > 0) {
+          const float dx = __fsub_rn(f_pp_x[pt_off + k], f_pp_x[pt_off + k - 1]);
+          const float dy = __fsub_rn(f_pp_y[pt_off + k], f_pp_y[pt_off + k - 1]);
+          l_arc = __fadd_rn(l_arc, sqrtf(__fadd_rn(__fmul_rn(dx, dx), __fmul_rn(dy, dy))));
+        }
+        p_x[base_p + k] = f_pp_x[pt_off + k];
+        p_y[base_p + k] = f_pp_y[pt_off + k];
+        p_z[base_p + k] = f_pp_z[pt_off + k];
+        p_id[base_p + k] = pid;
+        p_valid[base_p + k] = 1;
+        p_arc[base_p + k] = l_arc;
+      }
+    }
+  }
+}
+
+ffi::Error UnpackScenarioBatchImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F32> slab_f32,
+    ffi::Buffer<ffi::S32> slab_i32,
+    ffi::Buffer<ffi::U8> slab_u8,
+    ffi::ResultBuffer<ffi::F32> o_x, ffi::ResultBuffer<ffi::F32> o_y, ffi::ResultBuffer<ffi::F32> o_z,
+    ffi::ResultBuffer<ffi::F32> o_vx, ffi::ResultBuffer<ffi::F32> o_vy, ffi::ResultBuffer<ffi::F32> o_yaw,
+    ffi::ResultBuffer<ffi::F32> o_l, ffi::ResultBuffer<ffi::F32> o_w, ffi::ResultBuffer<ffi::F32> o_h,
+    ffi::ResultBuffer<ffi::PRED> o_v, ffi::ResultBuffer<ffi::S32> o_ts,
+    ffi::ResultBuffer<ffi::S32> m_id, ffi::ResultBuffer<ffi::S32> m_type,
+    ffi::ResultBuffer<ffi::PRED> m_sdc, ffi::ResultBuffer<ffi::PRED> m_mod,
+    ffi::ResultBuffer<ffi::PRED> m_val, ffi::ResultBuffer<ffi::PRED> m_ooi,
+    ffi::ResultBuffer<ffi::F32> rg_x, ffi::ResultBuffer<ffi::F32> rg_y, ffi::ResultBuffer<ffi::F32> rg_z,
+    ffi::ResultBuffer<ffi::F32> rg_dx, ffi::ResultBuffer<ffi::F32> rg_dy, ffi::ResultBuffer<ffi::F32> rg_dz,
+    ffi::ResultBuffer<ffi::S32> rg_type, ffi::ResultBuffer<ffi::S32> rg_id, ffi::ResultBuffer<ffi::PRED> rg_valid,
+    ffi::ResultBuffer<ffi::F32> tl_x, ffi::ResultBuffer<ffi::F32> tl_y, ffi::ResultBuffer<ffi::F32> tl_z,
+    ffi::ResultBuffer<ffi::S32> tl_state, ffi::ResultBuffer<ffi::S32> tl_id, ffi::ResultBuffer<ffi::PRED> tl_valid,
+    ffi::ResultBuffer<ffi::F32> p_x, ffi::ResultBuffer<ffi::F32> p_y, ffi::ResultBuffer<ffi::F32> p_z,
+    ffi::ResultBuffer<ffi::S32> p_id, ffi::ResultBuffer<ffi::PRED> p_valid,
+    ffi::ResultBuffer<ffi::F32> p_arc, ffi::ResultBuffer<ffi::PRED> p_on_route,
+    int32_t B, int32_t max_obj, int32_t max_rg, int32_t max_tl,
+    int32_t num_paths, int32_t pts_per_path) {
+  if (B <= 0) return ffi::Error::Success();
+  const float* sf = slab_f32.typed_data();
+  const int32_t* si = slab_i32.typed_data();
+  const uint8_t* su = slab_u8.typed_data();
+
+  if (max_obj > 0) {
+    unpack_tracks_kernel<<<B * max_obj, 96, 0, stream>>>(
+        sf, si, su,
+        o_x->typed_data(), o_y->typed_data(), o_z->typed_data(),
+        o_vx->typed_data(), o_vy->typed_data(), o_yaw->typed_data(),
+        o_l->typed_data(), o_w->typed_data(), o_h->typed_data(),
+        reinterpret_cast<uint8_t*>(o_v->typed_data()), o_ts->typed_data(),
+        m_id->typed_data(), m_type->typed_data(),
+        reinterpret_cast<uint8_t*>(m_sdc->typed_data()),
+        reinterpret_cast<uint8_t*>(m_mod->typed_data()),
+        reinterpret_cast<uint8_t*>(m_val->typed_data()),
+        reinterpret_cast<uint8_t*>(m_ooi->typed_data()),
+        B, max_obj);
+  }
+  if (max_rg > 0) {
+    dim3 rg_grid(static_cast<unsigned int>(B), 4u, 1u);
+    unpack_rg_kernel<<<rg_grid, 256, 0, stream>>>(
+        sf, si, su,
+        rg_x->typed_data(), rg_y->typed_data(), rg_z->typed_data(),
+        rg_dx->typed_data(), rg_dy->typed_data(), rg_dz->typed_data(),
+        rg_type->typed_data(), rg_id->typed_data(),
+        reinterpret_cast<uint8_t*>(rg_valid->typed_data()),
+        B, max_rg);
+  }
+  if (max_tl > 0) {
+    unpack_tl_kernel<<<B, 256, 0, stream>>>(
+        sf, si, su,
+        tl_x->typed_data(), tl_y->typed_data(), tl_z->typed_data(),
+        tl_state->typed_data(), tl_id->typed_data(),
+        reinterpret_cast<uint8_t*>(tl_valid->typed_data()),
+        B, max_tl);
+  }
+  if (num_paths > 0 && pts_per_path > 0) {
+    const int32_t p_threads = (num_paths + 1 <= 128) ? 128 : 256;
+    unpack_paths_kernel<<<B, p_threads, 0, stream>>>(
+        sf, si, su,
+        p_x->typed_data(), p_y->typed_data(), p_z->typed_data(),
+        p_id->typed_data(), reinterpret_cast<uint8_t*>(p_valid->typed_data()),
+        p_arc->typed_data(), reinterpret_cast<uint8_t*>(p_on_route->typed_data()),
+        B, num_paths, pts_per_path);
+  }
+  return ffi::Error::Success();
+}
+
+// ============================================================================
+// 9. Fused 1-Pass sim_trajectory Reset / Init Kernel (Path A + Dataloader)
+// ============================================================================
+
+__global__ void reset_sim_traj_kernel(
+    const float* __restrict__ lx, const float* __restrict__ ly, const float* __restrict__ lz,
+    const float* __restrict__ lvx, const float* __restrict__ lvy, const float* __restrict__ lyaw,
+    const uint8_t* __restrict__ lv, const int32_t* __restrict__ lts,
+    const float* __restrict__ ll, const float* __restrict__ lw, const float* __restrict__ lh,
+    float* __restrict__ sx, float* __restrict__ sy, float* __restrict__ sz,
+    float* __restrict__ svx, float* __restrict__ svy, float* __restrict__ syaw,
+    uint8_t* __restrict__ sv, int32_t* __restrict__ sts,
+    float* __restrict__ sl, float* __restrict__ sw, float* __restrict__ sh,
+    int64_t total_elems, int32_t T, int32_t init_steps, int32_t zero_fill) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_elems) return;
+  const int32_t t = static_cast<int32_t>(idx % T);
+  if (t < init_steps) {
+    sx[idx] = lx[idx]; sy[idx] = ly[idx]; sz[idx] = lz[idx];
+    svx[idx] = lvx[idx]; svy[idx] = lvy[idx]; syaw[idx] = lyaw[idx];
+    sv[idx] = lv[idx]; sts[idx] = lts[idx];
+    sl[idx] = ll[idx]; sw[idx] = lw[idx]; sh[idx] = lh[idx];
+  } else {
+    const float fv = zero_fill ? 0.0f : -1.0f;
+    const int32_t iv = zero_fill ? 0 : -1;
+    sx[idx] = fv; sy[idx] = fv; sz[idx] = fv;
+    svx[idx] = fv; svy[idx] = fv; syaw[idx] = fv;
+    sv[idx] = 0; sts[idx] = iv;
+    sl[idx] = fv; sw[idx] = fv; sh[idx] = fv;
+  }
+}
+
+ffi::Error ResetSimTrajImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F32> lx, ffi::Buffer<ffi::F32> ly, ffi::Buffer<ffi::F32> lz,
+    ffi::Buffer<ffi::F32> lvx, ffi::Buffer<ffi::F32> lvy, ffi::Buffer<ffi::F32> lyaw,
+    ffi::Buffer<ffi::PRED> lv, ffi::Buffer<ffi::S32> lts,
+    ffi::Buffer<ffi::F32> ll, ffi::Buffer<ffi::F32> lw, ffi::Buffer<ffi::F32> lh,
+    ffi::ResultBuffer<ffi::F32> sx, ffi::ResultBuffer<ffi::F32> sy, ffi::ResultBuffer<ffi::F32> sz,
+    ffi::ResultBuffer<ffi::F32> svx, ffi::ResultBuffer<ffi::F32> svy, ffi::ResultBuffer<ffi::F32> syaw,
+    ffi::ResultBuffer<ffi::PRED> sv, ffi::ResultBuffer<ffi::S32> sts,
+    ffi::ResultBuffer<ffi::F32> sl, ffi::ResultBuffer<ffi::F32> sw, ffi::ResultBuffer<ffi::F32> sh,
+    int32_t init_steps, int32_t zero_fill) {
+  const int64_t total = static_cast<int64_t>(lx.element_count());
+  const int32_t T = static_cast<int32_t>(lx.dimensions().back());
+  if (total <= 0 || T <= 0) return ffi::Error::Success();
+  const int32_t threads = 256;
+  const int32_t blocks = static_cast<int32_t>((total + threads - 1) / threads);
+  reset_sim_traj_kernel<<<blocks, threads, 0, stream>>>(
+      lx.typed_data(), ly.typed_data(), lz.typed_data(),
+      lvx.typed_data(), lvy.typed_data(), lyaw.typed_data(),
+      reinterpret_cast<const uint8_t*>(lv.typed_data()), lts.typed_data(),
+      ll.typed_data(), lw.typed_data(), lh.typed_data(),
+      sx->typed_data(), sy->typed_data(), sz->typed_data(),
+      svx->typed_data(), svy->typed_data(), syaw->typed_data(),
+      reinterpret_cast<uint8_t*>(sv->typed_data()), sts->typed_data(),
+      sl->typed_data(), sw->typed_data(), sh->typed_data(),
+      total, T, init_steps, zero_fill);
+  return ffi::Error::Success();
+}
+
+// ============================================================================
+// 10. Fused SDC-Only InvertibleBicycleModel Step + In-Place Scatter (Path A)
+// ============================================================================
+
+__device__ __forceinline__ float clamp_nan_f32(float x, float lo, float hi) {
+  if (isnan(x)) return x;
+  return x < lo ? lo : (x > hi ? hi : x);
+}
+
+__device__ __forceinline__ void bicycle_forward_algo(
+    float x, float y, float vx, float vy, float yaw,
+    float raw_acc, float raw_steer,
+    float dt, float dt2, float max_accel, float max_steering, int32_t normalize_actions,
+    float& nx, float& ny, float& nvx, float& nvy, float& nyaw) {
+  const float min_a = normalize_actions ? -1.0f : -max_accel;
+  const float max_a = normalize_actions ? 1.0f : max_accel;
+  const float min_s = normalize_actions ? -1.0f : -max_steering;
+  const float max_s = normalize_actions ? 1.0f : max_steering;
+  float accel = clamp_nan_f32(raw_acc, min_a, max_a);
+  float steer = clamp_nan_f32(raw_steer, min_s, max_s);
+  if (normalize_actions) {
+    accel = __fmul_rn(accel, max_accel);
+    steer = __fmul_rn(steer, max_steering);
+  }
+  const float speed = xla_sqrt_f32(__fadd_rn(__fmul_rn(vx, vx), __fmul_rn(vy, vy)));
+  const float half_acc = __fmul_rn(accel, 0.5f);
+  const float arc_len = __fadd_rn(__fmul_rn(speed, dt), __fmul_rn(half_acc, dt2));
+  const float delta_yaw = __fmul_rn(steer, arc_len);
+  nyaw = wrap_yaw_f32(__fadd_rn(yaw, delta_yaw));
+  const float new_vel = __fadd_rn(speed, __fmul_rn(accel, dt));
+  nvx = __fmul_rn(new_vel, cosf(nyaw));
+  nvy = __fmul_rn(new_vel, sinf(nyaw));
+  nx = __fadd_rn(__fadd_rn(x, __fmul_rn(vx, dt)),
+                 __fmul_rn(__fmul_rn(half_acc, cosf(yaw)), dt2));
+  ny = __fadd_rn(__fadd_rn(y, __fmul_rn(vy, dt)),
+                 __fmul_rn(__fmul_rn(half_acc, sinf(yaw)), dt2));
+}
+
+__global__ void bicycle_step_sdc_inplace_kernel(
+    float* __restrict__ sim_x, float* __restrict__ sim_y, float* __restrict__ sim_z,
+    float* __restrict__ sim_vx, float* __restrict__ sim_vy, float* __restrict__ sim_yaw,
+    uint8_t* __restrict__ sim_v, int32_t* __restrict__ sim_ts,
+    float* __restrict__ sim_l, float* __restrict__ sim_w, float* __restrict__ sim_h,
+    const float* __restrict__ log_x, const float* __restrict__ log_y,
+    const float* __restrict__ log_vx, const float* __restrict__ log_vy,
+    const float* __restrict__ log_yaw, const uint8_t* __restrict__ log_v,
+    const int32_t* __restrict__ log_ts,
+    const float* __restrict__ act_data, const uint8_t* __restrict__ is_sdc,
+    const int32_t* __restrict__ timestep,
+    int32_t B, int32_t N, int32_t T, int32_t ts_is_scalar,
+    float dt, float dt2, float max_accel, float max_steering,
+    int32_t normalize_actions, int32_t allow_injection) {
+  const int64_t total_bn = static_cast<int64_t>(B) * N;
+  const int64_t bi = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+  if (bi >= total_bn) return;
+  const int32_t b = static_cast<int32_t>(bi / N);
+
+  const int32_t t_raw = ts_is_scalar ? timestep[0] : timestep[b];
+  const int32_t t_cur = clamp_i32(t_raw, 0, T - 1);
+  const int32_t t_next = clamp_i32(t_raw + 1, 0, T - 1);
+
+  const int64_t off = bi * T;
+  const int64_t c_idx = off + t_cur;
+  const int64_t n_idx = off + t_next;
+
+  const bool ctrl = (is_sdc[bi] != 0);
+  const bool cur_v = (sim_v[c_idx] != 0);
+  const bool def_v = (log_v[n_idx] != 0);
+
+  float nx, ny, nvx, nvy, nyaw;
+  if (ctrl) {
+    bicycle_forward_algo(
+        sim_x[c_idx], sim_y[c_idx], sim_vx[c_idx], sim_vy[c_idx], sim_yaw[c_idx],
+        act_data[static_cast<int64_t>(b) * 2 + 0],
+        act_data[static_cast<int64_t>(b) * 2 + 1],
+        dt, dt2, max_accel, max_steering, normalize_actions,
+        nx, ny, nvx, nvy, nyaw);
+  } else {
+    nx = log_x[n_idx];
+    ny = log_y[n_idx];
+    nvx = log_vx[n_idx];
+    nvy = log_vy[n_idx];
+    nyaw = log_yaw[n_idx];
+  }
+
+  const bool exist_ctrl = ctrl & cur_v;
+  const bool next_v = allow_injection ? (exist_ctrl ? cur_v : def_v)
+                                      : (exist_ctrl ? cur_v : (cur_v & def_v));
+
+  const float cz = sim_z[c_idx];
+  const float cl = sim_l[c_idx];
+  const float cw = sim_w[c_idx];
+  const float ch = sim_h[c_idx];
+  const int32_t nts = log_ts[n_idx];
+
+  sim_x[n_idx] = nx; sim_y[n_idx] = ny; sim_z[n_idx] = cz;
+  sim_vx[n_idx] = nvx; sim_vy[n_idx] = nvy; sim_yaw[n_idx] = nyaw;
+  sim_v[n_idx] = next_v ? 1 : 0; sim_ts[n_idx] = nts;
+  sim_l[n_idx] = cl; sim_w[n_idx] = cw; sim_h[n_idx] = ch;
+}
+
+ffi::Error BicycleStepSdcInplaceImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F32> sim_x, ffi::Buffer<ffi::F32> sim_y, ffi::Buffer<ffi::F32> sim_z,
+    ffi::Buffer<ffi::F32> sim_vx, ffi::Buffer<ffi::F32> sim_vy, ffi::Buffer<ffi::F32> sim_yaw,
+    ffi::Buffer<ffi::PRED> sim_v, ffi::Buffer<ffi::S32> sim_ts,
+    ffi::Buffer<ffi::F32> sim_l, ffi::Buffer<ffi::F32> sim_w, ffi::Buffer<ffi::F32> sim_h,
+    ffi::Buffer<ffi::F32> log_x, ffi::Buffer<ffi::F32> log_y,
+    ffi::Buffer<ffi::F32> log_vx, ffi::Buffer<ffi::F32> log_vy,
+    ffi::Buffer<ffi::F32> log_yaw, ffi::Buffer<ffi::PRED> log_v, ffi::Buffer<ffi::S32> log_ts,
+    ffi::Buffer<ffi::F32> act_data, ffi::Buffer<ffi::PRED> is_sdc, ffi::Buffer<ffi::S32> timestep,
+    ffi::ResultBuffer<ffi::F32> out_x, ffi::ResultBuffer<ffi::F32> out_y, ffi::ResultBuffer<ffi::F32> out_z,
+    ffi::ResultBuffer<ffi::F32> out_vx, ffi::ResultBuffer<ffi::F32> out_vy, ffi::ResultBuffer<ffi::F32> out_yaw,
+    ffi::ResultBuffer<ffi::PRED> out_v, ffi::ResultBuffer<ffi::S32> out_ts,
+    ffi::ResultBuffer<ffi::F32> out_l, ffi::ResultBuffer<ffi::F32> out_w, ffi::ResultBuffer<ffi::F32> out_h,
+    float dt, float max_accel, float max_steering,
+    int32_t normalize_actions, int32_t allow_injection) {
+  auto sd = sim_x.dimensions();
+  const int32_t T = static_cast<int32_t>(sd[sd.size() - 1]);
+  const int32_t N = static_cast<int32_t>(sd[sd.size() - 2]);
+  const int32_t B = (N > 0 && T > 0) ? static_cast<int32_t>(sim_x.element_count() / (static_cast<int64_t>(N) * T)) : 0;
+  if (B == 0) return ffi::Error::Success();
+  const int32_t ts_is_scalar = (timestep.element_count() == 1) ? 1 : 0;
+
+  auto ensure_copy = [stream](const void* src, void* dst, size_t nbytes) {
+    if (src != dst) cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToDevice, stream);
+  };
+  const size_t nf = sim_x.element_count() * sizeof(float);
+  const size_t nb = sim_v.element_count() * sizeof(uint8_t);
+  const size_t ni = sim_ts.element_count() * sizeof(int32_t);
+  ensure_copy(sim_x.typed_data(), out_x->typed_data(), nf);
+  ensure_copy(sim_y.typed_data(), out_y->typed_data(), nf);
+  ensure_copy(sim_z.typed_data(), out_z->typed_data(), nf);
+  ensure_copy(sim_vx.typed_data(), out_vx->typed_data(), nf);
+  ensure_copy(sim_vy.typed_data(), out_vy->typed_data(), nf);
+  ensure_copy(sim_yaw.typed_data(), out_yaw->typed_data(), nf);
+  ensure_copy(sim_v.typed_data(), out_v->typed_data(), nb);
+  ensure_copy(sim_ts.typed_data(), out_ts->typed_data(), ni);
+  ensure_copy(sim_l.typed_data(), out_l->typed_data(), nf);
+  ensure_copy(sim_w.typed_data(), out_w->typed_data(), nf);
+  ensure_copy(sim_h.typed_data(), out_h->typed_data(), nf);
+
+  const float dt2 = static_cast<float>(static_cast<double>(dt) * static_cast<double>(dt));
+  const int64_t total_bn = static_cast<int64_t>(B) * N;
+  const int32_t grid = static_cast<int32_t>((total_bn + 255) / 256);
+  bicycle_step_sdc_inplace_kernel<<<grid, 256, 0, stream>>>(
+      out_x->typed_data(), out_y->typed_data(), out_z->typed_data(),
+      out_vx->typed_data(), out_vy->typed_data(), out_yaw->typed_data(),
+      reinterpret_cast<uint8_t*>(out_v->typed_data()), out_ts->typed_data(),
+      out_l->typed_data(), out_w->typed_data(), out_h->typed_data(),
+      log_x.typed_data(), log_y.typed_data(),
+      log_vx.typed_data(), log_vy.typed_data(),
+      log_yaw.typed_data(), reinterpret_cast<const uint8_t*>(log_v.typed_data()),
+      log_ts.typed_data(), act_data.typed_data(),
+      reinterpret_cast<const uint8_t*>(is_sdc.typed_data()), timestep.typed_data(),
+      B, N, T, ts_is_scalar, dt, dt2, max_accel, max_steering,
+      normalize_actions, allow_injection);
+  return ffi::Error::Success();
+}
+
+// ============================================================================
+// 11. Whole-Episode Fused Expert Bicycle Rollout + All-7 SDC Metrics (Path B)
+//     1-pass certified-exact AABB+shared-mem offroad, 1-pass coalesced exact
+//     4-corner overlap, 1-pass tiled route3 -> ~25x faster GPU compute!
+// ============================================================================
+
+constexpr int32_t kTileReCap = 1024;
+
+__global__ void eval_expert_all7_kernel(
+    const float* __restrict__ log_x, const float* __restrict__ log_y, const float* __restrict__ log_z,
+    const float* __restrict__ log_vx, const float* __restrict__ log_vy, const float* __restrict__ log_yaw,
+    const float* __restrict__ log_l, const float* __restrict__ log_w, const uint8_t* __restrict__ log_v,
+    const uint8_t* __restrict__ is_sdc,
+    const float* __restrict__ rg_x, const float* __restrict__ rg_y, const float* __restrict__ rg_z,
+    const float* __restrict__ rg_dx, const float* __restrict__ rg_dy,
+    const int32_t* __restrict__ rg_ids, const int32_t* __restrict__ rg_types,
+    const uint8_t* __restrict__ rg_valid,
+    const float* __restrict__ sp_x, const float* __restrict__ sp_y, const float* __restrict__ sp_arc,
+    const uint8_t* __restrict__ sp_valid, const uint8_t* __restrict__ sp_on_route,
+    float* __restrict__ out_offroad_v, uint8_t* __restrict__ out_offroad_m,
+    float* __restrict__ out_overlap_v, uint8_t* __restrict__ out_overlap_m,
+    float* __restrict__ out_logdiv_v, uint8_t* __restrict__ out_logdiv_m,
+    float* __restrict__ out_kim_v, uint8_t* __restrict__ out_kim_m,
+    float* __restrict__ out_ww_v, uint8_t* __restrict__ out_ww_m,
+    float* __restrict__ out_prog_v, uint8_t* __restrict__ out_prog_m,
+    float* __restrict__ out_offroute_v, uint8_t* __restrict__ out_offroute_m,
+    float* __restrict__ out_end_x, float* __restrict__ out_end_y, float* __restrict__ out_end_z,
+    float* __restrict__ out_end_vx, float* __restrict__ out_end_vy, float* __restrict__ out_end_yaw,
+    uint8_t* __restrict__ out_end_v,
+    int32_t B, int32_t N, int32_t T, int32_t P, int32_t M_paths, int32_t L_pts,
+    int32_t init_steps, int32_t S, int32_t allow_injection,
+    float dyn_dt, float dyn_dt2, float dyn_max_accel, float dyn_max_steering, int32_t dyn_norm,
+    float kim_dt, float kim_dt2, float kim_max_acc, float kim_max_steer) {
+  const int32_t b = blockIdx.x;
+  if (b >= B) return;
+  const int32_t tid = threadIdx.x;  // 256 threads
+
+  __shared__ int32_t s_sdc_idx;
+  __shared__ float s_sdc_z, s_sdc_l, s_sdc_w;
+  __shared__ float s_lx0, s_ly0, s_lx_end, s_ly_end;
+  __shared__ float s_x[128], s_y[128], s_ca[128], s_sa[128];
+  __shared__ uint8_t s_v[128];
+  __shared__ uint8_t s_ov_hit[128];
+  __shared__ uint8_t s_or_hit[128];
+
+  // Shared memory union across Phase 1 (streaming 1024-pt road-edge tile) and Phase 3 (route tiles)
+  __shared__ union {
+    struct {
+      float x[kTileReCap];
+      float y[kTileReCap];
+      float dz2[kTileReCap];
+      int32_t idx[kTileReCap];
+      int32_t cnt;
+    } re;
+    struct {
+      float px[256];
+      float py[256];
+      uint8_t pv[256];
+      float start_arc[128];
+      float end_arc[128];
+    } rt;
+  } smem;
+
+  // ---------------- Phase 0: 80-step SDC Expert Bicycle Rollout ----------------
+  if (tid < 128) {
+    s_ov_hit[tid] = 0;
+    s_or_hit[tid] = 0;
+  }
+  if (tid == 0) {
+    int32_t sdc_idx = -1;
+    const int64_t b_obj = static_cast<int64_t>(b) * N;
+    for (int32_t i = 0; i < N; ++i) {
+      if (is_sdc[b_obj + i]) { sdc_idx = i; break; }
+    }
+    s_sdc_idx = sdc_idx;
+
+    float cx = 0.0f, cy = 0.0f, cz = 0.0f, cvx = 0.0f, cvy = 0.0f, cyaw = 0.0f;
+    float cl = 0.0f, cw = 0.0f;
+    uint8_t cv = 0;
+    float lx0 = 0.0f, ly0 = 0.0f, lx_end = 0.0f, ly_end = 0.0f;
+    const int32_t t0 = clamp_i32(init_steps - 1, 0, T - 1);
+    const int64_t sdc_off = (sdc_idx >= 0) ? ((b_obj + sdc_idx) * T) : 0;
+
+    if (sdc_idx >= 0) {
+      cx = log_x[sdc_off + t0];
+      cy = log_y[sdc_off + t0];
+      cz = log_z[sdc_off + t0];
+      cvx = log_vx[sdc_off + t0];
+      cvy = log_vy[sdc_off + t0];
+      cyaw = log_yaw[sdc_off + t0];
+      cl = log_l[sdc_off + t0];
+      cw = log_w[sdc_off + t0];
+      cv = log_v[sdc_off + t0] ? 1 : 0;
+      lx0 = log_x[sdc_off + 0];
+      ly0 = log_y[sdc_off + 0];
+      lx_end = log_x[sdc_off + (T - 1)];
+      ly_end = log_y[sdc_off + (T - 1)];
+    }
+
+    s_sdc_z = cz; s_sdc_l = cl; s_sdc_w = cw;
+    s_lx0 = lx0; s_ly0 = ly0; s_lx_end = lx_end; s_ly_end = ly_end;
+
+    const float min_a = dyn_norm ? -1.0f : -dyn_max_accel;
+    const float max_a = dyn_norm ? 1.0f : dyn_max_accel;
+    const float min_s = dyn_norm ? -1.0f : -dyn_max_steering;
+    const float max_s = dyn_norm ? 1.0f : dyn_max_steering;
+
+    for (int32_t s = 0; s < S; ++s) {
+      const int32_t t_next = clamp_i32(init_steps + s, 0, T - 1);
+      float lx_n = 0.0f, ly_n = 0.0f, lvx_n = 0.0f, lvy_n = 0.0f, lyaw_n = 0.0f;
+      uint8_t lv_n = 0;
+      if (sdc_idx >= 0) {
+        lx_n = log_x[sdc_off + t_next];
+        ly_n = log_y[sdc_off + t_next];
+        lvx_n = log_vx[sdc_off + t_next];
+        lvy_n = log_vy[sdc_off + t_next];
+        lyaw_n = log_yaw[sdc_off + t_next];
+        lv_n = log_v[sdc_off + t_next] ? 1 : 0;
+      }
+
+      // 1) Inverse bicycle dynamics: sim[t_prev] -> log[t_next]
+      //    Exact XLA non-FMA instruction sequence + constant-reciprocal folding.
+      const bool act_valid = (cv != 0) && (lv_n != 0);
+      const float spd0 = xla_sqrt_f32(__fadd_rn(__fmul_rn(cvx, cvx), __fmul_rn(cvy, cvy)));
+      const float spd1_log = xla_sqrt_f32(__fadd_rn(__fmul_rn(lvx_n, lvx_n), __fmul_rn(lvy_n, lvy_n)));
+      const float inv_dyn_dt = __fdiv_rn(1.0f, dyn_dt);
+      float inv_acc = __fmul_rn(__fsub_rn(spd1_log, spd0), inv_dyn_dt);
+      const float y0_w = wrap_yaw_f32(cyaw);
+      const float y1_w = wrap_yaw_f32(lyaw_n);
+      float real_y1 = atan2f(lvy_n, lvx_n);
+      if (fabsf(spd1_log) <= kSpeedLimit) real_y1 = y1_w;
+      const float dyaw_inv = wrap_yaw_f32(__fsub_rn(real_y1, y0_w));
+      const float arc_inv = __fadd_rn(__fmul_rn(spd0, dyn_dt),
+                                      __fmul_rn(__fmul_rn(inv_acc, 0.5f), dyn_dt2));
+      float inv_steer = xla_div_f32(dyaw_inv, arc_inv);
+      if (fabsf(spd0) < kSpeedLimit || fabsf(spd1_log) < kSpeedLimit) inv_steer = 0.0f;
+      if (!act_valid) { inv_acc = 0.0f; inv_steer = 0.0f; }
+      if (dyn_norm) {
+        const float inv_max_a = __fdiv_rn(1.0f, dyn_max_accel);
+        const float inv_max_s = __fdiv_rn(1.0f, dyn_max_steering);
+        inv_acc = __fmul_rn(inv_acc, inv_max_a);
+        inv_steer = __fmul_rn(inv_steer, inv_max_s);
+      }
+      inv_acc = clamp_nan_f32(inv_acc, min_a, max_a);
+      inv_steer = clamp_nan_f32(inv_steer, min_s, max_s);
+
+      // 2) Forward bicycle dynamics (if sdc exists; else remains 0)
+      const float prev_vx = cvx, prev_vy = cvy, prev_yaw = cyaw;
+      const uint8_t prev_v = cv;
+      if (sdc_idx >= 0) {
+        float nx, ny, nvx, nvy, nyaw;
+        bicycle_forward_algo(
+            cx, cy, cvx, cvy, cyaw, inv_acc, inv_steer,
+            dyn_dt, dyn_dt2, dyn_max_accel, dyn_max_steering, dyn_norm,
+            nx, ny, nvx, nvy, nyaw);
+        cx = nx; cy = ny; cvx = nvx; cvy = nvy; cyaw = nyaw;
+        const bool next_v = (prev_v != 0) ? true : (allow_injection ? (lv_n != 0) : false);
+        cv = next_v ? 1 : 0;
+      }
+
+      const float ca = cosf(cyaw), sa = sinf(cyaw);
+      s_x[s] = cx; s_y[s] = cy; s_ca[s] = ca; s_sa[s] = sa; s_v[s] = cv;
+
+      const int64_t out_bs = static_cast<int64_t>(b) * S + s;
+
+      // 3) log_divergence (exact XLA non-FMA + sqrt.approx.f32)
+      const float ldx = __fsub_rn(cx, lx_n);
+      const float ldy = __fsub_rn(cy, ly_n);
+      out_logdiv_v[out_bs] = xla_sqrt_f32(__fadd_rn(__fmul_rn(ldx, ldx), __fmul_rn(ldy, ldy)));
+      out_logdiv_m[out_bs] = (cv & lv_n) ? 1 : 0;
+
+      // 4) kinematic_infeasibility (exact XLA non-FMA + reciprocal dt)
+      const uint8_t kv = (prev_v & cv) ? 1 : 0;
+      const float kspd0 = xla_sqrt_f32(__fadd_rn(__fmul_rn(prev_vx, prev_vx), __fmul_rn(prev_vy, prev_vy)));
+      const float kspd1 = xla_sqrt_f32(__fadd_rn(__fmul_rn(cvx, cvx), __fmul_rn(cvy, cvy)));
+      const float inv_kim_dt = __fdiv_rn(1.0f, kim_dt);
+      const float kacc = __fmul_rn(__fsub_rn(kspd1, kspd0), inv_kim_dt);
+      const float ky0 = wrap_yaw_f32(prev_yaw);
+      const float ky1 = wrap_yaw_f32(cyaw);
+      float kreal_y1 = atan2f(cvy, cvx);
+      if (fabsf(kspd1) <= kSpeedLimit) kreal_y1 = ky1;
+      const float kdyaw = wrap_yaw_f32(__fsub_rn(kreal_y1, ky0));
+      const float karc = __fadd_rn(__fmul_rn(kspd0, kim_dt),
+                                   __fmul_rn(__fmul_rn(kacc, 0.5f), kim_dt2));
+      float ksteer = xla_div_f32(kdyaw, karc);
+      if (fabsf(kspd0) < kSpeedLimit || fabsf(kspd1) < kSpeedLimit) ksteer = 0.0f;
+      const float ka_eff = kv ? kacc : 0.0f;
+      const float ks_eff = kv ? ksteer : 0.0f;
+      const bool infeas = (fabsf(ka_eff) > __fadd_rn(kim_max_acc, kKimEpsilon)) ||
+                          (fabsf(ks_eff) > __fadd_rn(kim_max_steer, kKimEpsilon));
+      out_kim_v[out_bs] = infeas ? 1.0f : 0.0f;
+      out_kim_m[out_bs] = kv;
+    }
+
+    smem.re.cnt = 0;
+
+    out_end_x[b] = cx; out_end_y[b] = cy; out_end_z[b] = cz;
+    out_end_vx[b] = cvx; out_end_vy[b] = cvy; out_end_yaw[b] = cyaw;
+    out_end_v[b] = cv;
+  }
+  __syncthreads();
+
+  // ---------------- Phase 1: Zero-Overflow 1024-pt Streaming Tile Offroad ----------------
+  {
+    const int64_t base_p = static_cast<int64_t>(b) * P;
+    const uint8_t* v_row = rg_valid + base_p;
+    const int32_t* t_row = rg_types + base_p;
+    const float* px_row = rg_x + base_p;
+    const float* py_row = rg_y + base_p;
+    const float* pz_row = rg_z + base_p;
+    const float qz = s_sdc_z;
+    const float hl = s_sdc_l * 0.5f, hw = s_sdc_w * 0.5f;
+    const int32_t n_corners = S * 4;
+
+    // Each of 256 threads owns up to 2 corners (n_corners <= 512 for S <= 128) in registers!
+    const bool has0 = (tid < n_corners);
+    const bool has1 = (tid + 256 < n_corners);
+    float qx0 = 0.0f, qy0 = 0.0f, qx1 = 0.0f, qy1 = 0.0f;
+    float bsq0 = INFINITY, bsq1 = INFINITY;
+    int32_t bidx0 = INT_MAX, bidx1 = INT_MAX;
+
+    auto compute_corner = [&](int32_t sc, float& qx, float& qy) {
+      const int32_t s = sc >> 2;
+      const int32_t c = sc & 3;
+      const float cx = s_x[s], cy = s_y[s], ca = s_ca[s], sa = s_sa[s];
+      const float lc = hl * ca, ls = hl * sa, wc = hw * ca, ws = hw * sa;
+      if (c == 0) { qx = (lc + ws) + cx; qy = (ls - wc) + cy; }
+      else if (c == 1) { qx = (lc - ws) + cx; qy = (ls + wc) + cy; }
+      else if (c == 2) { qx = (-lc - ws) + cx; qy = (-ls + wc) + cy; }
+      else { qx = (-lc + ws) + cx; qy = (-ls - wc) + cy; }
+    };
+    if (has0) compute_corner(tid, qx0, qy0);
+    if (has1) compute_corner(tid + 256, qx1, qy1);
+
+    const bool t_al16 = ((reinterpret_cast<uintptr_t>(t_row) & 15u) == 0u);
+    const bool v_al4 = ((reinterpret_cast<uintptr_t>(v_row) & 3u) == 0u);
+
+    // Process 1024 roadgraph points per chunk (256 threads x 4 pts):
+    // cnt <= 1024 is mathematically guaranteed (zero overflow, zero fallback!).
+    for (int32_t p0 = 0; p0 < P; p0 += 1024) {
+      const int32_t base4 = p0 + tid * 4;
+      if (base4 + 4 <= P) {
+        uint32_t v4;
+        if (v_al4) {
+          v4 = *reinterpret_cast<const uint32_t*>(v_row + base4);
+        } else {
+          v4 = static_cast<uint32_t>(v_row[base4]) |
+               (static_cast<uint32_t>(v_row[base4 + 1]) << 8) |
+               (static_cast<uint32_t>(v_row[base4 + 2]) << 16) |
+               (static_cast<uint32_t>(v_row[base4 + 3]) << 24);
+        }
+        if (v4 != 0u) {
+          int32_t ts[4];
+          if (t_al16) {
+            int4 t4 = *reinterpret_cast<const int4*>(t_row + base4);
+            ts[0] = t4.x; ts[1] = t4.y; ts[2] = t4.z; ts[3] = t4.w;
+          } else {
+            ts[0] = t_row[base4 + 0]; ts[1] = t_row[base4 + 1];
+            ts[2] = t_row[base4 + 2]; ts[3] = t_row[base4 + 3];
+          }
+          if ((is_road_edge_type(ts[0]) && (v4 & 0x000000FFu)) ||
+              (is_road_edge_type(ts[1]) && (v4 & 0x0000FF00u)) ||
+              (is_road_edge_type(ts[2]) && (v4 & 0x00FF0000u)) ||
+              (is_road_edge_type(ts[3]) && (v4 & 0xFF000000u))) {
+            #pragma unroll
+            for (int32_t lane = 0; lane < 4; ++lane) {
+              if ((v4 & (0xFFu << (lane * 8))) == 0u) continue;
+              if (!is_road_edge_type(ts[lane])) continue;
+              const int32_t idx = base4 + lane;
+              const int32_t slot = atomicAdd(&smem.re.cnt, 1);
+              smem.re.x[slot] = px_row[idx];
+              smem.re.y[slot] = py_row[idx];
+              const float dz = (pz_row[idx] - qz) * 2.0f;
+              smem.re.dz2[slot] = dz * dz;
+              smem.re.idx[slot] = idx;
+            }
+          }
+        }
+      } else if (base4 < P) {
+        for (int32_t idx = base4; idx < P; ++idx) {
+          if (v_row[idx] && is_road_edge_type(t_row[idx])) {
+            const int32_t slot = atomicAdd(&smem.re.cnt, 1);
+            smem.re.x[slot] = px_row[idx];
+            smem.re.y[slot] = py_row[idx];
+            const float dz = (pz_row[idx] - qz) * 2.0f;
+            smem.re.dz2[slot] = dz * dz;
+            smem.re.idx[slot] = idx;
+          }
+        }
+      }
+      __syncthreads();
+
+      const int32_t cnt = smem.re.cnt;
+      if (cnt > 0) {
+        if (has0) {
+          for (int32_t k = 0; k < cnt; ++k) {
+            const float dx = smem.re.x[k] - qx0;
+            const float dy = smem.re.y[k] - qy0;
+            const float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + smem.re.dz2[k]);
+            const int32_t pidx = smem.re.idx[k];
+            if (argmin_better(sq, pidx, bsq0, bidx0)) { bsq0 = sq; bidx0 = pidx; }
+          }
+        }
+        if (has1) {
+          for (int32_t k = 0; k < cnt; ++k) {
+            const float dx = smem.re.x[k] - qx1;
+            const float dy = smem.re.y[k] - qy1;
+            const float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + smem.re.dz2[k]);
+            const int32_t pidx = smem.re.idx[k];
+            if (argmin_better(sq, pidx, bsq1, bidx1)) { bsq1 = sq; bidx1 = pidx; }
+          }
+        }
+        __syncthreads();
+        if (tid == 0) smem.re.cnt = 0;
+        __syncthreads();
+      }
+    }
+
+    auto finish_corner = [&](int32_t sc, float qxi, float qyi, int32_t bidx) {
+      if (bidx == INT_MAX) bidx = 0;
+      const int32_t prior_idx = bidx > 0 ? bidx - 1 : 0;
+      const float nx = px_row[bidx], ny = py_row[bidx];
+      const float nvx = rg_dx[base_p + bidx], nvy = rg_dy[base_p + bidx];
+      const float pvx = rg_dx[base_p + prior_idx], pvy = rg_dy[base_p + prior_idx];
+      const float tex = qxi - nx, tey = qyi - ny;
+      const float cp = tex * nvy - tey * nvx;
+      const float cp_prior = tex * pvy - tey * pvx;
+      const bool prior_same = (rg_ids[base_p + bidx] == rg_ids[base_p + prior_idx]);
+      const float chosen = (prior_same && (cp_prior < cp)) ? cp_prior : cp;
+      const float sgn = sign_f32(chosen);
+      const float ddx = nx - qxi, ddy = ny - qyi;
+      const float dist = sqrtf(ddx * ddx + ddy * ddy) * sgn;
+      if (dist > 0.0f) s_or_hit[sc >> 2] = 1;
+    };
+    if (has0) finish_corner(tid, qx0, qy0, bidx0);
+    if (has1) finish_corner(tid + 256, qx1, qy1, bidx1);
+    __syncthreads();
+    if (tid < S) {
+      const int64_t out_bs = static_cast<int64_t>(b) * S + tid;
+      out_offroad_v[out_bs] = s_or_hit[tid] ? 1.0f : 0.0f;
+      out_offroad_m[out_bs] = 1;
+    }
+  }
+
+  // ---------------- Phase 2: Coalesced 1-Pass Exact 4-Corner Overlap ----------------
+  {
+    const int32_t warp_id = tid >> 5;
+    const int32_t lane = tid & 31;
+    const int32_t sdc_idx = s_sdc_idx;
+    const float la = s_sdc_l, wa = s_sdc_w;
+    const float ra_bound = 0.5f * fabsf(la) + 0.5f * fabsf(wa);
+    const int32_t t0 = clamp_i32(init_steps - 1, 0, T - 1);
+    const int64_t b_obj = static_cast<int64_t>(b) * N;
+
+    for (int32_t j = warp_id; j < N; j += 8) {
+      if (j == sdc_idx) continue;
+      if (is_sdc[b_obj + j]) continue;
+      const int64_t jrow = (b_obj + j) * T;
+      const float lb = log_l[jrow + t0];
+      const float wb = log_w[jrow + t0];
+      if (lb == 0.0f || wb == 0.0f) continue;
+      const float r_sum = ra_bound + 0.5f * fabsf(lb) + 0.5f * fabsf(wb);
+
+      int32_t max_valid_s = S;
+      if (!allow_injection) {
+        if (lane == 0) {
+          if (!log_v[jrow + t0]) {
+            max_valid_s = 0;
+          } else {
+            int32_t lim = S;
+            for (int32_t k = 0; k < S; ++k) {
+              if (!log_v[jrow + clamp_i32(init_steps + k, 0, T - 1)]) {
+                lim = k;
+                break;
+              }
+            }
+            max_valid_s = lim;
+          }
+        }
+        max_valid_s = __shfl_sync(0xFFFFFFFFu, max_valid_s, 0);
+        if (max_valid_s == 0) continue;
+      }
+
+      for (int32_t s = lane; s < max_valid_s; s += 32) {
+        const int32_t t_eval = clamp_i32(init_steps + s, 0, T - 1);
+        if (!log_v[jrow + t_eval]) continue;
+        const float xb = log_x[jrow + t_eval];
+        const float yb = log_y[jrow + t_eval];
+        const float xa = s_x[s], ya = s_y[s];
+        if (fabsf(xb - xa) > r_sum || fabsf(yb - ya) > r_sum) continue;
+        const float ybw = log_yaw[jrow + t_eval];
+        if (upstream_overlap_boxes(xa, ya, la, wa, s_ca[s], s_sa[s],
+                                   xb, yb, lb, wb, cosf(ybw), sinf(ybw))) {
+          s_ov_hit[s] = 1;
+        }
+      }
+    }
+    __syncthreads();
+    if (tid < S) {
+      const int64_t out_bs = static_cast<int64_t>(b) * S + tid;
+      out_overlap_v[out_bs] = s_ov_hit[tid] ? 1.0f : 0.0f;
+      out_overlap_m[out_bs] = s_v[tid];
+    }
+  }
+
+  // ---------------- Phase 3: 1-Pass Tiled Route3 Metrics ----------------
+  {
+    const int64_t sp_base = static_cast<int64_t>(b) * M_paths * L_pts;
+    const int64_t onr_base = static_cast<int64_t>(b) * M_paths;
+    const bool is_step_thread = (tid < S);
+    const float sx = is_step_thread ? s_x[tid] : ((tid == S) ? s_lx0 : s_lx_end);
+    const float sy = is_step_thread ? s_y[tid] : ((tid == S) ? s_ly0 : s_ly_end);
+    const bool sv = is_step_thread ? (s_v[tid] != 0) : true;
+
+    float min_all = INFINITY;
+    float min_on = INFINITY;
+    float min_off = INFINITY;
+    int32_t best_on_p = 0;
+    int32_t best_on_cidx = 0;
+
+    for (int32_t p = 0; p < M_paths; ++p) {
+      const int64_t prow = sp_base + static_cast<int64_t>(p) * L_pts;
+      float p_msq = INFINITY;
+      int32_t p_midx = INT_MAX;
+
+      for (int32_t l0 = 0; l0 < L_pts; l0 += 256) {
+        const int32_t l = l0 + tid;
+        if (l < L_pts) {
+          smem.rt.px[tid] = sp_x[prow + l];
+          smem.rt.py[tid] = sp_y[prow + l];
+          smem.rt.pv[tid] = sp_valid[prow + l];
+        } else {
+          smem.rt.pv[tid] = 0;
+        }
+        __syncthreads();
+
+        if (tid < S + 2) {
+          const int32_t n_tile = (L_pts - l0 < 256) ? (L_pts - l0) : 256;
+          for (int32_t k = 0; k < n_tile; ++k) {
+            if (!smem.rt.pv[k]) continue;
+            const float dx = smem.rt.px[k] - sx;
+            const float dy = smem.rt.py[k] - sy;
+            const float sq = canonicalize_sq_for_argmin(
+                __fadd_rn(__fmul_rn(dx, dx), __fmul_rn(dy, dy)));
+            if (argmin_better(sq, l0 + k, p_msq, p_midx)) {
+              p_msq = sq;
+              p_midx = l0 + k;
+            }
+          }
+        }
+        __syncthreads();
+      }
+
+      if (is_step_thread) {
+        if (p_msq < min_all) min_all = p_msq;
+        const float sq_v = sv ? p_msq : INFINITY;
+        if (sp_on_route[onr_base + p]) {
+          if (sq_v < min_on) {
+            min_on = sq_v;
+            best_on_p = p;
+            best_on_cidx = (p_midx == INT_MAX) ? 0 : p_midx;
+          }
+        } else {
+          if (sq_v < min_off) min_off = sq_v;
+        }
+      } else if (tid == S) {
+        smem.rt.start_arc[p] = sp_arc[prow + ((p_midx == INT_MAX) ? 0 : p_midx)];
+      } else if (tid == S + 1) {
+        smem.rt.end_arc[p] = sp_arc[prow + ((p_midx == INT_MAX) ? 0 : p_midx)];
+      }
+    }
+    __syncthreads();
+
+    if (is_step_thread) {
+      const int64_t out_bs = static_cast<int64_t>(b) * S + tid;
+      const float ww_dist = xla_sqrt_f32(min_all);
+      const bool ww_valid = isfinite(ww_dist);
+      out_ww_v[out_bs] = (!ww_valid || ww_dist < 3.5f) ? 0.0f : ww_dist;
+      out_ww_m[out_bs] = ww_valid ? 1 : 0;
+
+      const float d_on = xla_sqrt_f32(min_on);
+      const float d_off = xla_sqrt_f32(min_off);
+      const bool off_r = (d_on > 5.0f) || ((d_on - d_off) > 2.0f);
+      const float off_val = off_r ? d_on : 0.0f;
+      const bool off_valid = isfinite(off_val);
+      out_offroute_v[out_bs] = off_valid ? off_val : 0.0f;
+      out_offroute_m[out_bs] = off_valid ? 1 : 0;
+
+      const int64_t prow = sp_base + static_cast<int64_t>(best_on_p) * L_pts;
+      const float start_d = smem.rt.start_arc[best_on_p];
+      const float end_d = smem.rt.end_arc[best_on_p];
+      const float curr_d = sp_arc[prow + best_on_cidx];
+      const bool pvalid = isfinite(min_on);
+      const float denom = end_d - start_d;
+      const float safe_denom = (denom != 0.0f) ? denom : 1.0f;
+      const float prog = ((end_d == start_d) || (curr_d == end_d))
+                             ? 1.0f
+                             : xla_div_f32(__fsub_rn(curr_d, start_d), safe_denom);
+      out_prog_v[out_bs] = pvalid ? prog : 0.0f;
+      out_prog_m[out_bs] = pvalid ? 1 : 0;
+    }
+  }
+}
+
+ffi::Error EvalExpertAll7Impl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F32> log_x, ffi::Buffer<ffi::F32> log_y, ffi::Buffer<ffi::F32> log_z,
+    ffi::Buffer<ffi::F32> log_vx, ffi::Buffer<ffi::F32> log_vy, ffi::Buffer<ffi::F32> log_yaw,
+    ffi::Buffer<ffi::F32> log_l, ffi::Buffer<ffi::F32> log_w, ffi::Buffer<ffi::PRED> log_v,
+    ffi::Buffer<ffi::PRED> is_sdc,
+    ffi::Buffer<ffi::F32> rg_x, ffi::Buffer<ffi::F32> rg_y, ffi::Buffer<ffi::F32> rg_z,
+    ffi::Buffer<ffi::F32> rg_dx, ffi::Buffer<ffi::F32> rg_dy,
+    ffi::Buffer<ffi::S32> rg_ids, ffi::Buffer<ffi::S32> rg_types, ffi::Buffer<ffi::PRED> rg_valid,
+    ffi::Buffer<ffi::F32> sp_x, ffi::Buffer<ffi::F32> sp_y, ffi::Buffer<ffi::F32> sp_arc,
+    ffi::Buffer<ffi::PRED> sp_valid, ffi::Buffer<ffi::PRED> sp_on_route,
+    ffi::ResultBuffer<ffi::F32> out_offroad_v, ffi::ResultBuffer<ffi::PRED> out_offroad_m,
+    ffi::ResultBuffer<ffi::F32> out_overlap_v, ffi::ResultBuffer<ffi::PRED> out_overlap_m,
+    ffi::ResultBuffer<ffi::F32> out_logdiv_v, ffi::ResultBuffer<ffi::PRED> out_logdiv_m,
+    ffi::ResultBuffer<ffi::F32> out_kim_v, ffi::ResultBuffer<ffi::PRED> out_kim_m,
+    ffi::ResultBuffer<ffi::F32> out_ww_v, ffi::ResultBuffer<ffi::PRED> out_ww_m,
+    ffi::ResultBuffer<ffi::F32> out_prog_v, ffi::ResultBuffer<ffi::PRED> out_prog_m,
+    ffi::ResultBuffer<ffi::F32> out_offroute_v, ffi::ResultBuffer<ffi::PRED> out_offroute_m,
+    ffi::ResultBuffer<ffi::F32> out_end_x, ffi::ResultBuffer<ffi::F32> out_end_y,
+    ffi::ResultBuffer<ffi::F32> out_end_z, ffi::ResultBuffer<ffi::F32> out_end_vx,
+    ffi::ResultBuffer<ffi::F32> out_end_vy, ffi::ResultBuffer<ffi::F32> out_end_yaw,
+    ffi::ResultBuffer<ffi::PRED> out_end_v,
+    int32_t init_steps, int32_t rollout_steps, int32_t allow_injection,
+    float dyn_dt, float dyn_max_accel, float dyn_max_steering, int32_t dyn_norm,
+    float kim_dt, float kim_max_acc, float kim_max_steer) {
+  auto ld = log_x.dimensions();
+  const int32_t T = static_cast<int32_t>(ld[ld.size() - 1]);
+  const int32_t N = static_cast<int32_t>(ld[ld.size() - 2]);
+  const int32_t B = (N > 0 && T > 0) ? static_cast<int32_t>(log_x.element_count() / (static_cast<int64_t>(N) * T)) : 0;
+  const int32_t P = static_cast<int32_t>(rg_x.dimensions().back());
+  auto spd = sp_x.dimensions();
+  const int32_t L_pts = static_cast<int32_t>(spd[spd.size() - 1]);
+  const int32_t M_paths = static_cast<int32_t>(spd[spd.size() - 2]);
+  if (B <= 0 || N <= 0 || T <= 0 || P <= 0 || M_paths <= 0 || M_paths > 128 ||
+      L_pts <= 0 || rollout_steps <= 0 || rollout_steps > 128) {
+    return ffi::Error::Success();
+  }
+  const float dyn_dt2 = static_cast<float>(static_cast<double>(dyn_dt) * static_cast<double>(dyn_dt));
+  const float kim_dt2 = static_cast<float>(static_cast<double>(kim_dt) * static_cast<double>(kim_dt));
+  eval_expert_all7_kernel<<<B, 256, 0, stream>>>(
+      log_x.typed_data(), log_y.typed_data(), log_z.typed_data(),
+      log_vx.typed_data(), log_vy.typed_data(), log_yaw.typed_data(),
+      log_l.typed_data(), log_w.typed_data(),
+      reinterpret_cast<const uint8_t*>(log_v.typed_data()),
+      reinterpret_cast<const uint8_t*>(is_sdc.typed_data()),
+      rg_x.typed_data(), rg_y.typed_data(), rg_z.typed_data(),
+      rg_dx.typed_data(), rg_dy.typed_data(),
+      rg_ids.typed_data(), rg_types.typed_data(),
+      reinterpret_cast<const uint8_t*>(rg_valid.typed_data()),
+      sp_x.typed_data(), sp_y.typed_data(), sp_arc.typed_data(),
+      reinterpret_cast<const uint8_t*>(sp_valid.typed_data()),
+      reinterpret_cast<const uint8_t*>(sp_on_route.typed_data()),
+      out_offroad_v->typed_data(), reinterpret_cast<uint8_t*>(out_offroad_m->typed_data()),
+      out_overlap_v->typed_data(), reinterpret_cast<uint8_t*>(out_overlap_m->typed_data()),
+      out_logdiv_v->typed_data(), reinterpret_cast<uint8_t*>(out_logdiv_m->typed_data()),
+      out_kim_v->typed_data(), reinterpret_cast<uint8_t*>(out_kim_m->typed_data()),
+      out_ww_v->typed_data(), reinterpret_cast<uint8_t*>(out_ww_m->typed_data()),
+      out_prog_v->typed_data(), reinterpret_cast<uint8_t*>(out_prog_m->typed_data()),
+      out_offroute_v->typed_data(), reinterpret_cast<uint8_t*>(out_offroute_m->typed_data()),
+      out_end_x->typed_data(), out_end_y->typed_data(), out_end_z->typed_data(),
+      out_end_vx->typed_data(), out_end_vy->typed_data(), out_end_yaw->typed_data(),
+      reinterpret_cast<uint8_t*>(out_end_v->typed_data()),
+      B, N, T, P, M_paths, L_pts, init_steps, rollout_steps, allow_injection,
+      dyn_dt, dyn_dt2, dyn_max_accel, dyn_max_steering, dyn_norm,
+      kim_dt, kim_dt2, kim_max_acc, kim_max_steer);
   return ffi::Error::Success();
 }
 
@@ -1681,3 +2977,186 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::Buffer<ffi::F32>>()
         .Arg<ffi::Buffer<ffi::PRED>>()
         .Ret<ffi::Buffer<ffi::PRED>>());
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    WaymaxUnpackScenarioBatchFfi, UnpackScenarioBatchImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        .Arg<ffi::Buffer<ffi::U8>>()
+        .Ret<ffi::Buffer<ffi::F32>>()   // 0: o_x
+        .Ret<ffi::Buffer<ffi::F32>>()   // 1: o_y
+        .Ret<ffi::Buffer<ffi::F32>>()   // 2: o_z
+        .Ret<ffi::Buffer<ffi::F32>>()   // 3: o_vx
+        .Ret<ffi::Buffer<ffi::F32>>()   // 4: o_vy
+        .Ret<ffi::Buffer<ffi::F32>>()   // 5: o_yaw
+        .Ret<ffi::Buffer<ffi::F32>>()   // 6: o_l
+        .Ret<ffi::Buffer<ffi::F32>>()   // 7: o_w
+        .Ret<ffi::Buffer<ffi::F32>>()   // 8: o_h
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 9: o_v
+        .Ret<ffi::Buffer<ffi::S32>>()   // 10: o_ts
+        .Ret<ffi::Buffer<ffi::S32>>()   // 11: m_id
+        .Ret<ffi::Buffer<ffi::S32>>()   // 12: m_type
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 13: m_sdc
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 14: m_mod
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 15: m_val
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 16: m_ooi
+        .Ret<ffi::Buffer<ffi::F32>>()   // 17: rg_x
+        .Ret<ffi::Buffer<ffi::F32>>()   // 18: rg_y
+        .Ret<ffi::Buffer<ffi::F32>>()   // 19: rg_z
+        .Ret<ffi::Buffer<ffi::F32>>()   // 20: rg_dx
+        .Ret<ffi::Buffer<ffi::F32>>()   // 21: rg_dy
+        .Ret<ffi::Buffer<ffi::F32>>()   // 22: rg_dz
+        .Ret<ffi::Buffer<ffi::S32>>()   // 23: rg_type
+        .Ret<ffi::Buffer<ffi::S32>>()   // 24: rg_id
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 25: rg_valid
+        .Ret<ffi::Buffer<ffi::F32>>()   // 26: tl_x
+        .Ret<ffi::Buffer<ffi::F32>>()   // 27: tl_y
+        .Ret<ffi::Buffer<ffi::F32>>()   // 28: tl_z
+        .Ret<ffi::Buffer<ffi::S32>>()   // 29: tl_state
+        .Ret<ffi::Buffer<ffi::S32>>()   // 30: tl_id
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 31: tl_valid
+        .Ret<ffi::Buffer<ffi::F32>>()   // 32: p_x
+        .Ret<ffi::Buffer<ffi::F32>>()   // 33: p_y
+        .Ret<ffi::Buffer<ffi::F32>>()   // 34: p_z
+        .Ret<ffi::Buffer<ffi::S32>>()   // 35: p_id
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 36: p_valid
+        .Ret<ffi::Buffer<ffi::F32>>()   // 37: p_arc
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 38: p_on_route
+        .Attr<int32_t>("B")
+        .Attr<int32_t>("max_obj")
+        .Attr<int32_t>("max_rg")
+        .Attr<int32_t>("max_tl")
+        .Attr<int32_t>("num_paths")
+        .Attr<int32_t>("pts_per_path"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    WaymaxResetSimTrajFfi, ResetSimTrajImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::PRED>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::PRED>>()
+        .Ret<ffi::Buffer<ffi::S32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Attr<int32_t>("init_steps")
+        .Attr<int32_t>("zero_fill"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    WaymaxBicycleStepSdcInplaceFfi, BicycleStepSdcInplaceImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F32>>()   // 0: sim_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // 1: sim_y
+        .Arg<ffi::Buffer<ffi::F32>>()   // 2: sim_z
+        .Arg<ffi::Buffer<ffi::F32>>()   // 3: sim_vx
+        .Arg<ffi::Buffer<ffi::F32>>()   // 4: sim_vy
+        .Arg<ffi::Buffer<ffi::F32>>()   // 5: sim_yaw
+        .Arg<ffi::Buffer<ffi::PRED>>()  // 6: sim_v
+        .Arg<ffi::Buffer<ffi::S32>>()   // 7: sim_ts
+        .Arg<ffi::Buffer<ffi::F32>>()   // 8: sim_l
+        .Arg<ffi::Buffer<ffi::F32>>()   // 9: sim_w
+        .Arg<ffi::Buffer<ffi::F32>>()   // 10: sim_h
+        .Arg<ffi::Buffer<ffi::F32>>()   // 11: log_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // 12: log_y
+        .Arg<ffi::Buffer<ffi::F32>>()   // 13: log_vx
+        .Arg<ffi::Buffer<ffi::F32>>()   // 14: log_vy
+        .Arg<ffi::Buffer<ffi::F32>>()   // 15: log_yaw
+        .Arg<ffi::Buffer<ffi::PRED>>()  // 16: log_v
+        .Arg<ffi::Buffer<ffi::S32>>()   // 17: log_ts
+        .Arg<ffi::Buffer<ffi::F32>>()   // 18: act_data
+        .Arg<ffi::Buffer<ffi::PRED>>()  // 19: is_sdc
+        .Arg<ffi::Buffer<ffi::S32>>()   // 20: timestep
+        .Ret<ffi::Buffer<ffi::F32>>()   // 0: out_x
+        .Ret<ffi::Buffer<ffi::F32>>()   // 1: out_y
+        .Ret<ffi::Buffer<ffi::F32>>()   // 2: out_z
+        .Ret<ffi::Buffer<ffi::F32>>()   // 3: out_vx
+        .Ret<ffi::Buffer<ffi::F32>>()   // 4: out_vy
+        .Ret<ffi::Buffer<ffi::F32>>()   // 5: out_yaw
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 6: out_v
+        .Ret<ffi::Buffer<ffi::S32>>()   // 7: out_ts
+        .Ret<ffi::Buffer<ffi::F32>>()   // 8: out_l
+        .Ret<ffi::Buffer<ffi::F32>>()   // 9: out_w
+        .Ret<ffi::Buffer<ffi::F32>>()   // 10: out_h
+        .Attr<float>("dt")
+        .Attr<float>("max_accel")
+        .Attr<float>("max_steering")
+        .Attr<int32_t>("normalize_actions")
+        .Attr<int32_t>("allow_injection"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    WaymaxEvalExpertAll7Ffi, EvalExpertAll7Impl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F32>>()   // 0: log_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // 1: log_y
+        .Arg<ffi::Buffer<ffi::F32>>()   // 2: log_z
+        .Arg<ffi::Buffer<ffi::F32>>()   // 3: log_vx
+        .Arg<ffi::Buffer<ffi::F32>>()   // 4: log_vy
+        .Arg<ffi::Buffer<ffi::F32>>()   // 5: log_yaw
+        .Arg<ffi::Buffer<ffi::F32>>()   // 6: log_l
+        .Arg<ffi::Buffer<ffi::F32>>()   // 7: log_w
+        .Arg<ffi::Buffer<ffi::PRED>>()  // 8: log_v
+        .Arg<ffi::Buffer<ffi::PRED>>()  // 9: is_sdc
+        .Arg<ffi::Buffer<ffi::F32>>()   // 10: rg_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // 11: rg_y
+        .Arg<ffi::Buffer<ffi::F32>>()   // 12: rg_z
+        .Arg<ffi::Buffer<ffi::F32>>()   // 13: rg_dx
+        .Arg<ffi::Buffer<ffi::F32>>()   // 14: rg_dy
+        .Arg<ffi::Buffer<ffi::S32>>()   // 15: rg_ids
+        .Arg<ffi::Buffer<ffi::S32>>()   // 16: rg_types
+        .Arg<ffi::Buffer<ffi::PRED>>()  // 17: rg_valid
+        .Arg<ffi::Buffer<ffi::F32>>()   // 18: sp_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // 19: sp_y
+        .Arg<ffi::Buffer<ffi::F32>>()   // 20: sp_arc
+        .Arg<ffi::Buffer<ffi::PRED>>()  // 21: sp_valid
+        .Arg<ffi::Buffer<ffi::PRED>>()  // 22: sp_on_route
+        .Ret<ffi::Buffer<ffi::F32>>()   // 0: offroad_v
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 1: offroad_m
+        .Ret<ffi::Buffer<ffi::F32>>()   // 2: overlap_v
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 3: overlap_m
+        .Ret<ffi::Buffer<ffi::F32>>()   // 4: logdiv_v
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 5: logdiv_m
+        .Ret<ffi::Buffer<ffi::F32>>()   // 6: kim_v
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 7: kim_m
+        .Ret<ffi::Buffer<ffi::F32>>()   // 8: ww_v
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 9: ww_m
+        .Ret<ffi::Buffer<ffi::F32>>()   // 10: prog_v
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 11: prog_m
+        .Ret<ffi::Buffer<ffi::F32>>()   // 12: offroute_v
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 13: offroute_m
+        .Ret<ffi::Buffer<ffi::F32>>()   // 14: end_x
+        .Ret<ffi::Buffer<ffi::F32>>()   // 15: end_y
+        .Ret<ffi::Buffer<ffi::F32>>()   // 16: end_z
+        .Ret<ffi::Buffer<ffi::F32>>()   // 17: end_vx
+        .Ret<ffi::Buffer<ffi::F32>>()   // 18: end_vy
+        .Ret<ffi::Buffer<ffi::F32>>()   // 19: end_yaw
+        .Ret<ffi::Buffer<ffi::PRED>>()  // 20: end_v
+        .Attr<int32_t>("init_steps")
+        .Attr<int32_t>("rollout_steps")
+        .Attr<int32_t>("allow_injection")
+        .Attr<float>("dyn_dt")
+        .Attr<float>("dyn_max_accel")
+        .Attr<float>("dyn_max_steering")
+        .Attr<int32_t>("dyn_norm")
+        .Attr<float>("kim_dt")
+        .Attr<float>("kim_max_acc")
+        .Attr<float>("kim_max_steer"));

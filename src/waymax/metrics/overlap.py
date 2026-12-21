@@ -22,6 +22,7 @@ from jax import numpy as jnp
 
 from waymax import _cuda_kernels as _ck
 from waymax import datatypes
+from waymax import mode as _mode
 from waymax.metrics import abstract_metric
 from waymax.utils import geometry
 
@@ -70,20 +71,29 @@ class OverlapMetric(abstract_metric.AbstractMetric):
     # Match upstream compute_overlap exactly without materializing (..., N, 5):
     # pairwise_overlap[i, j] = has_overlap(i, j) & (i != j) & valid[i]
     # num_overlap[j] = sum_i pairwise_overlap[i, j]  --> for j=sdc, checks other i's valid[i]!
-    overlaps = geometry._sat_overlap_from_precomputed(
-        sdc_x[..., jnp.newaxis],
-        sdc_y[..., jnp.newaxis],
-        0.5 * jnp.abs(sdc_l[..., jnp.newaxis]),
-        0.5 * jnp.abs(sdc_w[..., jnp.newaxis]),
-        jnp.cos(sdc_yaw[..., jnp.newaxis]),
-        jnp.sin(sdc_yaw[..., jnp.newaxis]),
-        x,
-        y,
-        0.5 * jnp.abs(length),
-        0.5 * jnp.abs(width),
-        jnp.cos(yaw),
-        jnp.sin(yaw),
-    )
+    if not _mode.is_math_exact():
+      sdc_bbox = jnp.stack(
+          (sdc_x, sdc_y, sdc_l, sdc_w, sdc_yaw), axis=-1
+      )
+      all_bboxes = jnp.stack((x, y, length, width, yaw), axis=-1)
+      overlaps = geometry._upstream_4corner_overlap(
+          sdc_bbox[..., jnp.newaxis, :], all_bboxes
+      )
+    else:
+      overlaps = geometry._sat_overlap_from_precomputed(
+          sdc_x[..., jnp.newaxis],
+          sdc_y[..., jnp.newaxis],
+          0.5 * jnp.abs(sdc_l[..., jnp.newaxis]),
+          0.5 * jnp.abs(sdc_w[..., jnp.newaxis]),
+          jnp.cos(sdc_yaw[..., jnp.newaxis]),
+          jnp.sin(sdc_yaw[..., jnp.newaxis]),
+          x,
+          y,
+          0.5 * jnp.abs(length),
+          0.5 * jnp.abs(width),
+          jnp.cos(yaw),
+          jnp.sin(yaw),
+      )
     overlaps = overlaps & (~is_sdc) & valid
     overlap_indication = jnp.any(overlaps, axis=-1).astype(jnp.float32)
     return abstract_metric.MetricResult.create_and_validate(

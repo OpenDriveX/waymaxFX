@@ -49,6 +49,8 @@ class DataFormat(enum.Enum):
   """Data format for serialized records."""
 
   TFRECORD = 'TFRECORD'
+  SCENARIO_PROTO = 'SCENARIO_PROTO'
+  AUTO = 'AUTO'
 
 
 @dataclasses.dataclass(frozen=True)

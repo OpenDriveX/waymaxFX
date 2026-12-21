@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import dataclasses
 import functools
 import math
 import queue
@@ -775,6 +776,45 @@ _sim_state_soa_without_paths._mode_invariant = True  # type: ignore[attr-defined
 _sim_state_soa_without_paths._direct_assembler = True  # type: ignore[attr-defined]
 
 
+def _scenario_state_iterator(
+    config: _config.DatasetConfig,
+    *,
+    num_workers: int | str | None = None,
+    prefetch_size: int | str | None = None,
+) -> Iterator[simulator_state.SimulatorState]:
+  """Iterates SimulatorState batches from WOMD Scenario protos."""
+  from waymax.dataloader import womd_scenario
+
+  eff_workers = config.num_workers if num_workers is None else num_workers
+  eff_prefetch = (
+      config.prefetch_size if prefetch_size is None else prefetch_size
+  )
+  for state, _vc, _sids in womd_scenario.iter_scenario_batches(
+      config.path,
+      batch_dims=config.batch_dims,
+      data_format=_config.DataFormat.SCENARIO_PROTO,
+      max_num_objects=(
+          128 if config.max_num_objects is None else int(config.max_num_objects)
+      ),
+      max_num_rg_points=int(config.max_num_rg_points),
+      include_sdc_paths=bool(config.include_sdc_paths),
+      num_paths=10 if config.num_paths is None else int(config.num_paths),
+      num_points_per_path=(
+          300
+          if config.num_points_per_path is None
+          else int(config.num_points_per_path)
+      ),
+      pad_last_batch=False,
+      drop_remainder=bool(config.drop_remainder),
+      return_scenario_ids=False,
+      num_workers=eff_workers,
+      prefetch_size=eff_prefetch,
+      repeat=config.repeat,
+      distributed=bool(config.distributed),
+  ):
+    yield state
+
+
 def simulator_state_generator(
     config: _config.DatasetConfig,
     *,
@@ -782,6 +822,17 @@ def simulator_state_generator(
     prefetch_size: int | str | None = None,
 ) -> Iterator[simulator_state.SimulatorState]:
   """Wrapper for SimulatorState iterator."""
+  data_fmt = config.data_format
+  if data_fmt == _config.DataFormat.AUTO:
+    from waymax.dataloader import womd_scenario
+
+    data_fmt = womd_scenario.detect_tfrecord_format(config.path)
+    config = dataclasses.replace(config, data_format=data_fmt)
+  if data_fmt == _config.DataFormat.SCENARIO_PROTO:
+    return _scenario_state_iterator(
+        config, num_workers=num_workers, prefetch_size=prefetch_size
+    )
+
   use_soa_direct = bool(
       config.aggregate_timesteps and proto_wire.HAS_C_ACCELERATOR
   )

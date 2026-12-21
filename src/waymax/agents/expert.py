@@ -21,6 +21,7 @@ import jax.numpy as jnp
 
 from waymax import datatypes, dynamics
 from waymax.agents import actor_core
+from waymax.dynamics import bicycle_model as _bicycle_model
 
 _EXPERT_NAME = 'expert'
 _IS_SDC_FUNC = lambda state: state.object_metadata.is_sdc
@@ -42,6 +43,35 @@ def infer_expert_action(
     Action that will take the agent from sim_traj[timestep] to
       log_traj[timestep + 1].
   """
+  # Fast path for built-in InvertibleBicycleModel: slice only the 4 fields
+  # required by inverse dynamics instead of all 11 Trajectory fields.
+  if (
+      type(dynamics_model) is _bicycle_model.InvertibleBicycleModel
+      and 'inverse' not in dynamics_model.__dict__
+  ):
+    sim_t = simulator_state.sim_trajectory
+    log_t = simulator_state.log_trajectory
+    ts = simulator_state.timestep
+    ts_next = ts + 1
+    sim4 = (sim_t.yaw, sim_t.vel_x, sim_t.vel_y, sim_t.valid)
+    log4 = (log_t.yaw, log_t.vel_x, log_t.vel_y, log_t.valid)
+    prev4 = datatypes.dynamic_slice(sim4, ts, 1, axis=-1)
+    next4 = datatypes.dynamic_slice(log4, ts_next, 1, axis=-1)
+    yaw, vel_x, vel_y, valids = (
+        jnp.concatenate([p, n], axis=-1)
+        for p, n in zip(prev4, next4, strict=True)
+    )
+    actions = _bicycle_model._compute_inverse_from_window(
+        yaw, vel_x, vel_y, valids, dt=dynamics_model._dt
+    )
+    action_array = actions.data
+    if dynamics_model._normalize_actions:
+      accel = action_array[..., 0] / dynamics_model._max_accel
+      steering = action_array[..., 1] / dynamics_model._max_steering
+      action_array = jnp.stack([accel, steering], axis=-1)
+    action_array = dynamics_model._clip_values(action_array)
+    return datatypes.Action(data=action_array, valid=actions.valid)
+
   prev_sim_traj = datatypes.dynamic_slice(  # pytype: disable=wrong-arg-types  # jax-ndarray
       simulator_state.sim_trajectory, simulator_state.timestep, 1, axis=-1
   )

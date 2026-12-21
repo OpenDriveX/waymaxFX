@@ -195,16 +195,78 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
         self.config.max_num_objects, state.log_trajectory.num_objects
     )
 
-    # Fills with invalid values (i.e. -1.) and False.
-    sim_traj_uninitialized = datatypes.fill_invalid_trajectory(
-        state.log_trajectory
+    log_t = state.log_trajectory
+    use_fused_reset = (
+        0 <= self.config.init_steps <= log_t.num_timesteps
+        and log_t.num_timesteps > 0
+        and log_t.x.dtype == jnp.float32
+        and log_t.y.dtype == jnp.float32
+        and log_t.z.dtype == jnp.float32
+        and log_t.vel_x.dtype == jnp.float32
+        and log_t.vel_y.dtype == jnp.float32
+        and log_t.yaw.dtype == jnp.float32
+        and log_t.length.dtype == jnp.float32
+        and log_t.width.dtype == jnp.float32
+        and log_t.height.dtype == jnp.float32
+        and log_t.timestamp_micros.dtype == jnp.int32
+        and _ck.can_use_cuda_ffi(
+            log_t.x,
+            log_t.y,
+            log_t.z,
+            log_t.vel_x,
+            log_t.vel_y,
+            log_t.yaw,
+            log_t.valid,
+            log_t.timestamp_micros,
+            log_t.length,
+            log_t.width,
+            log_t.height,
+        )
     )
-    state_uninitialized = state.replace(
-        timestep=jnp.array(-1), sim_trajectory=sim_traj_uninitialized
-    )
-    state = datatypes.update_state_by_log(
-        state_uninitialized, self.config.init_steps
-    )
+    if use_fused_reset:
+      s11 = _ck.reset_sim_traj_cuda(
+          log_t.x,
+          log_t.y,
+          log_t.z,
+          log_t.vel_x,
+          log_t.vel_y,
+          log_t.yaw,
+          log_t.valid,
+          log_t.timestamp_micros,
+          log_t.length,
+          log_t.width,
+          log_t.height,
+          init_steps=self.config.init_steps,
+          zero_fill=False,
+      )
+      sim_traj_init = datatypes.Trajectory(
+          x=s11[0],
+          y=s11[1],
+          z=s11[2],
+          vel_x=s11[3],
+          vel_y=s11[4],
+          yaw=s11[5],
+          valid=s11[6],
+          timestamp_micros=s11[7],
+          length=s11[8],
+          width=s11[9],
+          height=s11[10],
+      )
+      state = state.replace(
+          timestep=jnp.array(self.config.init_steps - 1, dtype=jnp.int32),
+          sim_trajectory=sim_traj_init,
+      )
+    else:
+      # Fills with invalid values (i.e. -1.) and False.
+      sim_traj_uninitialized = datatypes.fill_invalid_trajectory(
+          state.log_trajectory
+      )
+      state_uninitialized = state.replace(
+          timestep=jnp.array(-1), sim_trajectory=sim_traj_uninitialized
+      )
+      state = datatypes.update_state_by_log(
+          state_uninitialized, self.config.init_steps
+      )
     state = PlanningAgentSimulatorState(**state)
     if rng is not None:
       keys = jax.random.split(rng, len(self._sim_agent_actors))
@@ -624,8 +686,92 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
     # directly into apply_trajectory_update_to_state (avoiding a redundant
     # StateDynamics round-trip and eliminating GPU jax.lax.cond sync overhead).
     if not self._sim_agent_actors:
-      cur_traj = state.current_sim_trajectory
       wrapped_dyn = self._planning_agent_dynamics.wrapped_dynamics
+      is_builtin_bicycle = (
+          type(self._planning_agent_dynamics) is PlanningAgentDynamics
+          and 'compute_update' not in self._planning_agent_dynamics.__dict__
+          and type(wrapped_dyn) is _dynamics.InvertibleBicycleModel
+          and 'compute_update' not in wrapped_dyn.__dict__
+      )
+      sim_t = state.sim_trajectory
+      log_t = state.log_trajectory
+      if (
+          is_builtin_bicycle
+          and not _mode.is_math_exact()
+          and sim_t.num_objects > 0
+          and sim_t.num_timesteps > 0
+          and action.data.shape[-1] == 2
+          and sim_t.x.dtype == jnp.float32
+          and log_t.x.dtype == jnp.float32
+          and action.data.dtype == jnp.float32
+          and sim_t.timestamp_micros.dtype == jnp.int32
+          and log_t.timestamp_micros.dtype == jnp.int32
+          and _ck.can_use_cuda_ffi(
+              sim_t.x,
+              sim_t.y,
+              sim_t.z,
+              sim_t.vel_x,
+              sim_t.vel_y,
+              sim_t.yaw,
+              sim_t.length,
+              sim_t.width,
+              sim_t.height,
+              log_t.x,
+              log_t.y,
+              log_t.vel_x,
+              log_t.vel_y,
+              log_t.yaw,
+              action.data,
+          )
+      ):
+        u11 = _ck.bicycle_step_sdc_inplace_cuda(
+            sim_t.x,
+            sim_t.y,
+            sim_t.z,
+            sim_t.vel_x,
+            sim_t.vel_y,
+            sim_t.yaw,
+            sim_t.valid,
+            sim_t.timestamp_micros,
+            sim_t.length,
+            sim_t.width,
+            sim_t.height,
+            log_t.x,
+            log_t.y,
+            log_t.vel_x,
+            log_t.vel_y,
+            log_t.yaw,
+            log_t.valid,
+            log_t.timestamp_micros,
+            action.data,
+            planning_agent_controlled,
+            state.timestep,
+            dt=float(wrapped_dyn._dt),
+            max_accel=float(wrapped_dyn._max_accel),
+            max_steering=float(wrapped_dyn._max_steering),
+            normalize_actions=bool(wrapped_dyn._normalize_actions),
+            allow_injection=bool(self.config.allow_new_objects_after_warmup),
+        )
+        new_traj = datatypes.Trajectory(
+            x=u11[0],
+            y=u11[1],
+            z=u11[2],
+            vel_x=u11[3],
+            vel_y=u11[4],
+            yaw=u11[5],
+            valid=u11[6],
+            timestamp_micros=u11[7],
+            length=u11[8],
+            width=u11[9],
+            height=u11[10],
+        )
+        return state.replace(
+            sim_trajectory=new_traj,
+            timestep=state.timestep + 1,
+            sim_agent_actor_states=[],
+        )
+
+      cur_traj = state.current_sim_trajectory
       is_builtin_pointwise = (
           type(self._planning_agent_dynamics) is PlanningAgentDynamics
           and 'compute_update' not in self._planning_agent_dynamics.__dict__
