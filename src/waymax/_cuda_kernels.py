@@ -33,6 +33,8 @@ _TARGETS = (
     ('waymax_offroad_algo_cuda', 'WaymaxOffroadAlgoFfi'),
     ('waymax_argmin_math_cuda', 'WaymaxArgminMathFfi'),
     ('waymax_metrics_all7_sdc_algo_cuda', 'WaymaxMetricsAll7SdcAlgoFfi'),
+    ('waymax_metrics_sdc_subset_algo_cuda', 'WaymaxMetricsSdcSubsetAlgoFfi'),
+    ('waymax_overlap_sdc_algo_cuda', 'WaymaxOverlapSdcAlgoFfi'),
     ('waymax_scatter_step_inplace_cuda', 'WaymaxScatterStepInplaceFfi'),
     ('waymax_idm_lead_cuda', 'WaymaxIdmLeadFfi'),
     ('waymax_project_traj_cuda', 'WaymaxProjectTrajFfi'),
@@ -40,8 +42,24 @@ _TARGETS = (
     ('waymax_unpack_scenario_batch_cuda', 'WaymaxUnpackScenarioBatchFfi'),
     ('waymax_reset_sim_traj_cuda', 'WaymaxResetSimTrajFfi'),
     ('waymax_bicycle_step_sdc_inplace_cuda', 'WaymaxBicycleStepSdcInplaceFfi'),
+    ('waymax_state_step_sdc_inplace_cuda', 'WaymaxStateStepSdcInplaceFfi'),
     ('waymax_eval_expert_all7_cuda', 'WaymaxEvalExpertAll7Ffi'),
+    ('waymax_eval_rollout_metrics_sdc_algo_cuda', 'WaymaxEvalRolloutMetricsSdcAlgoFfi'),
+    ('waymax_rg_topk_cuda', 'WaymaxRgTopkCudaFfi'),
+    ('waymax_reset_sim_traj_prefill_nonsdc_cuda', 'WaymaxResetSimTrajPrefillNonsdcFfi'),
 )
+
+_METRIC_NAME_TO_BIT: dict[str, int] = {
+    'offroad': 1 << 0,
+    'overlap': 1 << 1,
+    'log_divergence': 1 << 2,
+    'kinematic_infeasibility': 1 << 3,
+    'sdc_wrongway': 1 << 4,
+    'sdc_progression': 1 << 5,
+    'sdc_off_route': 1 << 6,
+}
+
+_ROUTE_METRIC_MASK = (1 << 4) | (1 << 5) | (1 << 6)
 
 
 def _is_disabled_by_env() -> bool:
@@ -84,11 +102,134 @@ def is_available() -> bool:
         ffi.register_ffi_target(
             target_name, ffi.pycapsule(sym), platform='CUDA'
         )
+      _bind_direct_symbols(lib)
       _LIB = lib
       _AVAILABLE = True
     except Exception:  # noqa: BLE001
       _AVAILABLE = False
     return _AVAILABLE
+
+
+def _bind_direct_symbols(lib: Any) -> None:
+  """Configures ctypes signatures for zero-overhead direct CUDA stream entrypoints."""
+  c_vp = ctypes.c_void_p
+  c_i32 = ctypes.c_int32
+  c_f32 = ctypes.c_float
+
+  if hasattr(lib, 'WaymaxDirectBicycleStepSdc'):
+    fn = lib.WaymaxDirectBicycleStepSdc
+    fn.argtypes = [
+        c_i32,  # device_id
+        c_vp,   # stream
+        *([c_vp] * 11),  # sim_x..sim_h
+        *([c_vp] * 7),   # log_x..log_ts
+        c_vp, c_vp,      # act_data, is_sdc
+        c_i32, c_i32, c_i32, c_i32,  # B, N, T, t_cur
+        c_f32, c_f32, c_f32,         # dt, max_accel, max_steering
+        c_i32, c_i32,                # normalize_actions, allow_injection
+    ]
+    fn.restype = c_i32
+
+  if hasattr(lib, 'WaymaxDirectStateStepSdc'):
+    fn = lib.WaymaxDirectStateStepSdc
+    fn.argtypes = [
+        c_i32,  # device_id
+        c_vp,
+        *([c_vp] * 11),
+        *([c_vp] * 7),
+        c_vp, c_vp,
+        c_i32, c_i32, c_i32, c_i32,
+        c_i32,
+    ]
+    fn.restype = c_i32
+
+  if hasattr(lib, 'WaymaxDirectSliceWindow'):
+    fn = lib.WaymaxDirectSliceWindow
+    fn.argtypes = [
+        c_i32,  # device_id
+        c_vp,
+        *([c_vp] * 7),  # sim_x,y,yaw,vx,vy,l,v
+        c_vp, c_vp,     # out_vals, out_valid
+        c_i32, c_i32, c_i32, c_i32, c_i32,  # B, N, T, H, w_start
+    ]
+    fn.restype = c_i32
+
+  if hasattr(lib, 'WaymaxDirectEvalRolloutMetricsSdc'):
+    fn = lib.WaymaxDirectEvalRolloutMetricsSdc
+    fn.argtypes = [
+        c_i32,  # device_id
+        c_vp,
+        *([c_vp] * 9),   # sim_x..sim_v
+        *([c_vp] * 3),   # log_x, log_y, log_v
+        c_vp,            # is_sdc
+        *([c_vp] * 8),   # rg_x..rg_valid
+        *([c_vp] * 5),   # sp_x..sp_on_route
+        *([c_vp] * 14),  # out_offroad_v..out_offroute_m
+        c_i32, c_i32, c_i32, c_i32, c_i32, c_i32,  # B, N, T, P, M_paths, L_pts
+        c_i32, c_i32, c_i32,  # start_step, S, init_steps
+        c_f32, c_f32, c_f32,  # kim_dt, kim_max_acc, kim_max_steer
+        c_i32, c_i32,         # metric_mask, has_sdc_paths
+    ]
+    fn.restype = c_i32
+
+  if hasattr(lib, 'WaymaxDirectStreamSync'):
+    fn = lib.WaymaxDirectStreamSync
+    fn.argtypes = [c_i32, c_vp]
+    fn.restype = c_i32
+
+  if hasattr(lib, 'WaymaxDirectBicycleStepSdcOnly'):
+    fn = lib.WaymaxDirectBicycleStepSdcOnly
+    fn.argtypes = [
+        c_i32,  # device_id
+        c_vp,
+        *([c_vp] * 11),  # sim_x..sim_h
+        c_vp, c_vp,      # log_v, log_ts
+        c_vp, c_vp,      # act_data, sdc_idx
+        c_i32, c_i32, c_i32, c_i32,  # B, N, T, t_cur
+        c_f32, c_f32, c_f32,         # dt, max_accel, max_steering
+        c_i32, c_i32,                # normalize_actions, allow_injection
+    ]
+    fn.restype = c_i32
+
+  if hasattr(lib, 'WaymaxDirectStateStepSdcOnly'):
+    fn = lib.WaymaxDirectStateStepSdcOnly
+    fn.argtypes = [
+        c_i32,  # device_id
+        c_vp,
+        *([c_vp] * 11),
+        c_vp, c_vp,
+        c_vp, c_vp,
+        c_i32, c_i32, c_i32, c_i32,
+        c_i32,
+    ]
+    fn.restype = c_i32
+
+  if hasattr(lib, 'WaymaxDirectGatherSdcXy'):
+    fn = lib.WaymaxDirectGatherSdcXy
+    fn.argtypes = [
+        c_i32,  # device_id
+        c_vp,
+        c_vp, c_vp, c_vp, c_vp,  # sim_x, sim_y, sdc_idx, out_xy
+        c_i32, c_i32, c_i32, c_i32,
+    ]
+    fn.restype = c_i32
+
+  if hasattr(lib, 'WaymaxDirectRgTopk'):
+    fn = lib.WaymaxDirectRgTopk
+    fn.argtypes = [
+        c_i32,  # device_id
+        c_vp,
+        *([c_vp] * 9),  # rg_x..rg_valid
+        c_vp,           # ref_xy
+        *([c_vp] * 9),  # out_x..out_valid
+        c_i32, c_i32, c_i32,  # B, P, topk
+    ]
+    fn.restype = c_i32
+
+
+def get_direct_lib() -> Any:
+  """Returns the loaded ``libwaymax_cuda.so`` ctypes handle if available, else None."""
+  return _LIB if is_available() else None
 
 
 def _is_ad_tracer(obj: Any) -> bool:
@@ -797,3 +938,407 @@ def eval_expert_all7_cuda(
       kim_max_steer=np.float32(kim_max_steer),
   )
   return tuple(jnp.moveaxis(o, -1, 0) for o in raw[:14]) + raw[14:]
+
+
+def metrics_sdc_subset_algo_cuda(
+    sim_x: jax.Array,
+    sim_y: jax.Array,
+    sim_z: jax.Array,
+    sim_vx: jax.Array,
+    sim_vy: jax.Array,
+    sim_yaw: jax.Array,
+    sim_l: jax.Array,
+    sim_w: jax.Array,
+    sim_v: jax.Array,
+    log_x: jax.Array,
+    log_y: jax.Array,
+    log_v: jax.Array,
+    is_sdc: jax.Array,
+    timestep: jax.Array,
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_z: jax.Array,
+    rg_dx: jax.Array,
+    rg_dy: jax.Array,
+    rg_ids: jax.Array,
+    rg_types: jax.Array,
+    rg_valid: jax.Array,
+    sp_x: jax.Array | None,
+    sp_y: jax.Array | None,
+    sp_arc: jax.Array | None,
+    sp_valid: jax.Array | None,
+    sp_on_route: jax.Array | None,
+    *,
+    metric_mask: int,
+    kim_dt: float = 0.1,
+    kim_max_acc: float = 10.4,
+    kim_max_steer: float = 0.3,
+    init_steps: int = 1,
+) -> tuple[jax.Array, ...]:
+  """Fused single-kernel evaluation of any bitmask subset of the 7 standard SDC metrics."""
+  is_available()
+  batch_shape = sim_x.shape[:-2]
+  out_specs = tuple(
+      jax.ShapeDtypeStruct(batch_shape, jnp.float32 if (i % 2 == 0) else jnp.bool_)
+      for i in range(14)
+  )
+  has_sp = sp_x is not None
+  if not has_sp:
+    sp_x = jnp.zeros((*batch_shape, 1, 1), dtype=jnp.float32)
+    sp_y = sp_x
+    sp_arc = sp_x
+    sp_valid = jnp.zeros((*batch_shape, 1, 1), dtype=jnp.bool_)
+    sp_on_route = jnp.zeros((*batch_shape, 1, 1), dtype=jnp.bool_)
+  ts_arr = _as_dtype(jnp.asarray(timestep), jnp.int32)
+  call = ffi.ffi_call(
+      'waymax_metrics_sdc_subset_algo_cuda',
+      out_specs,
+      has_side_effect=False,
+      vmap_method='broadcast_all',
+  )
+  return call(
+      _as_dtype(sim_x, jnp.float32),
+      _as_dtype(sim_y, jnp.float32),
+      _as_dtype(sim_z, jnp.float32),
+      _as_dtype(sim_vx, jnp.float32),
+      _as_dtype(sim_vy, jnp.float32),
+      _as_dtype(sim_yaw, jnp.float32),
+      _as_dtype(sim_l, jnp.float32),
+      _as_dtype(sim_w, jnp.float32),
+      _as_dtype(sim_v, jnp.bool_),
+      _as_dtype(log_x, jnp.float32),
+      _as_dtype(log_y, jnp.float32),
+      _as_dtype(log_v, jnp.bool_),
+      _as_dtype(is_sdc, jnp.bool_),
+      ts_arr,
+      _as_dtype(rg_x, jnp.float32),
+      _as_dtype(rg_y, jnp.float32),
+      _as_dtype(rg_z, jnp.float32),
+      _as_dtype(rg_dx, jnp.float32),
+      _as_dtype(rg_dy, jnp.float32),
+      _as_dtype(rg_ids, jnp.int32),
+      _as_dtype(rg_types, jnp.int32),
+      _as_dtype(rg_valid, jnp.bool_),
+      _as_dtype(sp_x, jnp.float32),
+      _as_dtype(sp_y, jnp.float32),  # type: ignore[arg-type]
+      _as_dtype(sp_arc, jnp.float32),  # type: ignore[arg-type]
+      _as_dtype(sp_valid, jnp.bool_),  # type: ignore[arg-type]
+      _as_dtype(sp_on_route, jnp.bool_),  # type: ignore[arg-type]
+      kim_dt=np.float32(kim_dt),
+      kim_max_acc=np.float32(kim_max_acc),
+      kim_max_steer=np.float32(kim_max_steer),
+      init_steps=np.int32(init_steps),
+      metric_mask=np.int32(metric_mask),
+      has_sdc_paths=np.int32(1 if has_sp else 0),
+  )
+
+
+def overlap_sdc_algo_cuda(
+    sim_x: jax.Array,
+    sim_y: jax.Array,
+    sim_l: jax.Array,
+    sim_w: jax.Array,
+    sim_yaw: jax.Array,
+    sim_v: jax.Array,
+    is_sdc: jax.Array,
+    timestep: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+  """1-warp-per-scenario exact 4-corner SDC overlap check via CUDA FFI."""
+  is_available()
+  batch_shape = sim_x.shape[:-2]
+  out_specs = (
+      jax.ShapeDtypeStruct(batch_shape, jnp.float32),
+      jax.ShapeDtypeStruct(batch_shape, jnp.bool_),
+  )
+  call = ffi.ffi_call(
+      'waymax_overlap_sdc_algo_cuda',
+      out_specs,
+      has_side_effect=False,
+      vmap_method='broadcast_all',
+  )
+  return call(
+      _as_dtype(sim_x, jnp.float32),
+      _as_dtype(sim_y, jnp.float32),
+      _as_dtype(sim_l, jnp.float32),
+      _as_dtype(sim_w, jnp.float32),
+      _as_dtype(sim_yaw, jnp.float32),
+      _as_dtype(sim_v, jnp.bool_),
+      _as_dtype(is_sdc, jnp.bool_),
+      _as_dtype(jnp.asarray(timestep), jnp.int32),
+  )
+
+
+def state_step_sdc_inplace_cuda(
+    sim_x: jax.Array,
+    sim_y: jax.Array,
+    sim_z: jax.Array,
+    sim_vx: jax.Array,
+    sim_vy: jax.Array,
+    sim_yaw: jax.Array,
+    sim_v: jax.Array,
+    sim_ts: jax.Array,
+    sim_l: jax.Array,
+    sim_w: jax.Array,
+    sim_h: jax.Array,
+    log_x: jax.Array,
+    log_y: jax.Array,
+    log_vx: jax.Array,
+    log_vy: jax.Array,
+    log_yaw: jax.Array,
+    log_v: jax.Array,
+    log_ts: jax.Array,
+    act_data: jax.Array,
+    is_sdc: jax.Array,
+    timestep: jax.Array,
+    *,
+    allow_injection: bool,
+) -> tuple[jax.Array, ...]:
+  """Fused SDC StateDynamics step + in-place scatter via CUDA FFI."""
+  is_available()
+  out_specs = (
+      jax.ShapeDtypeStruct(sim_x.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_y.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_z.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_vx.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_vy.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_yaw.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_v.shape, jnp.bool_),
+      jax.ShapeDtypeStruct(sim_ts.shape, jnp.int32),
+      jax.ShapeDtypeStruct(sim_l.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_w.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_h.shape, jnp.float32),
+  )
+  call = ffi.ffi_call(
+      'waymax_state_step_sdc_inplace_cuda',
+      out_specs,
+      has_side_effect=False,
+      vmap_method='broadcast_all',
+      input_output_aliases={i: i for i in range(11)},
+  )
+  return call(
+      _as_dtype(sim_x, jnp.float32),
+      _as_dtype(sim_y, jnp.float32),
+      _as_dtype(sim_z, jnp.float32),
+      _as_dtype(sim_vx, jnp.float32),
+      _as_dtype(sim_vy, jnp.float32),
+      _as_dtype(sim_yaw, jnp.float32),
+      _as_dtype(sim_v, jnp.bool_),
+      _as_dtype(sim_ts, jnp.int32),
+      _as_dtype(sim_l, jnp.float32),
+      _as_dtype(sim_w, jnp.float32),
+      _as_dtype(sim_h, jnp.float32),
+      _as_dtype(log_x, jnp.float32),
+      _as_dtype(log_y, jnp.float32),
+      _as_dtype(log_vx, jnp.float32),
+      _as_dtype(log_vy, jnp.float32),
+      _as_dtype(log_yaw, jnp.float32),
+      _as_dtype(log_v, jnp.bool_),
+      _as_dtype(log_ts, jnp.int32),
+      _as_dtype(act_data, jnp.float32),
+      _as_dtype(is_sdc, jnp.bool_),
+      _as_dtype(jnp.asarray(timestep), jnp.int32),
+      allow_injection=np.int32(1 if allow_injection else 0),
+  )
+
+
+def eval_rollout_metrics_sdc_algo_cuda(
+    sim_x: jax.Array,
+    sim_y: jax.Array,
+    sim_z: jax.Array,
+    sim_vx: jax.Array,
+    sim_vy: jax.Array,
+    sim_yaw: jax.Array,
+    sim_l: jax.Array,
+    sim_w: jax.Array,
+    sim_v: jax.Array,
+    log_x: jax.Array,
+    log_y: jax.Array,
+    log_v: jax.Array,
+    is_sdc: jax.Array,
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_z: jax.Array,
+    rg_dx: jax.Array,
+    rg_dy: jax.Array,
+    rg_ids: jax.Array,
+    rg_types: jax.Array,
+    rg_valid: jax.Array,
+    sp_x: jax.Array | None,
+    sp_y: jax.Array | None,
+    sp_arc: jax.Array | None,
+    sp_valid: jax.Array | None,
+    sp_on_route: jax.Array | None,
+    *,
+    start_step: int,
+    rollout_steps: int,
+    init_steps: int,
+    metric_mask: int,
+    kim_dt: float = 0.1,
+    kim_max_acc: float = 10.4,
+    kim_max_steer: float = 0.3,
+) -> tuple[jax.Array, ...]:
+  """Model-agnostic whole-episode fused SDC metrics over ``sim_trajectory``."""
+  is_available()
+  batch_shape = sim_x.shape[:-2]
+  step_shape = (*batch_shape, rollout_steps)
+  out_specs = tuple(
+      jax.ShapeDtypeStruct(step_shape, jnp.float32 if (i % 2 == 0) else jnp.bool_)
+      for i in range(14)
+  )
+  has_sp = sp_x is not None
+  if not has_sp:
+    sp_x = jnp.zeros((*batch_shape, 1, 1), dtype=jnp.float32)
+    sp_y = sp_x
+    sp_arc = sp_x
+    sp_valid = jnp.zeros((*batch_shape, 1, 1), dtype=jnp.bool_)
+    sp_on_route = jnp.zeros((*batch_shape, 1, 1), dtype=jnp.bool_)
+  call = ffi.ffi_call(
+      'waymax_eval_rollout_metrics_sdc_algo_cuda',
+      out_specs,
+      has_side_effect=False,
+      vmap_method='broadcast_all',
+  )
+  raw = call(
+      _as_dtype(sim_x, jnp.float32),
+      _as_dtype(sim_y, jnp.float32),
+      _as_dtype(sim_z, jnp.float32),
+      _as_dtype(sim_vx, jnp.float32),
+      _as_dtype(sim_vy, jnp.float32),
+      _as_dtype(sim_yaw, jnp.float32),
+      _as_dtype(sim_l, jnp.float32),
+      _as_dtype(sim_w, jnp.float32),
+      _as_dtype(sim_v, jnp.bool_),
+      _as_dtype(log_x, jnp.float32),
+      _as_dtype(log_y, jnp.float32),
+      _as_dtype(log_v, jnp.bool_),
+      _as_dtype(is_sdc, jnp.bool_),
+      _as_dtype(rg_x, jnp.float32),
+      _as_dtype(rg_y, jnp.float32),
+      _as_dtype(rg_z, jnp.float32),
+      _as_dtype(rg_dx, jnp.float32),
+      _as_dtype(rg_dy, jnp.float32),
+      _as_dtype(rg_ids, jnp.int32),
+      _as_dtype(rg_types, jnp.int32),
+      _as_dtype(rg_valid, jnp.bool_),
+      _as_dtype(sp_x, jnp.float32),
+      _as_dtype(sp_y, jnp.float32),  # type: ignore[arg-type]
+      _as_dtype(sp_arc, jnp.float32),  # type: ignore[arg-type]
+      _as_dtype(sp_valid, jnp.bool_),  # type: ignore[arg-type]
+      _as_dtype(sp_on_route, jnp.bool_),  # type: ignore[arg-type]
+      start_step=np.int32(start_step),
+      rollout_steps=np.int32(rollout_steps),
+      init_steps=np.int32(init_steps),
+      kim_dt=np.float32(kim_dt),
+      kim_max_acc=np.float32(kim_max_acc),
+      kim_max_steer=np.float32(kim_max_steer),
+      metric_mask=np.int32(metric_mask),
+      has_sdc_paths=np.int32(1 if has_sp else 0),
+  )
+  return tuple(jnp.moveaxis(o, -1, 0) for o in raw)
+
+
+def rg_topk_cuda(
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_z: jax.Array,
+    rg_dx: jax.Array,
+    rg_dy: jax.Array,
+    rg_dz: jax.Array,
+    rg_types: jax.Array,
+    rg_ids: jax.Array,
+    rg_valid: jax.Array,
+    ref_xy: jax.Array,
+    *,
+    topk: int,
+) -> tuple[jax.Array, ...]:
+  """Exact stable top-k closest roadgraph selection + 9-field gather via NVIDIA CUB."""
+  is_available()
+  out_shape = (*rg_x.shape[:-1], int(topk))
+  out_specs = (
+      jax.ShapeDtypeStruct(out_shape, jnp.float32),
+      jax.ShapeDtypeStruct(out_shape, jnp.float32),
+      jax.ShapeDtypeStruct(out_shape, jnp.float32),
+      jax.ShapeDtypeStruct(out_shape, jnp.float32),
+      jax.ShapeDtypeStruct(out_shape, jnp.float32),
+      jax.ShapeDtypeStruct(out_shape, jnp.float32),
+      jax.ShapeDtypeStruct(out_shape, jnp.int32),
+      jax.ShapeDtypeStruct(out_shape, jnp.int32),
+      jax.ShapeDtypeStruct(out_shape, jnp.bool_),
+  )
+  call = ffi.ffi_call(
+      'waymax_rg_topk_cuda',
+      out_specs,
+      has_side_effect=False,
+      vmap_method='broadcast_all',
+  )
+  return call(
+      _as_dtype(rg_x, jnp.float32),
+      _as_dtype(rg_y, jnp.float32),
+      _as_dtype(rg_z, jnp.float32),
+      _as_dtype(rg_dx, jnp.float32),
+      _as_dtype(rg_dy, jnp.float32),
+      _as_dtype(rg_dz, jnp.float32),
+      _as_dtype(rg_types, jnp.int32),
+      _as_dtype(rg_ids, jnp.int32),
+      _as_dtype(rg_valid, jnp.bool_),
+      _as_dtype(ref_xy, jnp.float32),
+      topk=np.int32(topk),
+  )
+
+
+def reset_sim_traj_prefill_nonsdc_cuda(
+    log_x: jax.Array,
+    log_y: jax.Array,
+    log_z: jax.Array,
+    log_vx: jax.Array,
+    log_vy: jax.Array,
+    log_yaw: jax.Array,
+    log_v: jax.Array,
+    log_ts: jax.Array,
+    log_l: jax.Array,
+    log_w: jax.Array,
+    log_h: jax.Array,
+    is_sdc: jax.Array,
+    *,
+    init_steps: int,
+    allow_injection: bool,
+) -> tuple[jax.Array, ...]:
+  """1-pass coalesced reset prefilling deterministic non-SDC trajectories + sdc_idx."""
+  is_available()
+  batch_shape = log_x.shape[:-2]
+  out_specs = (
+      jax.ShapeDtypeStruct(log_x.shape, jnp.float32),
+      jax.ShapeDtypeStruct(log_y.shape, jnp.float32),
+      jax.ShapeDtypeStruct(log_z.shape, jnp.float32),
+      jax.ShapeDtypeStruct(log_vx.shape, jnp.float32),
+      jax.ShapeDtypeStruct(log_vy.shape, jnp.float32),
+      jax.ShapeDtypeStruct(log_yaw.shape, jnp.float32),
+      jax.ShapeDtypeStruct(log_v.shape, jnp.bool_),
+      jax.ShapeDtypeStruct(log_ts.shape, jnp.int32),
+      jax.ShapeDtypeStruct(log_l.shape, jnp.float32),
+      jax.ShapeDtypeStruct(log_w.shape, jnp.float32),
+      jax.ShapeDtypeStruct(log_h.shape, jnp.float32),
+      jax.ShapeDtypeStruct(batch_shape, jnp.int32),
+  )
+  call = ffi.ffi_call(
+      'waymax_reset_sim_traj_prefill_nonsdc_cuda',
+      out_specs,
+      has_side_effect=False,
+      vmap_method='broadcast_all',
+  )
+  return call(
+      _as_dtype(log_x, jnp.float32),
+      _as_dtype(log_y, jnp.float32),
+      _as_dtype(log_z, jnp.float32),
+      _as_dtype(log_vx, jnp.float32),
+      _as_dtype(log_vy, jnp.float32),
+      _as_dtype(log_yaw, jnp.float32),
+      _as_dtype(log_v, jnp.bool_),
+      _as_dtype(log_ts, jnp.int32),
+      _as_dtype(log_l, jnp.float32),
+      _as_dtype(log_w, jnp.float32),
+      _as_dtype(log_h, jnp.float32),
+      _as_dtype(is_sdc, jnp.bool_),
+      init_steps=np.int32(init_steps),
+      allow_injection=np.int32(1 if allow_injection else 0),
+  )

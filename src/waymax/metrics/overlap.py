@@ -52,6 +52,33 @@ class OverlapMetric(abstract_metric.AbstractMetric):
   ) -> abstract_metric.MetricResult:
     """Fast 1-vs-N SDC-only overlap check (128x less work, bit-exact)."""
     sim_t = simulator_state.sim_trajectory
+    is_sdc = simulator_state.object_metadata.is_sdc
+    if (
+        not _mode.is_math_exact()
+        and sim_t.num_objects > 0
+        and sim_t.num_timesteps > 0
+        and simulator_state.timestep.shape in ((), simulator_state.shape)
+        and is_sdc.dtype == jnp.bool_
+        and sim_t.valid.dtype == jnp.bool_
+        and all(
+            a.dtype == jnp.float32
+            for a in (sim_t.x, sim_t.y, sim_t.length, sim_t.width, sim_t.yaw)
+        )
+        and _ck.can_use_cuda_ffi(
+            sim_t.x, sim_t.y, sim_t.length, sim_t.width, sim_t.yaw
+        )
+    ):
+      val, msk = _ck.overlap_sdc_algo_cuda(
+          sim_t.x,
+          sim_t.y,
+          sim_t.length,
+          sim_t.width,
+          sim_t.yaw,
+          sim_t.valid,
+          is_sdc,
+          simulator_state.timestep,
+      )
+      return abstract_metric.MetricResult.create_and_validate(val, msk)
     cur_x, cur_y, cur_l, cur_w, cur_yaw, cur_v = datatypes.dynamic_slice(
         (sim_t.x, sim_t.y, sim_t.length, sim_t.width, sim_t.yaw, sim_t.valid),
         simulator_state.timestep,
@@ -64,7 +91,6 @@ class OverlapMetric(abstract_metric.AbstractMetric):
     width = cur_w[..., 0]
     yaw = cur_yaw[..., 0]
     valid = cur_v[..., 0]
-    is_sdc = simulator_state.object_metadata.is_sdc
     sdc_x, sdc_y, sdc_l, sdc_w, sdc_yaw, sdc_valid = datatypes.select_by_onehot(
         (x, y, length, width, yaw, valid), is_sdc, keepdims=False
     )

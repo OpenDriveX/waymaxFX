@@ -14,11 +14,13 @@
 
 """Utilities for fast jittable rollout of environments in Waymax."""
 
+from collections.abc import Callable, Sequence
 
 import jax
 from jax import numpy as jnp
 
 from waymax import _cuda_kernels as _ck
+from waymax import config as _config
 from waymax import datatypes, dynamics
 from waymax import metrics as _metrics
 from waymax import mode as _mode
@@ -27,6 +29,7 @@ from waymax.datatypes import dataclass as _wm_dc
 from waymax.env import abstract_environment
 from waymax.env import planning_agent_environment as _pae
 from waymax.env import typedefs as types
+from waymax.metrics import metric_factory as _metric_factory
 from waymax.utils import checks as _wm_checks
 
 
@@ -467,6 +470,366 @@ def evaluate_expert_rollout(
   is_sdc = s_end.object_metadata.is_sdc
   return ExpertEvalOutput(
       metrics=metric_hist,
+      final_sdc_x=datatypes.select_by_onehot(cur.x, is_sdc, keepdims=False)[..., 0],
+      final_sdc_y=datatypes.select_by_onehot(cur.y, is_sdc, keepdims=False)[..., 0],
+      final_sdc_z=datatypes.select_by_onehot(cur.z, is_sdc, keepdims=False)[..., 0],
+      final_sdc_vel_x=datatypes.select_by_onehot(
+          cur.vel_x, is_sdc, keepdims=False
+      )[..., 0],
+      final_sdc_vel_y=datatypes.select_by_onehot(
+          cur.vel_y, is_sdc, keepdims=False
+      )[..., 0],
+      final_sdc_yaw=datatypes.select_by_onehot(
+          cur.yaw, is_sdc, keepdims=False
+      )[..., 0],
+      final_sdc_valid=datatypes.select_by_onehot(
+          cur.valid, is_sdc, keepdims=False
+      )[..., 0],
+  )
+
+
+@_wm_dc.pytree_dataclass(frozen=True)
+class RolloutEvalOutput:
+  """Per-step metric results, final state, and final SDC pose from rollout eval."""
+
+  metrics: types.Metrics
+  final_state: types.GenericState
+  final_sdc_x: jax.Array
+  final_sdc_y: jax.Array
+  final_sdc_z: jax.Array
+  final_sdc_vel_x: jax.Array
+  final_sdc_vel_y: jax.Array
+  final_sdc_yaw: jax.Array
+  final_sdc_valid: jax.Array
+
+
+_STD_METRIC_ORDER = (
+    'offroad',
+    'overlap',
+    'log_divergence',
+    'kinematic_infeasibility',
+    'sdc_wrongway',
+    'sdc_progression',
+    'sdc_off_route',
+)
+
+
+@jax.named_scope('evaluate_rollout_metrics')
+def evaluate_rollout_metrics(
+    state: datatypes.SimulatorState,
+    env: abstract_environment.AbstractEnvironment | None = None,
+    *,
+    rollout_num_steps: int | None = None,
+    start_step: int | None = None,
+    metrics_to_run: Sequence[str] | None = None,
+    init_steps: int | None = None,
+) -> types.Metrics:
+  """Evaluates per-step metrics across a completed ``sim_trajectory`` in 1 shot.
+
+  Model-agnostic whole-episode evaluator: works identically for trajectories
+  produced by ANY custom model (PyTorch, JAX, ONNX, rule-based), any dynamics
+  model (``InvertibleBicycleModel``, ``StateDynamics``, ``DeltaLocal``, custom),
+  and with or without reactive sim agents (e.g., IDM).
+
+  When eligible (CUDA GPU, ``algo_exact``, float32, non-AD, standard SDC
+  metrics), fuses all timesteps into a single GPU kernel pass that reads the
+  30,000-point roadgraph ONCE per scenario instead of ``rollout_num_steps``
+  times, cutting GPU memory bandwidth by ~80x while preserving 0-ULP parity
+  with per-step ``env.metrics(state)``. Transparently falls back to exact
+  ``jax.lax.scan`` on CPU, ``math_exact``, float64, autodiff, ``BaseEnvironment``,
+  or custom metrics.
+
+  Args:
+    state: ``SimulatorState`` whose ``sim_trajectory`` has been populated up to
+      ``start_step + rollout_num_steps - 1``.
+    env: Optional Waymax environment providing default ``config`` (``init_steps``,
+      ``metrics.metrics_to_run``, ``precision_mode``) and fallback ``metrics()``.
+    rollout_num_steps: Number of timesteps to evaluate. Defaults to
+      ``num_timesteps - start_step``.
+    start_step: First timestep index to evaluate. Defaults to ``init_steps``
+      (matching post-step metrics in ``evaluate_expert_rollout``).
+    metrics_to_run: Optional explicit metric names; defaults to
+      ``env.config.metrics.metrics_to_run`` when ``env`` is provided, else
+      ``MetricsConfig().metrics_to_run``.
+    init_steps: Warmup step count used to mask ``kinematic_infeasibility`` at
+      ``t <= init_steps - 1``. Defaults to ``env.config.init_steps`` or ``1``.
+
+  Returns:
+    Mapping ``metric_name -> MetricResult`` where each field has shape
+    ``(rollout_num_steps, *state.shape)`` (or ``(rollout_num_steps, *state.shape,
+    num_objects)`` for ``BaseEnvironment``).
+  """
+  eff_init_steps = (
+      int(init_steps)
+      if init_steps is not None
+      else int(getattr(getattr(env, 'config', None), 'init_steps', 1))
+  )
+  eff_start = int(start_step) if start_step is not None else eff_init_steps
+  num_t = int(state.sim_trajectory.num_timesteps)
+  eff_steps = (
+      int(rollout_num_steps)
+      if rollout_num_steps is not None
+      else max(1, num_t - eff_start)
+  )
+  if eff_steps < 1:
+    raise ValueError(f'rollout_num_steps must be >= 1, got {eff_steps}')
+
+  if metrics_to_run is not None:
+    req_metrics = tuple(metrics_to_run)
+  elif env is not None and hasattr(env, 'config'):
+    req_metrics = tuple(env.config.metrics.metrics_to_run)
+  else:
+    req_metrics = tuple(_config.MetricsConfig().metrics_to_run)
+
+  prec = (
+      env.config.precision_mode
+      if (env is not None and hasattr(env, 'config'))
+      else None
+  )
+  ctx = (
+      _mode.precision_mode(prec)
+      if prec is not None
+      else _mode.precision_mode(_mode.get_precision_mode())
+  )
+  with ctx:
+    env_is_pae_default = env is None or (
+        type(env) is _pae.PlanningAgentEnvironment
+        and type(env).metrics is _pae.PlanningAgentEnvironment.metrics
+        and 'metrics' not in env.__dict__
+    )
+    if env_is_pae_default and eff_start >= 0:
+      eligible, mask, custom_names, kim_dt, kim_max_acc, kim_max_steer = (
+          _pae._check_fused_sdc_cuda_eligibility(
+              req_metrics, state, require_all7=False
+          )
+      )
+      if eligible:
+        sim_t = state.sim_trajectory
+        log_t = state.log_trajectory
+        rg = state.roadgraph_points
+        sp = state.sdc_paths if (mask & _ck._ROUTE_METRIC_MASK) else None
+
+        # Chunk in blocks of <= 128 timesteps (kernel shared-mem capacity).
+        chunks: list[tuple[jax.Array, ...]] = []
+        off = 0
+        while off < eff_steps:
+          c_len = min(128, eff_steps - off)
+          chunks.append(
+              _ck.eval_rollout_metrics_sdc_algo_cuda(
+                  sim_t.x,
+                  sim_t.y,
+                  sim_t.z,
+                  sim_t.vel_x,
+                  sim_t.vel_y,
+                  sim_t.yaw,
+                  sim_t.length,
+                  sim_t.width,
+                  sim_t.valid,
+                  log_t.x,
+                  log_t.y,
+                  log_t.valid,
+                  state.object_metadata.is_sdc,
+                  rg.x,
+                  rg.y,
+                  rg.z,
+                  rg.dir_x,
+                  rg.dir_y,
+                  rg.ids,
+                  rg.types,
+                  rg.valid,
+                  sp.x if sp is not None else None,
+                  sp.y if sp is not None else None,
+                  sp.arc_length if sp is not None else None,
+                  sp.valid if sp is not None else None,
+                  sp.on_route if sp is not None else None,
+                  start_step=eff_start + off,
+                  rollout_steps=c_len,
+                  init_steps=eff_init_steps,
+                  metric_mask=mask,
+                  kim_dt=kim_dt,
+                  kim_max_acc=kim_max_acc,
+                  kim_max_steer=kim_max_steer,
+              )
+          )
+          off += c_len
+
+        if len(chunks) == 1:
+          out14 = chunks[0]
+        else:
+          out14 = tuple(
+              jnp.concatenate([c[i] for c in chunks], axis=0)
+              for i in range(14)
+          )
+
+        out_map: dict[str, _metrics.MetricResult] = {}
+        for idx_m, name in enumerate(_STD_METRIC_ORDER):
+          if mask & (1 << idx_m):
+            out_map[name] = _metrics.MetricResult.create_and_validate(
+                out14[2 * idx_m], out14[2 * idx_m + 1]
+            )
+
+        if custom_names:
+          custom_cfg = _config.MetricsConfig(metrics_to_run=custom_names)
+
+          def _custom_step(_, t_scalar):
+            ts = (
+                t_scalar
+                if state.timestep.ndim == 0
+                else jnp.broadcast_to(t_scalar, state.timestep.shape)
+            )
+            st_t = state.replace(timestep=ts)
+            # Match PlanningAgentEnvironment.metrics: custom metrics are not
+            # one-hot reduced (only the 4 standard multi-agent metrics are).
+            return None, _metric_factory.run_metrics(st_t, custom_cfg)
+
+          _, custom_hist = jax.lax.scan(
+              _custom_step,
+              None,
+              jnp.arange(eff_start, eff_start + eff_steps, dtype=jnp.int32),
+          )
+          out_map.update(custom_hist)
+
+        return {name: out_map[name] for name in req_metrics}
+
+    # Exact pure-JAX / general fallback (CPU, math_exact, float64, AD,
+    # BaseEnvironment, custom env.metrics, or M_paths > 128).
+    use_env_metrics = env is not None and (
+        metrics_to_run is None
+        or (
+            hasattr(env, 'config')
+            and tuple(req_metrics) == tuple(env.config.metrics.metrics_to_run)
+        )
+    )
+    use_pae_subset = (
+        not use_env_metrics
+        and isinstance(env, _pae.PlanningAgentEnvironment)
+        and type(env).metrics is _pae.PlanningAgentEnvironment.metrics
+        and 'metrics' not in env.__dict__
+    )
+    select_sdc = env is None or isinstance(env, _pae.PlanningAgentEnvironment)
+    m_cfg = _config.MetricsConfig(metrics_to_run=req_metrics)
+    is_sdc = state.object_metadata.is_sdc
+
+    def _fallback_step(_, t_scalar):
+      ts = (
+          t_scalar
+          if state.timestep.ndim == 0
+          else jnp.broadcast_to(t_scalar, state.timestep.shape)
+      )
+      st_t = state.replace(timestep=ts)
+      if use_env_metrics:
+        assert env is not None
+        return None, env.metrics(st_t)
+      if use_pae_subset:
+        assert isinstance(env, _pae.PlanningAgentEnvironment)
+        return None, env._compute_metrics_impl(st_t, metrics_to_run=req_metrics)
+      raw = _metric_factory.run_metrics(st_t, m_cfg)
+      if not select_sdc:
+        return None, raw
+      sel: dict[str, _metrics.MetricResult] = {}
+      for name, mres in raw.items():
+        if name == 'kinematic_infeasibility':
+          if mres.shape == (*state.shape, state.num_objects):
+            mres = datatypes.select_by_onehot(mres, is_sdc, keepdims=False)
+          after_init = ts > (eff_init_steps - 1)
+          mres = _metrics.MetricResult.create_and_validate(
+              jnp.where(after_init, mres.value, 0.0),
+              jnp.where(after_init, mres.valid, False),
+          )
+        elif (
+            name in ('log_divergence', 'overlap', 'offroad')
+            and mres.shape == (*state.shape, state.num_objects)
+        ):
+          mres = datatypes.select_by_onehot(mres, is_sdc, keepdims=False)
+        sel[name] = mres
+      return None, sel
+
+    _, hist = jax.lax.scan(
+        _fallback_step,
+        None,
+        jnp.arange(eff_start, eff_start + eff_steps, dtype=jnp.int32),
+    )
+    return hist
+
+
+@jax.named_scope('evaluate_policy_rollout')
+def evaluate_policy_rollout(
+    scenario: datatypes.SimulatorState,
+    actor: actor_core.WaymaxActorCore | Callable[..., datatypes.Action],
+    env: abstract_environment.AbstractEnvironment,
+    *,
+    rng: jax.Array | None = None,
+    rollout_num_steps: int | None = None,
+    actor_params: actor_core.Params | None = None,
+) -> RolloutEvalOutput:
+  """Fast model-agnostic rollout + whole-episode metric evaluation for any policy.
+
+  Runs a lightweight ``jax.lax.scan`` stepping ``env.step`` without stacking
+  intermediate ``SimulatorState`` objects or re-reading the roadgraph per step,
+  then computes all requested metrics across the entire episode in a single
+  fused pass via :func:`evaluate_rollout_metrics`.
+
+  Accepts either a :class:`~waymax.agents.actor_core.WaymaxActorCore` or any
+  callable ``policy(state) -> Action``. If ``env`` is a
+  :class:`~waymax.env.PlanningAgentEnvironment` and the actor produces an
+  all-object ``Action`` of shape ``(*state.shape, num_objects)``, the SDC slice
+  is automatically selected.
+  """
+  init_steps = int(getattr(getattr(env, 'config', None), 'init_steps', 1))
+  if rollout_num_steps is None:
+    rollout_num_steps = max(
+        1, int(scenario.log_trajectory.num_timesteps) - init_steps
+    )
+  rollout_num_steps = int(rollout_num_steps)
+  if rng is None:
+    rng = jax.random.PRNGKey(0)
+
+  s0 = env.reset(scenario)
+  is_pae = isinstance(env, _pae.PlanningAgentEnvironment)
+  is_actor_core = hasattr(actor, 'select_action') and hasattr(actor, 'init')
+
+  if is_actor_core:
+    init_rng, scan_rng = jax.random.split(rng, 2)
+    a0_state = actor.init(init_rng, s0)
+
+    def _scan_actor(carry, _):
+      s, a_state, key = carry
+      act_key, next_key = jax.random.split(key, 2)
+      out = actor.select_action(actor_params, s, a_state, act_key)
+      act = out.action
+      if is_pae and act.shape == (*s.shape, s.num_objects):
+        act = datatypes.select_by_onehot(
+            act, s.object_metadata.is_sdc, keepdims=False
+        )
+      s_next = env.step(s, act)
+      return (s_next, out.actor_state, next_key), None
+
+    (s_end, _, _), _ = jax.lax.scan(
+        _scan_actor, (s0, a0_state, scan_rng), None, length=rollout_num_steps
+    )
+  else:
+    def _scan_fn(s, _):
+      act = actor(s)  # type: ignore[operator]
+      if is_pae and act.shape == (*s.shape, s.num_objects):
+        act = datatypes.select_by_onehot(
+            act, s.object_metadata.is_sdc, keepdims=False
+        )
+      return env.step(s, act), None
+
+    s_end, _ = jax.lax.scan(_scan_fn, s0, None, length=rollout_num_steps)
+
+  metric_hist = evaluate_rollout_metrics(
+      s_end,
+      env,
+      rollout_num_steps=rollout_num_steps,
+      start_step=init_steps,
+      init_steps=init_steps,
+  )
+  cur = s_end.current_sim_trajectory
+  is_sdc = s_end.object_metadata.is_sdc
+  return RolloutEvalOutput(
+      metrics=metric_hist,
+      final_state=s_end,
       final_sdc_x=datatypes.select_by_onehot(cur.x, is_sdc, keepdims=False)[..., 0],
       final_sdc_y=datatypes.select_by_onehot(cur.y, is_sdc, keepdims=False)[..., 0],
       final_sdc_z=datatypes.select_by_onehot(cur.z, is_sdc, keepdims=False)[..., 0],

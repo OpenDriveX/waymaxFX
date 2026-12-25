@@ -68,11 +68,11 @@ _MAX_T = 91
 _PI_F32 = np.float32(np.pi)
 _TWO_PI_F32 = np.float32(2.0 * np.pi)
 
-# Slab allocation bucket alignment (keeps distinct XLA FFI unpack shapes to ~1-2
+# Slab allocation bucket alignment (keeps distinct XLA FFI unpack shapes to ~2-3
 # across an entire 44k-scenario validation split while minimizing DMA waste).
-_F32_BUCKET_ELEMS = 16 * 1024 * 1024  # 64 MiB f32 buckets for large batches
-_I32_BUCKET_ELEMS = 2 * 1024 * 1024   # 8 MiB i32 buckets
-_U8_BUCKET_ELEMS = 8 * 1024 * 1024    # 8 MiB u8 buckets
+_F32_BUCKET_ELEMS = 4 * 1024 * 1024   # 16 MiB f32 buckets
+_I32_BUCKET_ELEMS = 1 * 1024 * 1024   # 4 MiB i32 buckets
+_U8_BUCKET_ELEMS = 4 * 1024 * 1024    # 4 MiB u8 buckets
 
 
 def resolve_scenario_paths(
@@ -1011,10 +1011,11 @@ def _resolve_scenario_workers(
     return max(1, min(64, int(num_workers)))
   cores = max(1, int(hw.effective_cores))
   if is_gpu and HAS_C_SCENARIO_DECODER:
-    # Single-phase lock-free C99 pread pthread pool scales cleanly to ~48
-    # threads using ~10 MiB per worker; respect affinity, cgroup cores, and RAM.
+    # Single-phase lock-free C99 pread pthread pool saturates PCIe + NVMe by
+    # ~32 threads (~10 MiB/worker); leave headroom on shared multi-core hosts.
     ram_cap = max(2, int(hw.available_ram_gib // 2))
-    return max(1, min(48, cores, ram_cap))
+    core_cap = max(1, int(cores * 0.75)) if cores >= 16 else cores
+    return max(1, min(32, core_cap, ram_cap))
   return max(1, min(16, cores))
 
 
@@ -1062,6 +1063,8 @@ def _iter_compact_gpu_batches(
 
   q_decoded: queue.Queue[Any] = queue.Queue(maxsize=max(1, n_slots - 1))
   q_gpu: queue.Queue[Any] = queue.Queue(maxsize=1)
+  q_empty_exc = queue.Empty
+  q_full_exc = queue.Full
   stop_ev = threading.Event()
   sentinel = object()
   errors: list[BaseException] = []
@@ -1071,7 +1074,7 @@ def _iter_compact_gpu_batches(
       try:
         q.put(val, timeout=0.05)
         return True
-      except queue.Full:
+      except q_full_exc:
         continue
     return False
 
@@ -1079,7 +1082,7 @@ def _iter_compact_gpu_batches(
     while not stop_ev.is_set():
       try:
         return q.get(timeout=0.05)
-      except queue.Empty:
+      except q_empty_exc:
         continue
     return sentinel
 
@@ -1147,17 +1150,12 @@ def _iter_compact_gpu_batches(
         bf = min(sf.shape[0], _round_up_bucket(uf, f32_step))
         bi = min(si.shape[0], _round_up_bucket(ui, i32_step))
         bu = min(su.shape[0], _round_up_bucket(uu, u8_step))
-        # Async DMA from pinned slabs -> GPU; synchronize the 3 compact device
-        # arrays before recycling the pinned host slab back to _decode_worker.
+        # Async DMA from pinned slabs -> GPU, then immediately enqueue GPU
+        # unpack so unpack overlaps with host sync; synchronize only the 3
+        # compact device buffers before recycling the pinned host slab.
         df = jax.device_put(sf[:bf], device)
         di = jax.device_put(si[:bi], device)
         du = jax.device_put(su[:bu], device)
-        df.block_until_ready()
-        di.block_until_ready()
-        du.block_until_ready()
-        if not _put_or_stop(slot_pool, slabs):
-          break
-
         if pad_last_batch or vc == flat_b:
           state = unpack_fn(df, di, du)
         else:
@@ -1166,6 +1164,12 @@ def _iter_compact_gpu_batches(
               tail_shape, max_obj, max_rg, max_tl, include_sdc_paths, eff_np, eff_pp
           )
           state = tail_unpack(df, di, du)
+        df.block_until_ready()
+        di.block_until_ready()
+        du.block_until_ready()
+        del df, di, du
+        if not _put_or_stop(slot_pool, slabs):
+          break
         if not _put_or_stop(q_gpu, (state, vc, sids)):
           break
     except BaseException as exc:  # noqa: BLE001
@@ -1193,7 +1197,7 @@ def _iter_compact_gpu_batches(
       while True:
         try:
           q.get_nowait()
-        except queue.Empty:
+        except q_empty_exc:
           break
     t_dec.join(timeout=5.0)
     t_h2d.join(timeout=5.0)

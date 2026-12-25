@@ -23,11 +23,15 @@ from waymax.env.planning_agent_environment import (
 )
 from waymax.env.rollout import (
     ExpertEvalOutput,
+    RolloutEvalOutput,
     RolloutOutput,
     evaluate_expert_rollout,
+    evaluate_policy_rollout,
+    evaluate_rollout_metrics,
     rollout,
     rollout_log_by_expert_sdc,
 )
+from waymax.env.session import ClosedLoopSession
 from waymax.env.typedefs import Metrics, Observation, ObservationFn, PyTree, RewardFn
 from waymax.env.wrappers.brax_wrapper import BraxWrapper
 from waymax.env.wrappers.dm_env_wrapper import DMEnvWrapper
@@ -36,6 +40,7 @@ __all__ = [
     'AbstractEnvironment',
     'BaseEnvironment',
     'BraxWrapper',
+    'ClosedLoopSession',
     'DMEnvWrapper',
     'EpisodeAlreadyFinishedError',
     'ExpertEvalOutput',
@@ -47,9 +52,12 @@ __all__ = [
     'PlanningAgentSimulatorState',
     'PyTree',
     'RewardFn',
+    'RolloutEvalOutput',
     'RolloutOutput',
     'SimulationNotInitializedError',
     'evaluate_expert_rollout',
+    'evaluate_policy_rollout',
+    'evaluate_rollout_metrics',
     'rollout',
     'rollout_log_by_expert_sdc',
 ]

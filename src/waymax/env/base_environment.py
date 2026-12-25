@@ -22,6 +22,7 @@ import jax
 from dm_env import specs
 from jax import numpy as jnp
 
+from waymax import _cuda_kernels as _ck
 from waymax import config as _config
 from waymax import datatypes, metrics, rewards
 from waymax import dynamics as _dynamics
@@ -85,6 +86,68 @@ class BaseEnvironment(abstract_environment.AbstractEnvironment):
     _wm_checks.assert_equal(
         self.config.max_num_objects, state.log_trajectory.num_objects
     )
+
+    log_t = state.log_trajectory
+    use_fused_reset = (
+        0 <= self.config.init_steps <= log_t.num_timesteps
+        and log_t.num_timesteps > 0
+        and log_t.x.dtype == jnp.float32
+        and log_t.y.dtype == jnp.float32
+        and log_t.z.dtype == jnp.float32
+        and log_t.vel_x.dtype == jnp.float32
+        and log_t.vel_y.dtype == jnp.float32
+        and log_t.yaw.dtype == jnp.float32
+        and log_t.length.dtype == jnp.float32
+        and log_t.width.dtype == jnp.float32
+        and log_t.height.dtype == jnp.float32
+        and log_t.timestamp_micros.dtype == jnp.int32
+        and _ck.can_use_cuda_ffi(
+            log_t.x,
+            log_t.y,
+            log_t.z,
+            log_t.vel_x,
+            log_t.vel_y,
+            log_t.yaw,
+            log_t.valid,
+            log_t.timestamp_micros,
+            log_t.length,
+            log_t.width,
+            log_t.height,
+        )
+    )
+    if use_fused_reset:
+      s11 = _ck.reset_sim_traj_cuda(
+          log_t.x,
+          log_t.y,
+          log_t.z,
+          log_t.vel_x,
+          log_t.vel_y,
+          log_t.yaw,
+          log_t.valid,
+          log_t.timestamp_micros,
+          log_t.length,
+          log_t.width,
+          log_t.height,
+          init_steps=self.config.init_steps,
+          zero_fill=False,
+      )
+      sim_traj_init = datatypes.Trajectory(
+          x=s11[0],
+          y=s11[1],
+          z=s11[2],
+          vel_x=s11[3],
+          vel_y=s11[4],
+          yaw=s11[5],
+          valid=s11[6],
+          timestamp_micros=s11[7],
+          length=s11[8],
+          width=s11[9],
+          height=s11[10],
+      )
+      return state.replace(
+          timestep=jnp.array(self.config.init_steps - 1, dtype=jnp.int32),
+          sim_trajectory=sim_traj_init,
+      )
 
     # Fills with invalid values (i.e. -1.) and False.
     sim_traj_uninitialized = datatypes.fill_invalid_trajectory(

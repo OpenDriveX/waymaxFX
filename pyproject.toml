@@ -42,6 +42,7 @@ dependencies = [
 
 [project.optional-dependencies]
 cuda13 = ["jax[cuda13]>=0.12.1", "nvidia-cuda-runtime<13.3"]
+trackio = ["trackio>=0.47.1"]
 dev = ["pytest>=8.0", "ruff>=0.8"]
 
 [project.urls]

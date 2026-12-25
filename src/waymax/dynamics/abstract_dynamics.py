@@ -179,9 +179,11 @@ def apply_trajectory_update_to_state(
   # Fast single-kernel in-place scatter on CUDA GPU when use_fallback=False
   # (0-ULP bit-identical for all dynamics models; eliminates 11 full-trajectory
   # dynamic_update_slice kernels and preserves in-place buffer donation).
+  ts_shape = jnp.shape(timestep)
   if (
       not use_fallback
       and sim_trajectory.x.ndim >= 2
+      and ts_shape in ((), sim_trajectory.x.shape[:-2])
       and sim_trajectory.timestamp_micros.dtype == jnp.int32
       and reference_trajectory.timestamp_micros.dtype == jnp.int32
   ):

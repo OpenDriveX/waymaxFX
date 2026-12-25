@@ -18,6 +18,7 @@ import enum
 import jax
 from jax import numpy as jnp
 
+from waymax import _cuda_kernels as _ck
 from waymax.datatypes import array, operations
 from waymax.datatypes import dataclass as _wm_dc
 from waymax.utils import checks as _wm_checks
@@ -239,6 +240,53 @@ def filter_topk_roadgraph_points(
   if topk > roadgraph.num_points:
     raise NotImplementedError('Not enough points in roadgraph.')
   elif topk < roadgraph.num_points:
+    if (
+        1 <= topk <= 2048
+        and roadgraph.num_points > 0
+        and roadgraph.x.dtype == jnp.float32
+        and roadgraph.y.dtype == jnp.float32
+        and roadgraph.z.dtype == jnp.float32
+        and roadgraph.dir_x.dtype == jnp.float32
+        and roadgraph.dir_y.dtype == jnp.float32
+        and roadgraph.dir_z.dtype == jnp.float32
+        and roadgraph.types.dtype == jnp.int32
+        and roadgraph.ids.dtype == jnp.int32
+        and roadgraph.valid.dtype == jnp.bool_
+        and reference_points.dtype == jnp.float32
+        and _ck.can_use_cuda_ffi(
+            roadgraph.x,
+            roadgraph.y,
+            roadgraph.z,
+            roadgraph.dir_x,
+            roadgraph.dir_y,
+            roadgraph.dir_z,
+            reference_points,
+        )
+    ):
+      outs = _ck.rg_topk_cuda(
+          roadgraph.x,
+          roadgraph.y,
+          roadgraph.z,
+          roadgraph.dir_x,
+          roadgraph.dir_y,
+          roadgraph.dir_z,
+          roadgraph.types,
+          roadgraph.ids,
+          roadgraph.valid,
+          reference_points,
+          topk=topk,
+      )
+      return RoadgraphPoints(
+          x=outs[0],
+          y=outs[1],
+          z=outs[2],
+          dir_x=outs[3],
+          dir_y=outs[4],
+          dir_z=outs[5],
+          types=outs[6],
+          ids=outs[7],
+          valid=outs[8],
+      )
     # Squared distance preserves exact top_k ordering without 30,000 sqrt ops.
     sq_distances = _squared_l2_2d(reference_points, roadgraph.x, roadgraph.y)
     valid_distances = jnp.where(roadgraph.valid, sq_distances, jnp.inf)
