@@ -19,6 +19,7 @@ from collections.abc import Callable, Sequence
 import jax
 from jax import numpy as jnp
 
+from waymax import _cpu_kernels as _cpuk
 from waymax import _cuda_kernels as _ck
 from waymax import config as _config
 from waymax import datatypes, dynamics
@@ -335,6 +336,77 @@ def _can_use_fused_expert_eval(
     return True, kim_dt, kim_max_acc, kim_max_steer
 
 
+def _can_use_fused_expert_eval_cpu(
+    scenario: datatypes.SimulatorState,
+    env: abstract_environment.AbstractEnvironment,
+    dynamics_model: dynamics.DynamicsModel,
+    rollout_num_steps: int,
+) -> tuple[bool, float, float, float, bool]:
+  """Checks eligibility for whole-episode fused CPU FFI expert evaluation."""
+  if (
+      type(env) is not _pae.PlanningAgentEnvironment
+      or type(env).reset is not _pae.PlanningAgentEnvironment.reset
+      or type(env).step is not _pae.PlanningAgentEnvironment.step
+      or type(env).metrics is not _pae.PlanningAgentEnvironment.metrics
+      or 'reset' in env.__dict__
+      or 'step' in env.__dict__
+      or 'metrics' in env.__dict__
+      or bool(env._sim_agent_actors)
+      or type(env._planning_agent_dynamics) is not _pae.PlanningAgentDynamics
+      or 'compute_update' in env._planning_agent_dynamics.__dict__
+      or type(dynamics_model) is not dynamics.InvertibleBicycleModel
+      or type(env._planning_agent_dynamics.wrapped_dynamics)
+      is not dynamics.InvertibleBicycleModel
+      or 'compute_update' in dynamics_model.__dict__
+      or 'inverse' in dynamics_model.__dict__
+  ):
+    return False, 0.1, 10.4, 0.3, False
+  wdyn = env._planning_agent_dynamics.wrapped_dynamics
+  if (
+      wdyn._dt != dynamics_model._dt
+      or wdyn._max_accel != dynamics_model._max_accel
+      or wdyn._max_steering != dynamics_model._max_steering
+      or wdyn._normalize_actions != dynamics_model._normalize_actions
+  ):
+    return False, 0.1, 10.4, 0.3, False
+  init_steps = int(env.config.init_steps)
+  num_t = int(scenario.log_trajectory.num_timesteps)
+  if (
+      init_steps < 1
+      or rollout_num_steps < 1
+      or init_steps + rollout_num_steps > num_t
+  ):
+    return False, 0.1, 10.4, 0.3, False
+  ctx = (
+      _mode.precision_mode(env.config.precision_mode)
+      if env.config.precision_mode is not None
+      else _mode.precision_mode(_mode.get_precision_mode())
+  )
+  with ctx:
+    is_math = _mode.is_math_exact()
+    ok_all7, _, _, kim_dt, kim_max_acc, kim_max_steer = (
+        _pae._check_fused_sdc_cpu_eligibility(
+            env.config.metrics.metrics_to_run, scenario, require_all7=True  # type: ignore[arg-type]
+        )
+    )
+    if not ok_all7:
+      return False, 0.1, 10.4, 0.3, False
+    log_t = scenario.log_trajectory
+    f32_extra = (
+        log_t.z,
+        log_t.vel_x,
+        log_t.vel_y,
+        log_t.yaw,
+        log_t.length,
+        log_t.width,
+    )
+    if any(a.dtype != jnp.float32 for a in f32_extra):
+      return False, 0.1, 10.4, 0.3, False
+    if not _cpuk.can_use_cpu_ffi(*f32_extra):
+      return False, 0.1, 10.4, 0.3, False
+    return True, kim_dt, kim_max_acc, kim_max_steer, is_math
+
+
 @jax.named_scope('evaluate_expert_rollout')
 def evaluate_expert_rollout(
     scenario: datatypes.SimulatorState,
@@ -418,6 +490,88 @@ def evaluate_expert_rollout(
         kim_dt=kim_dt,
         kim_max_acc=kim_max_acc,
         kim_max_steer=kim_max_steer,
+    )
+    metric_dict = {
+        'offroad': _metrics.MetricResult.create_and_validate(out21[0], out21[1]),
+        'overlap': _metrics.MetricResult.create_and_validate(out21[2], out21[3]),
+        'log_divergence': _metrics.MetricResult.create_and_validate(
+            out21[4], out21[5]
+        ),
+        'kinematic_infeasibility': _metrics.MetricResult.create_and_validate(
+            out21[6], out21[7]
+        ),
+        'sdc_wrongway': _metrics.MetricResult.create_and_validate(
+            out21[8], out21[9]
+        ),
+        'sdc_progression': _metrics.MetricResult.create_and_validate(
+            out21[10], out21[11]
+        ),
+        'sdc_off_route': _metrics.MetricResult.create_and_validate(
+            out21[12], out21[13]
+        ),
+    }
+    return ExpertEvalOutput(
+        metrics=metric_dict,
+        final_sdc_x=out21[14],
+        final_sdc_y=out21[15],
+        final_sdc_z=out21[16],
+        final_sdc_vel_x=out21[17],
+        final_sdc_vel_y=out21[18],
+        final_sdc_yaw=out21[19],
+        final_sdc_valid=out21[20],
+    )
+
+  use_cpu, c_kim_dt, c_kim_max_acc, c_kim_max_steer, c_is_math = (
+      _can_use_fused_expert_eval_cpu(
+          scenario, env, dynamics_model, rollout_num_steps
+      )
+  )
+  if use_cpu:
+    assert isinstance(env, _pae.PlanningAgentEnvironment)
+    assert isinstance(dynamics_model, dynamics.InvertibleBicycleModel)
+    assert scenario.sdc_paths is not None
+    _wm_checks.assert_equal(
+        env.config.max_num_objects, scenario.log_trajectory.num_objects
+    )
+    log_t = scenario.log_trajectory
+    rg = scenario.roadgraph_points
+    sp = scenario.sdc_paths
+    out21 = _cpuk.eval_expert_all7_cpu(
+        log_t.x,
+        log_t.y,
+        log_t.z,
+        log_t.vel_x,
+        log_t.vel_y,
+        log_t.yaw,
+        log_t.length,
+        log_t.width,
+        log_t.valid,
+        scenario.object_metadata.is_sdc,
+        rg.x,
+        rg.y,
+        rg.z,
+        rg.dir_x,
+        rg.dir_y,
+        rg.ids,
+        rg.types,
+        rg.valid,
+        sp.x,
+        sp.y,
+        sp.arc_length,
+        sp.valid,
+        sp.on_route,
+        sp.ids,
+        init_steps=int(env.config.init_steps),
+        rollout_steps=rollout_num_steps,
+        allow_injection=bool(env.config.allow_new_objects_after_warmup),
+        dyn_dt=float(dynamics_model._dt),
+        dyn_max_accel=float(dynamics_model._max_accel),
+        dyn_max_steering=float(dynamics_model._max_steering),
+        dyn_normalize_actions=bool(dynamics_model._normalize_actions),
+        kim_dt=c_kim_dt,
+        kim_max_acc=c_kim_max_acc,
+        kim_max_steer=c_kim_max_steer,
+        math_exact=c_is_math,
     )
     metric_dict = {
         'offroad': _metrics.MetricResult.create_and_validate(out21[0], out21[1]),
@@ -690,6 +844,79 @@ def evaluate_rollout_metrics(
           out_map.update(custom_hist)
 
         return {name: out_map[name] for name in req_metrics}
+
+      cpu_elig, cpu_mask, cpu_custom, c_kim_dt, c_kim_max_acc, c_kim_max_steer = (
+          _pae._check_fused_sdc_cpu_eligibility(
+              req_metrics, state, require_all7=False
+          )
+      )
+      if cpu_elig:
+        sim_t = state.sim_trajectory
+        log_t = state.log_trajectory
+        rg = state.roadgraph_points
+        sp = state.sdc_paths if (cpu_mask & _ck._ROUTE_METRIC_MASK) else None
+        out14 = _cpuk.eval_rollout_metrics_sdc_cpu(
+            sim_t.x,
+            sim_t.y,
+            sim_t.z,
+            sim_t.vel_x,
+            sim_t.vel_y,
+            sim_t.yaw,
+            sim_t.length,
+            sim_t.width,
+            sim_t.valid,
+            log_t.x,
+            log_t.y,
+            log_t.valid,
+            state.object_metadata.is_sdc,
+            rg.x,
+            rg.y,
+            rg.z,
+            rg.dir_x,
+            rg.dir_y,
+            rg.ids,
+            rg.types,
+            rg.valid,
+            sp.x if sp is not None else None,
+            sp.y if sp is not None else None,
+            sp.arc_length if sp is not None else None,
+            sp.valid if sp is not None else None,
+            sp.on_route if sp is not None else None,
+            sp.ids if sp is not None else None,
+            start_step=eff_start,
+            rollout_steps=eff_steps,
+            init_steps=eff_init_steps,
+            metric_mask=cpu_mask,
+            kim_dt=c_kim_dt,
+            kim_max_acc=c_kim_max_acc,
+            kim_max_steer=c_kim_max_steer,
+            math_exact=_mode.is_math_exact(),
+        )
+        out_map_cpu: dict[str, _metrics.MetricResult] = {}
+        for idx_m, name in enumerate(_STD_METRIC_ORDER):
+          if cpu_mask & (1 << idx_m):
+            out_map_cpu[name] = _metrics.MetricResult.create_and_validate(
+                out14[2 * idx_m], out14[2 * idx_m + 1]
+            )
+        if cpu_custom:
+          custom_cfg = _config.MetricsConfig(metrics_to_run=cpu_custom)
+
+          def _custom_step_cpu(_, t_scalar):
+            ts = (
+                t_scalar
+                if state.timestep.ndim == 0
+                else jnp.broadcast_to(t_scalar, state.timestep.shape)
+            )
+            st_t = state.replace(timestep=ts)
+            return None, _metric_factory.run_metrics(st_t, custom_cfg)
+
+          _, custom_hist = jax.lax.scan(
+              _custom_step_cpu,
+              None,
+              jnp.arange(eff_start, eff_start + eff_steps, dtype=jnp.int32),
+          )
+          out_map_cpu.update(custom_hist)
+        return {name: out_map_cpu[name] for name in req_metrics}
 
     # Exact pure-JAX / general fallback (CPU, math_exact, float64, AD,
     # BaseEnvironment, custom env.metrics, or M_paths > 128).

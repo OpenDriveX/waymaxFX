@@ -522,12 +522,14 @@ def _assemble_sim_state_from_soa(
   # then slice and compute derived SimulatorState fields inside one cached JIT
   # kernel. Guarded to ('gpu', 'tpu') so unified-memory/zero-copy backends never
   # alias recycled host slabs.
+  active_devices = jax.devices()
   if (
       distributed_devices is None
       and slabs is not None
       and slab_slices is not None
       and slab_names is not None
-      and jax.devices()[0].platform in ('gpu', 'tpu')
+      and bool(active_devices)
+      and active_devices[0].platform in ('gpu', 'tpu')
   ):
     ordered = _cached_slab_order(slab_names, slab_slices, include_sdc_paths)
     if ordered is not None:
@@ -701,7 +703,7 @@ def _assemble_sim_state_from_soa(
   if distributed_devices is not None:
     derived_jit, sharding = _cached_sharded_soa_derived(distributed_devices)
     dev_all = jax.device_put(host_all, sharding)
-  elif jax.devices()[0].platform == 'cpu':
+  elif active_devices and active_devices[0].platform == 'cpu':
     derived_jit = _COMPUTE_SOA_DERIVED_JIT
 
     def _to_jax_cpu(arr: np.ndarray) -> jax.Array:
@@ -848,7 +850,7 @@ def _assemble_sim_state_from_soa(
   active_platform = (
       distributed_devices[0].platform
       if distributed_devices
-      else jax.devices()[0].platform
+      else (active_devices[0].platform if active_devices else '')
   )
   sync_obj = dev_all if active_platform in ('gpu', 'tpu') else None
   return out, sync_obj

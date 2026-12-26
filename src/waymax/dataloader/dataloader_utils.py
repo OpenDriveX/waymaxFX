@@ -284,7 +284,10 @@ def get_data_generator[T](
         return postprocess_jit(ex), None
 
     use_async_postprocess = bool(getattr(postprocess_fn, '_mode_invariant', False))
-    is_discrete_accelerator = jax.devices()[0].platform in ('gpu', 'tpu')
+    active_devices = jax.devices()
+    is_discrete_accelerator = (
+        bool(active_devices) and active_devices[0].platform in ('gpu', 'tpu')
+    )
     if not use_async_postprocess or not is_discrete_accelerator:
       # On CPU and unified-memory non-GPU/TPU backends (e.g. Metal):
       # (1) zero-copy arrays directly alias their host buffers, so host buffer

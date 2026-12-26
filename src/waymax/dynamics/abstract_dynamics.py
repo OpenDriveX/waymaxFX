@@ -186,6 +186,9 @@ def apply_trajectory_update_to_state(
       and ts_shape in ((), sim_trajectory.x.shape[:-2])
       and sim_trajectory.timestamp_micros.dtype == jnp.int32
       and reference_trajectory.timestamp_micros.dtype == jnp.int32
+      and sim_trajectory.valid.dtype == jnp.bool_
+      and reference_trajectory.valid.dtype == jnp.bool_
+      and is_controlled.dtype == jnp.bool_
   ):
     f32_fields = (
         sim_trajectory.x,

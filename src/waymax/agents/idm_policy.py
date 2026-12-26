@@ -282,7 +282,7 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
           )
         else:
           init_k = jnp.full(x.shape, inf_k, dtype=jnp.int32)
-          init_v = jnp.full(x.shape, jnp.inf, dtype=jnp.float32)
+          init_v = jnp.full(x.shape, jnp.inf, dtype=sp_b.dtype)
 
           def _scan_k(carry, ks):
             best_k, best_v = carry

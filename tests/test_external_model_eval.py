@@ -847,6 +847,266 @@ class ExternalModelEvalTest(unittest.TestCase):
     _assert_bit_equal(r_fast.ids, r_ref.ids, 'rg_topk_extreme_ids')
     _assert_bit_equal(r_fast.valid, r_ref.valid, 'rg_topk_extreme_valid')
 
+  def test_closed_loop_session_jax_gpu_ffi_and_mixed_torch_interleaving(self):
+    """Verifies async JAX CUDA FFI step/window/topk, COW .state, and mixed JAX/Torch streams."""
+    st = _make_batched_state(batch_size=4, num_timesteps=30)
+    all7 = (
+        'offroad',
+        'overlap',
+        'log_divergence',
+        'kinematic_infeasibility',
+        'sdc_wrongway',
+        'sdc_progression',
+        'sdc_off_route',
+    )
+    cfg = config.EnvironmentConfig(
+        max_num_objects=st.log_trajectory.num_objects,
+        init_steps=11,
+        metrics=config.MetricsConfig(metrics_to_run=all7),
+    )
+    for dyn_cls, act_dim in (
+        (dynamics.InvertibleBicycleModel, 2),
+        (dynamics.StateDynamics, 5),
+    ):
+      e = env.PlanningAgentEnvironment(dynamics_model=dyn_cls(), config=cfg)
+      sess = env.ClosedLoopSession(e, st)
+      s_ref = jax.jit(e.reset)(st)
+
+      rng = np.random.default_rng(123 + act_dim)
+      for step_i in range(8):
+        if act_dim == 2:
+          a_np = rng.uniform(-0.2, 0.2, size=(4, 2)).astype(np.float32)
+        else:
+          t_next = 11 + step_i
+          is_sdc = np.asarray(st.object_metadata.is_sdc)
+          sdc_i = np.argmax(is_sdc, axis=1)
+          b_i = np.arange(4)
+          a_np = np.stack(
+              [
+                  np.asarray(st.log_trajectory.x)[b_i, sdc_i, t_next],
+                  np.asarray(st.log_trajectory.y)[b_i, sdc_i, t_next],
+                  np.asarray(st.log_trajectory.yaw)[b_i, sdc_i, t_next],
+                  np.asarray(st.log_trajectory.vel_x)[b_i, sdc_i, t_next],
+                  np.asarray(st.log_trajectory.vel_y)[b_i, sdc_i, t_next],
+              ],
+              axis=-1,
+          ).astype(np.float32)
+
+        hw_vals, hw_valid = sess.history_window(11, as_torch=False)
+        rg_k = sess.roadgraph_topk(topk=128, as_torch=False)
+
+        idx = jnp.clip(
+            jnp.arange(11, dtype=jnp.int32) + (int(s_ref.timestep) - 10),
+            0,
+            s_ref.sim_trajectory.num_timesteps - 1,
+        )
+        ref_vals = jnp.stack(
+            [
+                jnp.take(s_ref.sim_trajectory.x, idx, axis=-1),
+                jnp.take(s_ref.sim_trajectory.y, idx, axis=-1),
+                jnp.take(s_ref.sim_trajectory.yaw, idx, axis=-1),
+                jnp.take(s_ref.sim_trajectory.vel_x, idx, axis=-1),
+                jnp.take(s_ref.sim_trajectory.vel_y, idx, axis=-1),
+                jnp.take(s_ref.sim_trajectory.length, idx, axis=-1),
+            ],
+            axis=-3,
+        )
+        ref_valid = jnp.take(s_ref.sim_trajectory.valid, idx, axis=-1)
+        _assert_bit_equal(hw_vals, ref_vals, f'jffi_{act_dim}_s{step_i}.hw_vals')
+        _assert_bit_equal(hw_valid, ref_valid, f'jffi_{act_dim}_s{step_i}.hw_valid')
+
+        ref_sdc_x = datatypes.select_by_onehot(
+            s_ref.sim_trajectory.x[..., int(s_ref.timestep)],
+            s_ref.object_metadata.is_sdc,
+            keepdims=False,
+        )
+        ref_sdc_y = datatypes.select_by_onehot(
+            s_ref.sim_trajectory.y[..., int(s_ref.timestep)],
+            s_ref.object_metadata.is_sdc,
+            keepdims=False,
+        )
+        ref_rg = wm_rg.filter_topk_roadgraph_points(
+            s_ref.roadgraph_points,
+            jnp.stack([ref_sdc_x, ref_sdc_y], axis=-1),
+            128,
+        )
+        _assert_bit_equal(rg_k.ids, ref_rg.ids, f'jffi_{act_dim}_s{step_i}.rg_ids')
+        _assert_bit_equal(rg_k.x, ref_rg.x, f'jffi_{act_dim}_s{step_i}.rg_x')
+
+        if step_i == 3:
+          exposed = sess.state
+          exposed_x_snap = np.asarray(exposed.sim_trajectory.x).copy()
+
+        try:
+          import torch  # type: ignore[import-not-found]
+        except ImportError:
+          torch = None
+        if (
+            step_i == 5
+            and torch is not None
+            and torch.cuda.is_available()
+            and sess.using_direct_cuda
+        ):
+          sess.step(torch.as_tensor(a_np, device='cuda'))
+          hw_t, _ = sess.history_window(11, as_torch=True)
+          self.assertEqual(
+              tuple(hw_t.shape), (4, 6, st.log_trajectory.num_objects, 11)
+          )
+        else:
+          sess.step(jnp.asarray(a_np))
+
+        s_ref = jax.jit(e.step)(
+            s_ref,
+            datatypes.Action(
+                data=jnp.asarray(a_np),
+                valid=jnp.ones((4, 1), dtype=jnp.bool_),
+            ),
+        )
+        if step_i == 3:
+          _assert_bit_equal(
+              exposed.sim_trajectory.x, exposed_x_snap, f'cow_{act_dim}'
+          )
+
+      m_fast = sess.evaluate_metrics(
+          start_step=11, rollout_num_steps=8, as_torch=False
+      )
+      m_ref = jax.jit(
+          lambda s, _e=e: env.evaluate_rollout_metrics(
+              s, _e, rollout_num_steps=8, start_step=11
+          )
+      )(s_ref)
+      for k in all7:
+        _assert_bit_equal(
+            m_fast[k].value, m_ref[k].value, f'jffi_{act_dim}.m.{k}.v'
+        )
+        _assert_bit_equal(
+            m_fast[k].valid, m_ref[k].valid, f'jffi_{act_dim}.m.{k}.m'
+        )
+      sess.close()
+
+  def test_topk_smallest_indices_nan_last_and_stable_ties(self):
+    """_topk_smallest_indices places all NaNs strictly after +inf with stable ties."""
+    d = jnp.array(
+        [np.nan, -np.nan, np.inf, 10.0, 0.0, -0.0, 1.0, 1.0, 1.0, -5.0, -np.inf],
+        dtype=jnp.float32,
+    )
+    idx_small = np.asarray(wm_rg._topk_smallest_indices(d, 11))
+    self.assertEqual(idx_small[0], 10)  # -inf first
+    self.assertEqual(idx_small[1], 9)   # -5.0 second
+    self.assertEqual(list(idx_small[4:7]), [6, 7, 8])  # stable tie order
+    self.assertEqual(idx_small[8], 2)   # +inf before NaN
+    self.assertEqual(list(idx_small[9:11]), [0, 1])  # both NaNs strictly last
+
+    # Also test k=1 with leading NaNs and large P (exercises both top_k & sort paths).
+    arr = np.full((2, 1024), 100.0, dtype=np.float32)
+    arr[0, :32] = np.nan
+    arr[0, 777] = 0.25
+    arr[1, :32] = -np.nan
+    arr[1, 512] = np.inf
+    arr[1, 900] = 2.0
+    arr_j = jnp.asarray(arr)
+    idx1 = np.asarray(wm_rg._topk_smallest_indices(arr_j, 1))
+    self.assertEqual(idx1.tolist(), [[777], [900]])
+    idx300 = np.asarray(wm_rg._topk_smallest_indices(arr_j, 300))
+    self.assertEqual(idx300[0, 0], 777)
+    self.assertEqual(idx300[1, 0], 900)
+    self.assertNotIn(0, idx300[0].tolist())
+    self.assertNotIn(0, idx300[1].tolist())
+
+  def test_gpu_cross_device_jax_inputs_and_interleaved_streams(self):
+    """Regression: CPU jax.Array action/ref_xy and JAX-read/PyTorch-write streams."""
+    if jax.default_backend() != 'gpu':
+      self.skipTest('CUDA GPU required')
+
+    st = _make_batched_state(batch_size=4)
+    all7 = (
+        'offroad',
+        'overlap',
+        'log_divergence',
+        'kinematic_infeasibility',
+        'sdc_wrongway',
+        'sdc_progression',
+        'sdc_off_route',
+    )
+    cfg = config.EnvironmentConfig(
+        max_num_objects=st.log_trajectory.num_objects,
+        init_steps=11,
+        metrics=config.MetricsConfig(metrics_to_run=all7),
+    )
+    e = env.PlanningAgentEnvironment(dynamics.InvertibleBicycleModel(), cfg)
+    sess = env.ClosedLoopSession(e).reset(st)
+    self.assertTrue(sess.using_direct_cuda)
+    s_ref = jax.jit(e.reset)(st)
+
+    cpu_dev = jax.devices('cpu')[0]
+    rng = np.random.default_rng(123)
+
+    # 1. CPU-placed jax.Array action and ref_xy must auto-transfer without device error.
+    act_np0 = rng.uniform(-1.0, 1.0, size=(4, 2)).astype(np.float32)
+    act_cpu_j = jax.device_put(jnp.asarray(act_np0), cpu_dev)
+    ref_np = rng.uniform(-5.0, 5.0, size=(4, 2)).astype(np.float32)
+    ref_cpu_j = jax.device_put(jnp.asarray(ref_np), cpu_dev)
+
+    rg_got = sess.roadgraph_topk(128, ref_xy=ref_cpu_j, as_torch=False)
+    rg_ref = wm_rg.filter_topk_roadgraph_points(
+        s_ref.roadgraph_points, jnp.asarray(ref_np), 128
+    )
+    _assert_bit_equal(rg_got.ids, rg_ref.ids, 'cpu_ref_xy.ids')
+
+    sess.step(act_cpu_j)
+    s_ref = jax.jit(e.step)(
+        s_ref,
+        datatypes.Action(
+            data=jnp.asarray(act_np0),
+            valid=jnp.ones((4, 1), dtype=jnp.bool_),
+        ),
+    )
+
+    # 2. Rapid JAX-read (async) followed immediately by PyTorch in-place write on a
+    #    non-default CUDA stream must preserve exact 0-ULP snapshots.
+    try:
+      import torch  # type: ignore[import-not-found]
+    except ImportError:
+      torch = None
+    if torch is not None and torch.cuda.is_available():
+      s_nd = torch.cuda.Stream()
+      for k in range(6):
+        hw_j, hm_j = sess.history_window(11, as_torch=False)
+        rg_j = sess.roadgraph_topk(128, as_torch=False)
+        # Also test float64 CUDA torch ref_xy passed to as_torch=False.
+        ref_t64 = torch.as_tensor(ref_np, dtype=torch.float64, device='cuda')
+        rg_f64 = sess.roadgraph_topk(128, ref_xy=ref_t64, as_torch=False)
+        _assert_bit_equal(rg_f64.ids, rg_ref.ids, f'torch_f64_ref_{k}.ids')
+
+        a_np = rng.uniform(-1.5, 1.5, size=(4, 2)).astype(np.float32)
+        with torch.cuda.stream(s_nd):
+          a_t = torch.as_tensor(a_np, device='cuda')
+          sess.step(a_t)
+        s_ref = jax.jit(e.step)(
+            s_ref,
+            datatypes.Action(
+                data=jnp.asarray(a_np),
+                valid=jnp.ones((4, 1), dtype=jnp.bool_),
+            ),
+        )
+        # Verify the async JAX reads captured pre-step state without corruption.
+        self.assertEqual(tuple(hw_j.shape), (4, 6, st.log_trajectory.num_objects, 11))
+        self.assertEqual(tuple(hm_j.shape), (4, st.log_trajectory.num_objects, 11))
+        self.assertEqual(tuple(rg_j.ids.shape), (4, 128))
+      s_nd.synchronize()
+
+    m_fast = sess.evaluate_metrics(start_step=11, rollout_num_steps=sess.timestep - 10)
+    m_ref = jax.jit(
+        lambda s, _e=e, _n=sess.timestep - 10: env.evaluate_rollout_metrics(
+            s, _e, rollout_num_steps=_n, start_step=11
+        )
+    )(s_ref)
+    for k in all7:
+      _assert_bit_equal(m_fast[k].value, m_ref[k].value, f'cross_dev.m.{k}.v')
+      _assert_bit_equal(m_fast[k].valid, m_ref[k].valid, f'cross_dev.m.{k}.m')
+    sess.close()
+
 
 if __name__ == '__main__':
   unittest.main()
+

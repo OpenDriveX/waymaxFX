@@ -47,6 +47,10 @@ _TARGETS = (
     ('waymax_eval_rollout_metrics_sdc_algo_cuda', 'WaymaxEvalRolloutMetricsSdcAlgoFfi'),
     ('waymax_rg_topk_cuda', 'WaymaxRgTopkCudaFfi'),
     ('waymax_reset_sim_traj_prefill_nonsdc_cuda', 'WaymaxResetSimTrajPrefillNonsdcFfi'),
+    ('waymax_slice_window_cuda', 'WaymaxSliceWindowFfi'),
+    ('waymax_rg_topk_sdc_cuda', 'WaymaxRgTopkSdcFfi'),
+    ('waymax_bicycle_step_sdc_only_cuda', 'WaymaxBicycleStepSdcOnlyFfi'),
+    ('waymax_state_step_sdc_only_cuda', 'WaymaxStateStepSdcOnlyFfi'),
 )
 
 _METRIC_NAME_TO_BIT: dict[str, int] = {
@@ -1340,5 +1344,234 @@ def reset_sim_traj_prefill_nonsdc_cuda(
       _as_dtype(log_h, jnp.float32),
       _as_dtype(is_sdc, jnp.bool_),
       init_steps=np.int32(init_steps),
+      allow_injection=np.int32(1 if allow_injection else 0),
+  )
+
+
+def slice_window_cuda(
+    sim_x: jax.Array,
+    sim_y: jax.Array,
+    sim_yaw: jax.Array,
+    sim_vx: jax.Array,
+    sim_vy: jax.Array,
+    sim_l: jax.Array,
+    sim_v: jax.Array,
+    w_start: jax.Array,
+    *,
+    hist_len: int,
+) -> tuple[jax.Array, jax.Array]:
+  """Coalesced history-window extraction [B, 6, N, H] + [B, N, H] via CUDA FFI."""
+  is_available()
+  batch_shape = sim_x.shape[:-2]
+  num_objects = sim_x.shape[-2]
+  h = int(hist_len)
+  out_specs = (
+      jax.ShapeDtypeStruct((*batch_shape, 6, num_objects, h), jnp.float32),
+      jax.ShapeDtypeStruct((*batch_shape, num_objects, h), jnp.bool_),
+  )
+  call = ffi.ffi_call(
+      'waymax_slice_window_cuda',
+      out_specs,
+      has_side_effect=False,
+      vmap_method='broadcast_all',
+  )
+  return call(
+      _as_dtype(sim_x, jnp.float32),
+      _as_dtype(sim_y, jnp.float32),
+      _as_dtype(sim_yaw, jnp.float32),
+      _as_dtype(sim_vx, jnp.float32),
+      _as_dtype(sim_vy, jnp.float32),
+      _as_dtype(sim_l, jnp.float32),
+      _as_dtype(sim_v, jnp.bool_),
+      _as_dtype(jnp.asarray(w_start), jnp.int32),
+      H=np.int32(h),
+  )
+
+
+def rg_topk_sdc_cuda(
+    sim_x: jax.Array,
+    sim_y: jax.Array,
+    sdc_idx: jax.Array,
+    t_cur: jax.Array,
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_z: jax.Array,
+    rg_dx: jax.Array,
+    rg_dy: jax.Array,
+    rg_dz: jax.Array,
+    rg_types: jax.Array,
+    rg_ids: jax.Array,
+    rg_valid: jax.Array,
+    *,
+    topk: int,
+) -> tuple[jax.Array, ...]:
+  """Fused SDC xy gather + exact top-k roadgraph selection + 9-field gather via CUDA FFI."""
+  is_available()
+  out_shape = (*rg_x.shape[:-1], int(topk))
+  out_specs = (
+      jax.ShapeDtypeStruct(out_shape, jnp.float32),
+      jax.ShapeDtypeStruct(out_shape, jnp.float32),
+      jax.ShapeDtypeStruct(out_shape, jnp.float32),
+      jax.ShapeDtypeStruct(out_shape, jnp.float32),
+      jax.ShapeDtypeStruct(out_shape, jnp.float32),
+      jax.ShapeDtypeStruct(out_shape, jnp.float32),
+      jax.ShapeDtypeStruct(out_shape, jnp.int32),
+      jax.ShapeDtypeStruct(out_shape, jnp.int32),
+      jax.ShapeDtypeStruct(out_shape, jnp.bool_),
+  )
+  call = ffi.ffi_call(
+      'waymax_rg_topk_sdc_cuda',
+      out_specs,
+      has_side_effect=False,
+      vmap_method='broadcast_all',
+  )
+  return call(
+      _as_dtype(sim_x, jnp.float32),
+      _as_dtype(sim_y, jnp.float32),
+      _as_dtype(sdc_idx, jnp.int32),
+      _as_dtype(jnp.asarray(t_cur), jnp.int32),
+      _as_dtype(rg_x, jnp.float32),
+      _as_dtype(rg_y, jnp.float32),
+      _as_dtype(rg_z, jnp.float32),
+      _as_dtype(rg_dx, jnp.float32),
+      _as_dtype(rg_dy, jnp.float32),
+      _as_dtype(rg_dz, jnp.float32),
+      _as_dtype(rg_types, jnp.int32),
+      _as_dtype(rg_ids, jnp.int32),
+      _as_dtype(rg_valid, jnp.bool_),
+      topk=np.int32(topk),
+  )
+
+
+def bicycle_step_sdc_only_cuda(
+    sim_x: jax.Array,
+    sim_y: jax.Array,
+    sim_z: jax.Array,
+    sim_vx: jax.Array,
+    sim_vy: jax.Array,
+    sim_yaw: jax.Array,
+    sim_v: jax.Array,
+    sim_ts: jax.Array,
+    sim_l: jax.Array,
+    sim_w: jax.Array,
+    sim_h: jax.Array,
+    log_v: jax.Array,
+    log_ts: jax.Array,
+    act_data: jax.Array,
+    sdc_idx: jax.Array,
+    t_cur: jax.Array,
+    *,
+    dt: float,
+    max_accel: float,
+    max_steering: float,
+    normalize_actions: bool,
+    allow_injection: bool,
+) -> tuple[jax.Array, ...]:
+  """1-thread-per-scenario in-place SDC-only InvertibleBicycleModel step via CUDA FFI."""
+  is_available()
+  out_specs = (
+      jax.ShapeDtypeStruct(sim_x.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_y.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_z.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_vx.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_vy.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_yaw.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_v.shape, jnp.bool_),
+      jax.ShapeDtypeStruct(sim_ts.shape, jnp.int32),
+      jax.ShapeDtypeStruct(sim_l.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_w.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_h.shape, jnp.float32),
+  )
+  call = ffi.ffi_call(
+      'waymax_bicycle_step_sdc_only_cuda',
+      out_specs,
+      has_side_effect=False,
+      vmap_method='broadcast_all',
+      input_output_aliases={i: i for i in range(11)},
+  )
+  return call(
+      _as_dtype(sim_x, jnp.float32),
+      _as_dtype(sim_y, jnp.float32),
+      _as_dtype(sim_z, jnp.float32),
+      _as_dtype(sim_vx, jnp.float32),
+      _as_dtype(sim_vy, jnp.float32),
+      _as_dtype(sim_yaw, jnp.float32),
+      _as_dtype(sim_v, jnp.bool_),
+      _as_dtype(sim_ts, jnp.int32),
+      _as_dtype(sim_l, jnp.float32),
+      _as_dtype(sim_w, jnp.float32),
+      _as_dtype(sim_h, jnp.float32),
+      _as_dtype(log_v, jnp.bool_),
+      _as_dtype(log_ts, jnp.int32),
+      _as_dtype(act_data, jnp.float32),
+      _as_dtype(sdc_idx, jnp.int32),
+      _as_dtype(jnp.asarray(t_cur), jnp.int32),
+      dt=np.float32(dt),
+      max_accel=np.float32(max_accel),
+      max_steering=np.float32(max_steering),
+      normalize_actions=np.int32(1 if normalize_actions else 0),
+      allow_injection=np.int32(1 if allow_injection else 0),
+  )
+
+
+def state_step_sdc_only_cuda(
+    sim_x: jax.Array,
+    sim_y: jax.Array,
+    sim_z: jax.Array,
+    sim_vx: jax.Array,
+    sim_vy: jax.Array,
+    sim_yaw: jax.Array,
+    sim_v: jax.Array,
+    sim_ts: jax.Array,
+    sim_l: jax.Array,
+    sim_w: jax.Array,
+    sim_h: jax.Array,
+    log_v: jax.Array,
+    log_ts: jax.Array,
+    act_data: jax.Array,
+    sdc_idx: jax.Array,
+    t_cur: jax.Array,
+    *,
+    allow_injection: bool,
+) -> tuple[jax.Array, ...]:
+  """1-thread-per-scenario in-place SDC-only StateDynamics step via CUDA FFI."""
+  is_available()
+  out_specs = (
+      jax.ShapeDtypeStruct(sim_x.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_y.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_z.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_vx.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_vy.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_yaw.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_v.shape, jnp.bool_),
+      jax.ShapeDtypeStruct(sim_ts.shape, jnp.int32),
+      jax.ShapeDtypeStruct(sim_l.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_w.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sim_h.shape, jnp.float32),
+  )
+  call = ffi.ffi_call(
+      'waymax_state_step_sdc_only_cuda',
+      out_specs,
+      has_side_effect=False,
+      vmap_method='broadcast_all',
+      input_output_aliases={i: i for i in range(11)},
+  )
+  return call(
+      _as_dtype(sim_x, jnp.float32),
+      _as_dtype(sim_y, jnp.float32),
+      _as_dtype(sim_z, jnp.float32),
+      _as_dtype(sim_vx, jnp.float32),
+      _as_dtype(sim_vy, jnp.float32),
+      _as_dtype(sim_yaw, jnp.float32),
+      _as_dtype(sim_v, jnp.bool_),
+      _as_dtype(sim_ts, jnp.int32),
+      _as_dtype(sim_l, jnp.float32),
+      _as_dtype(sim_w, jnp.float32),
+      _as_dtype(sim_h, jnp.float32),
+      _as_dtype(log_v, jnp.bool_),
+      _as_dtype(log_ts, jnp.int32),
+      _as_dtype(act_data, jnp.float32),
+      _as_dtype(sdc_idx, jnp.int32),
+      _as_dtype(jnp.asarray(t_cur), jnp.int32),
       allow_injection=np.int32(1 if allow_injection else 0),
   )

@@ -16,6 +16,7 @@
 import enum
 
 import jax
+import numpy as np
 from jax import numpy as jnp
 
 from waymax import _cuda_kernels as _ck
@@ -194,8 +195,33 @@ def _topk_smallest_indices(
   fuses directly into a fast device selection kernel across all practical ``k``.
   """
   if topk < _SORT_TOPK_THRESHOLD or jax.default_backend() != 'cpu':
-    # Canonicalize -NaN to +NaN so negating valid_distances places all NaNs last,
-    # matching sort_key_val ordering on the CPU sort path.
+    if valid_distances.dtype == jnp.float32:
+      # Map IEEE-754 float32 to a descending int32 key with -0.0 canonicalized
+      # to +0.0 and ALL NaNs mapped strictly below -inf (INT32_MIN) so
+      # jax.lax.top_k places every NaN strictly last and breaks -0.0/+0.0 ties
+      # stably by ascending index, matching sort_key_val & CUDA rg_topk_kernel.
+      bits = jax.lax.bitcast_convert_type(valid_distances, jnp.int32)
+      sign_bit = jnp.asarray(np.int32(-2147483648))
+      bits = jnp.where(bits == sign_bit, jnp.int32(0), bits)
+      ord_asc = jnp.where(
+          bits < 0, jnp.bitwise_xor(bits, jnp.int32(0x7FFFFFFF)), bits
+      )
+      desc_key = jnp.where(jnp.isnan(valid_distances), sign_bit, -ord_asc)
+      _, top_idx = jax.lax.top_k(desc_key, topk)
+      return top_idx
+    if valid_distances.dtype == jnp.float64:
+      bits = jax.lax.bitcast_convert_type(valid_distances, jnp.int64)
+      sign_bit = jnp.asarray(np.int64(-9223372036854775808))
+      bits = jnp.where(bits == sign_bit, jnp.int64(0), bits)
+      ord_asc = jnp.where(
+          bits < 0,
+          jnp.bitwise_xor(bits, jnp.asarray(np.int64(0x7FFFFFFFFFFFFFFF))),
+          bits,
+      )
+      desc_key = jnp.where(jnp.isnan(valid_distances), sign_bit, -ord_asc)
+      _, top_idx = jax.lax.top_k(desc_key, topk)
+      return top_idx
+    # Fallback for other dtypes (e.g. float16/bfloat16).
     canon_dist = jnp.where(
         jnp.isnan(valid_distances),
         jnp.asarray(jnp.nan, dtype=valid_distances.dtype),

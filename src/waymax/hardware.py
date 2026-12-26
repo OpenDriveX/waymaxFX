@@ -60,6 +60,10 @@ _DEFAULT_GPU_SCENARIO_VRAM_BYTES = 16 * MIB
 _DEFAULT_XLA_PREALLOCATE_FRACTION = 0.75
 _MAX_AUTO_GPU_BATCH_SIZE = 512
 _MAX_AUTO_CPU_BATCH_SIZE = 16
+# Empirically calibrated on a 72-core WOMD v1.3.1 CPU sweep with the native
+# C++17/AVX2 CPU engine: bs=64 delivers 9,129 sc/s (2.8x faster than bs=16)
+# while adding only +50 MiB peak RSS (1,031 -> 1,081 MiB).
+_MAX_AUTO_CPU_NATIVE_BATCH_SIZE = 64
 _MAX_AUTO_GPU_WORKERS = 16
 _MAX_AUTO_CPU_WORKERS = 8
 _UNLIMITED_CGROUP_MEM_SENTINEL = 1 << 60
@@ -101,6 +105,7 @@ class HardwareProfile:
   gpus: tuple[GpuDeviceInfo, ...]
   jax_gpu_available: bool
   c_accelerator_available: bool = True
+  cpu_eval_accelerator_available: bool = False
   xla_mem_fraction: float | None = None
   xla_preallocate: bool = True
 
@@ -791,6 +796,24 @@ def _has_c_accelerator() -> bool:
     return False
 
 
+def _has_cpu_eval_accelerator(env: Mapping[str, str] | None = None) -> bool:
+  """Detects native ``waymax._cpu_eval_c`` without importing JAX or CUDA."""
+  environ = os.environ if env is None else env
+  disabled = environ.get('WAYMAX_DISABLE_CPU_KERNELS', '').strip().lower()
+  if disabled in ('1', 'true', 'yes', 'on'):
+    return False
+  if 'waymax._cpu_eval_c' in sys.modules:
+    return sys.modules['waymax._cpu_eval_c'] is not None
+  pkg_dir = Path(__file__).resolve().parent
+  try:
+    return any(
+        (pkg_dir / f'_cpu_eval_c{suffix}').is_file()
+        for suffix in importlib.machinery.EXTENSION_SUFFIXES
+    )
+  except OSError:
+    return False
+
+
 def clear_hardware_cache() -> None:
   """Clears cached ``detect_hardware(use_cache=True)`` profiles."""
   with _CACHE_LOCK:
@@ -812,6 +835,7 @@ def detect_hardware(
       environ.get('JAX_PLATFORM_NAME'),
       environ.get('XLA_PYTHON_CLIENT_MEM_FRACTION'),
       environ.get('XLA_PYTHON_CLIENT_PREALLOCATE'),
+      environ.get('WAYMAX_DISABLE_CPU_KERNELS'),
   )
   if use_cache:
     with _CACHE_LOCK:
@@ -866,6 +890,7 @@ def detect_hardware(
       gpus=visible_gpus,
       jax_gpu_available=jax_gpu_available,
       c_accelerator_available=_has_c_accelerator(),
+      cpu_eval_accelerator_available=_has_cpu_eval_accelerator(environ),
       xla_mem_fraction=_parse_xla_mem_fraction(environ),
       xla_preallocate=_parse_xla_preallocate(environ),
   )
@@ -995,7 +1020,7 @@ def recommend_runtime_config(
     gpu_base_overhead_bytes: int = _DEFAULT_GPU_BASE_OVERHEAD_BYTES,
     gpu_safety_fraction: float = _DEFAULT_GPU_SAFETY_FRACTION,
     max_gpu_batch_size: int = _MAX_AUTO_GPU_BATCH_SIZE,
-    max_cpu_batch_size: int = _MAX_AUTO_CPU_BATCH_SIZE,
+    max_cpu_batch_size: int | None = None,
     use_cache: bool = False,
 ) -> RuntimeRecommendation:
   """Computes conservative hardware-adaptive defaults with strict override precedence."""
@@ -1071,13 +1096,27 @@ def recommend_runtime_config(
     bs_cap = max_gpu_batch_size
   else:
     eff_cores = max(1, math.floor(hw.effective_cores))
+    eff_max_cpu_bs = (
+        (
+            _MAX_AUTO_CPU_NATIVE_BATCH_SIZE
+            if hw.cpu_eval_accelerator_available
+            else _MAX_AUTO_CPU_BATCH_SIZE
+        )
+        if max_cpu_batch_size is None
+        else _validate_positive_int('max_cpu_batch_size', max_cpu_batch_size)
+    )
+    cpu_target_bs = (
+        max(1, eff_cores)
+        if hw.cpu_eval_accelerator_available
+        else max(1, eff_cores // 2)
+    )
     auto_bs = _floor_power_of_2(
-        max(1, eff_cores // 2),
+        cpu_target_bs,
         min_val=1,
-        max_val=max_cpu_batch_size,
+        max_val=eff_max_cpu_bs,
     )
     host_in_flight = 4
-    bs_cap = max_cpu_batch_size
+    bs_cap = eff_max_cpu_bs
 
   # Cap automatic batch size by available host RAM (respecting cgroup limits).
   host_budget = max(64 * MIB, int(hw.available_ram_bytes * 0.25))

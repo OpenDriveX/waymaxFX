@@ -44,6 +44,7 @@ def _make_hw(
     gpus: tuple[hardware.GpuDeviceInfo, ...] = (),
     jax_gpu_available: bool = True,
     c_accelerator_available: bool = True,
+    cpu_eval_accelerator_available: bool = False,
     xla_mem_fraction: float | None = None,
     xla_preallocate: bool = True,
 ) -> hardware.HardwareProfile:
@@ -65,6 +66,7 @@ def _make_hw(
       gpus=gpus,
       jax_gpu_available=jax_gpu_available and bool(gpus),
       c_accelerator_available=c_accelerator_available,
+      cpu_eval_accelerator_available=cpu_eval_accelerator_available,
       xla_mem_fraction=xla_mem_fraction,
       xla_preallocate=xla_preallocate,
   )
@@ -898,6 +900,66 @@ class HardwareAdaptiveTest(test_utils.TestCase):
         self.assertFalse(hardware._has_c_accelerator())
       with mock.patch.object(Path, 'is_file', return_value=True):
         self.assertTrue(hardware._has_c_accelerator())
+
+  def test_native_cpu_eval_accelerator_scaling_ram_caps_and_disable_env(self):
+    """Native C++ CPU engine scales multi-core default batch_size safely up to 64."""
+    for cores, expected_bs in (
+        (1, 1),
+        (2, 2),
+        (4, 4),
+        (8, 8),
+        (16, 16),
+        (32, 32),
+        (64, 64),
+        (72, 64),
+    ):
+      hw = _make_hw(
+          logical_cpus=cores * 2,
+          physical_cores=cores,
+          available_ram_gib=128.0,
+          gpus=(),
+          jax_gpu_available=False,
+          cpu_eval_accelerator_available=True,
+      )
+      rec = hardware.recommend_runtime_config(hardware=hw)
+      self.assertEqual(rec.backend, 'cpu')
+      self.assertEqual(rec.batch_size, expected_bs, msg=f'cores={cores}')
+      self.assertEqual(rec.batch_dims, (expected_bs,))
+
+    # Tight cgroup RAM caps native CPU batch_size cleanly to prevent OOM.
+    hw_tight = _make_hw(
+        physical_cores=64,
+        total_ram_gib=2.0,
+        available_ram_gib=1.5,
+        cgroup_memory_limit_gib=2.0,
+        gpus=(),
+        jax_gpu_available=False,
+        cpu_eval_accelerator_available=True,
+    )
+    rec_tight = hardware.recommend_runtime_config(hardware=hw_tight)
+    self.assertLessEqual(rec_tight.batch_size, 16)
+
+    # Manual batch_size override always wins over native CPU scaling.
+    hw_64 = _make_hw(
+        physical_cores=64,
+        available_ram_gib=128.0,
+        gpus=(),
+        jax_gpu_available=False,
+        cpu_eval_accelerator_available=True,
+    )
+    rec_man = hardware.recommend_runtime_config(hardware=hw_64, batch_size=7)
+    self.assertEqual(rec_man.batch_size, 7)
+    self.assertIn('batch_size', rec_man.overrides)
+
+    # WAYMAX_DISABLE_CPU_KERNELS disables cpu_eval_accelerator_available & cache-separates.
+    p_dis = hardware.detect_hardware(
+        env={'CUDA_VISIBLE_DEVICES': '', 'WAYMAX_DISABLE_CPU_KERNELS': '1'},
+        use_cache=True,
+    )
+    self.assertFalse(p_dis.cpu_eval_accelerator_available)
+    self.assertLessEqual(
+        hardware.recommend_runtime_config(hardware=p_dis).batch_size, 16
+    )
 
 
 if __name__ == '__main__':

@@ -3562,6 +3562,9 @@ __global__ void rg_topk_kernel(
     const int32_t* __restrict__ rg_types, const int32_t* __restrict__ rg_ids,
     const uint8_t* __restrict__ rg_valid,
     const float* __restrict__ ref_xy,
+    const float* __restrict__ sim_x, const float* __restrict__ sim_y,
+    const int32_t* __restrict__ sdc_idx, const int32_t* __restrict__ t_cur_ptr,
+    int32_t N, int32_t T,
     float* __restrict__ out_x, float* __restrict__ out_y, float* __restrict__ out_z,
     float* __restrict__ out_dx, float* __restrict__ out_dy, float* __restrict__ out_dz,
     int32_t* __restrict__ out_types, int32_t* __restrict__ out_ids,
@@ -3587,8 +3590,19 @@ __global__ void rg_topk_kernel(
   __shared__ int32_t s_eq_taken;
 
   const int64_t base_p = static_cast<int64_t>(b) * P;
-  const float rx = ref_xy[static_cast<int64_t>(b) * 2 + 0];
-  const float ry = ref_xy[static_cast<int64_t>(b) * 2 + 1];
+  float rx = 0.0f, ry = 0.0f;
+  if (ref_xy != nullptr) {
+    rx = ref_xy[static_cast<int64_t>(b) * 2 + 0];
+    ry = ref_xy[static_cast<int64_t>(b) * 2 + 1];
+  } else {
+    const int32_t n = sdc_idx[b];
+    if (n >= 0) {
+      const int32_t t_c = clamp_i32(*t_cur_ptr, 0, T - 1);
+      const int64_t s_off = (static_cast<int64_t>(b) * N + n) * T + t_c;
+      rx = sim_x[s_off];
+      ry = sim_y[s_off];
+    }
+  }
   const float* px_row = rg_x + base_p;
   const float* py_row = rg_y + base_p;
   const uint8_t* pv_row = rg_valid + base_p;
@@ -3599,7 +3613,8 @@ __global__ void rg_topk_kernel(
     for (int j = 0; j < 8; ++j) {
       const int32_t idx = tid * 8 + j;
       if (idx < P) {
-        const uint32_t key = rg_dist_key_u32(rx, ry, px_row[idx], py_row[idx], pv_row[idx]);
+        const uint8_t v = pv_row[idx];
+        const uint32_t key = v ? rg_dist_key_u32(rx, ry, px_row[idx], py_row[idx], 1) : 0x7F800000u;
         items[j] = (static_cast<uint64_t>(key) << 32) | static_cast<uint32_t>(idx);
       } else {
         items[j] = 0xFFFFFFFFFFFFFFFFULL;
@@ -3626,15 +3641,30 @@ __global__ void rg_topk_kernel(
       const uint32_t cur_prefix = s_prefix;
       const int32_t prev_shift = (pass == 1) ? 21 : 10;
       const int32_t cur_lt_base = s_cnt_lt;
+      const bool inv_matches = (pass == 0) || ((0x7F800000u >> prev_shift) == cur_prefix);
 
       for (int32_t i = tid; i < 2048; i += 256) smem.hist[i] = 0;
       __syncthreads();
 
+      int32_t inv_cnt = 0;
       for (int32_t idx = tid; idx < P; idx += 256) {
-        const uint32_t key = rg_dist_key_u32(rx, ry, px_row[idx], py_row[idx], pv_row[idx]);
+        if (!pv_row[idx]) {
+          if (inv_matches) inv_cnt++;
+          continue;
+        }
+        const uint32_t key = rg_dist_key_u32(rx, ry, px_row[idx], py_row[idx], 1);
         if (pass == 0 || (key >> prev_shift) == cur_prefix) {
           const uint32_t bin = (key >> shift) & bin_mask;
           atomicAdd(&smem.hist[bin], 1);
+        }
+      }
+      if (inv_matches) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          inv_cnt += __shfl_down_sync(0xFFFFFFFFu, inv_cnt, off);
+        }
+        if ((tid & 31) == 0 && inv_cnt > 0) {
+          atomicAdd(&smem.hist[(0x7F800000u >> shift) & bin_mask], inv_cnt);
         }
       }
       __syncthreads();
@@ -3683,8 +3713,16 @@ __global__ void rg_topk_kernel(
 
     if (!need_exact_tie_cap) {
       // Fast path: all items with (key >> final_shift) <= final_thresh fit in smem.cand[2048]!
+      const bool need_inv = ((0x7F800000u >> final_shift) <= final_thresh);
       for (int32_t idx = tid; idx < P; idx += 256) {
-        const uint32_t key = rg_dist_key_u32(rx, ry, px_row[idx], py_row[idx], pv_row[idx]);
+        if (!pv_row[idx]) {
+          if (need_inv) {
+            const int32_t slot = atomicAdd(&s_write_cnt, 1);
+            smem.cand[slot] = (static_cast<uint64_t>(0x7F800000u) << 32) | static_cast<uint32_t>(idx);
+          }
+          continue;
+        }
+        const uint32_t key = rg_dist_key_u32(rx, ry, px_row[idx], py_row[idx], 1);
         if ((key >> final_shift) <= final_thresh) {
           const int32_t slot = atomicAdd(&s_write_cnt, 1);
           smem.cand[slot] = (static_cast<uint64_t>(key) << 32) | static_cast<uint32_t>(idx);
@@ -3701,7 +3739,8 @@ __global__ void rg_topk_kernel(
         bool is_lt = false;
         bool is_eq = false;
         if (idx < P) {
-          key = rg_dist_key_u32(rx, ry, px_row[idx], py_row[idx], pv_row[idx]);
+          const uint8_t v = pv_row[idx];
+          key = v ? rg_dist_key_u32(rx, ry, px_row[idx], py_row[idx], 1) : 0x7F800000u;
           is_lt = (key < final_thresh);
           is_eq = (key == final_thresh);
         }
@@ -3780,7 +3819,42 @@ ffi::Error RgTopkImpl(
       rg_dx.typed_data(), rg_dy.typed_data(), rg_dz.typed_data(),
       rg_types.typed_data(), rg_ids.typed_data(),
       reinterpret_cast<const uint8_t*>(rg_valid.typed_data()),
-      ref_xy.typed_data(),
+      ref_xy.typed_data(), nullptr, nullptr, nullptr, nullptr, 0, 0,
+      out_x->typed_data(), out_y->typed_data(), out_z->typed_data(),
+      out_dx->typed_data(), out_dy->typed_data(), out_dz->typed_data(),
+      out_types->typed_data(), out_ids->typed_data(),
+      reinterpret_cast<uint8_t*>(out_valid->typed_data()),
+      B, P, topk);
+  return ffi::Error::Success();
+}
+
+ffi::Error RgTopkSdcImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F32> sim_x, ffi::Buffer<ffi::F32> sim_y,
+    ffi::Buffer<ffi::S32> sdc_idx, ffi::Buffer<ffi::S32> t_cur_buf,
+    ffi::Buffer<ffi::F32> rg_x, ffi::Buffer<ffi::F32> rg_y, ffi::Buffer<ffi::F32> rg_z,
+    ffi::Buffer<ffi::F32> rg_dx, ffi::Buffer<ffi::F32> rg_dy, ffi::Buffer<ffi::F32> rg_dz,
+    ffi::Buffer<ffi::S32> rg_types, ffi::Buffer<ffi::S32> rg_ids, ffi::Buffer<ffi::PRED> rg_valid,
+    ffi::ResultBuffer<ffi::F32> out_x, ffi::ResultBuffer<ffi::F32> out_y, ffi::ResultBuffer<ffi::F32> out_z,
+    ffi::ResultBuffer<ffi::F32> out_dx, ffi::ResultBuffer<ffi::F32> out_dy, ffi::ResultBuffer<ffi::F32> out_dz,
+    ffi::ResultBuffer<ffi::S32> out_types, ffi::ResultBuffer<ffi::S32> out_ids,
+    ffi::ResultBuffer<ffi::PRED> out_valid,
+    int32_t topk) {
+  auto sd = sim_x.dimensions();
+  const int32_t T = static_cast<int32_t>(sd[sd.size() - 1]);
+  const int32_t N = static_cast<int32_t>(sd[sd.size() - 2]);
+  const int32_t P = static_cast<int32_t>(rg_x.dimensions().back());
+  const int32_t B = (P > 0) ? static_cast<int32_t>(rg_x.element_count() / P) : 0;
+  if (B <= 0 || N <= 0 || T <= 0 || P <= 0 || topk <= 0 || topk > 2048 || topk > P) {
+    return ffi::Error::Success();
+  }
+  rg_topk_kernel<<<B, 256, 0, stream>>>(
+      rg_x.typed_data(), rg_y.typed_data(), rg_z.typed_data(),
+      rg_dx.typed_data(), rg_dy.typed_data(), rg_dz.typed_data(),
+      rg_types.typed_data(), rg_ids.typed_data(),
+      reinterpret_cast<const uint8_t*>(rg_valid.typed_data()),
+      nullptr, sim_x.typed_data(), sim_y.typed_data(),
+      sdc_idx.typed_data(), t_cur_buf.typed_data(), N, T,
       out_x->typed_data(), out_y->typed_data(), out_z->typed_data(),
       out_dx->typed_data(), out_dy->typed_data(), out_dz->typed_data(),
       out_types->typed_data(), out_ids->typed_data(),
@@ -3800,10 +3874,12 @@ __global__ void slice_sim_traj_window_kernel(
     const float* __restrict__ sim_vy, const float* __restrict__ sim_l,
     const uint8_t* __restrict__ sim_v,
     float* __restrict__ out_vals, uint8_t* __restrict__ out_valid,
-    int32_t B, int32_t N, int32_t T, int32_t H, int32_t w_start) {
+    int32_t B, int32_t N, int32_t T, int32_t H,
+    int32_t w_start_val, const int32_t* __restrict__ w_start_ptr) {
   const int64_t total = static_cast<int64_t>(B) * N * H;
   const int64_t gid = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
   if (gid >= total) return;
+  const int32_t w_start = (w_start_ptr != nullptr) ? *w_start_ptr : w_start_val;
   const int32_t h = static_cast<int32_t>(gid % H);
   const int64_t bn = gid / H;
   const int32_t b = static_cast<int32_t>(bn / N);
@@ -3820,6 +3896,30 @@ __global__ void slice_sim_traj_window_kernel(
   out_vals[dst_b + 4 * nh] = sim_vy[src_off];
   out_vals[dst_b + 5 * nh] = sim_l[src_off];
   out_valid[gid] = sim_v[src_off];
+}
+
+ffi::Error SliceWindowImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F32> sim_x, ffi::Buffer<ffi::F32> sim_y,
+    ffi::Buffer<ffi::F32> sim_yaw, ffi::Buffer<ffi::F32> sim_vx,
+    ffi::Buffer<ffi::F32> sim_vy, ffi::Buffer<ffi::F32> sim_l,
+    ffi::Buffer<ffi::PRED> sim_v, ffi::Buffer<ffi::S32> w_start_buf,
+    ffi::ResultBuffer<ffi::F32> out_vals, ffi::ResultBuffer<ffi::PRED> out_valid,
+    int32_t H) {
+  auto sd = sim_x.dimensions();
+  const int32_t T = static_cast<int32_t>(sd[sd.size() - 1]);
+  const int32_t N = static_cast<int32_t>(sd[sd.size() - 2]);
+  const int32_t B = (N > 0 && T > 0) ? static_cast<int32_t>(sim_x.element_count() / (static_cast<int64_t>(N) * T)) : 0;
+  if (B <= 0 || N <= 0 || T <= 0 || H <= 0) return ffi::Error::Success();
+  const int64_t total = static_cast<int64_t>(B) * N * H;
+  const int32_t grid = static_cast<int32_t>((total + 255) / 256);
+  slice_sim_traj_window_kernel<<<grid, 256, 0, stream>>>(
+      sim_x.typed_data(), sim_y.typed_data(), sim_yaw.typed_data(),
+      sim_vx.typed_data(), sim_vy.typed_data(), sim_l.typed_data(),
+      reinterpret_cast<const uint8_t*>(sim_v.typed_data()),
+      out_vals->typed_data(), reinterpret_cast<uint8_t*>(out_valid->typed_data()),
+      B, N, T, H, 0, w_start_buf.typed_data());
+  return ffi::Error::Success();
 }
 
 // ============================================================================
@@ -3983,7 +4083,7 @@ __global__ void bicycle_step_sdc_only_kernel(
     float* __restrict__ sim_l, float* __restrict__ sim_w, float* __restrict__ sim_h,
     const uint8_t* __restrict__ log_v, const int32_t* __restrict__ log_ts,
     const float* __restrict__ act_data, const int32_t* __restrict__ sdc_idx,
-    int32_t B, int32_t N, int32_t T, int32_t t_raw,
+    int32_t B, int32_t N, int32_t T, int32_t t_raw_val, const int32_t* __restrict__ t_raw_ptr,
     float dt, float dt2, float max_accel, float max_steering,
     int32_t normalize_actions, int32_t allow_injection) {
   const int32_t b = static_cast<int32_t>(blockIdx.x) * 256 + threadIdx.x;
@@ -3991,6 +4091,7 @@ __global__ void bicycle_step_sdc_only_kernel(
   const int32_t n = sdc_idx[b];
   if (n < 0) return;
 
+  const int32_t t_raw = (t_raw_ptr != nullptr) ? *t_raw_ptr : t_raw_val;
   const int32_t t_cur = clamp_i32(t_raw, 0, T - 1);
   const int32_t t_next = clamp_i32(t_raw + 1, 0, T - 1);
   const int64_t off = (static_cast<int64_t>(b) * N + n) * T;
@@ -4015,6 +4116,54 @@ __global__ void bicycle_step_sdc_only_kernel(
   sim_l[n_idx] = sim_l[c_idx]; sim_w[n_idx] = sim_w[c_idx]; sim_h[n_idx] = sim_h[c_idx];
 }
 
+ffi::Error BicycleStepSdcOnlyImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F32> in_x, ffi::Buffer<ffi::F32> in_y, ffi::Buffer<ffi::F32> in_z,
+    ffi::Buffer<ffi::F32> in_vx, ffi::Buffer<ffi::F32> in_vy, ffi::Buffer<ffi::F32> in_yaw,
+    ffi::Buffer<ffi::PRED> in_v, ffi::Buffer<ffi::S32> in_ts,
+    ffi::Buffer<ffi::F32> in_l, ffi::Buffer<ffi::F32> in_w, ffi::Buffer<ffi::F32> in_h,
+    ffi::Buffer<ffi::PRED> log_v, ffi::Buffer<ffi::S32> log_ts,
+    ffi::Buffer<ffi::F32> act_data, ffi::Buffer<ffi::S32> sdc_idx, ffi::Buffer<ffi::S32> t_cur_buf,
+    ffi::ResultBuffer<ffi::F32> out_x, ffi::ResultBuffer<ffi::F32> out_y, ffi::ResultBuffer<ffi::F32> out_z,
+    ffi::ResultBuffer<ffi::F32> out_vx, ffi::ResultBuffer<ffi::F32> out_vy, ffi::ResultBuffer<ffi::F32> out_yaw,
+    ffi::ResultBuffer<ffi::PRED> out_v, ffi::ResultBuffer<ffi::S32> out_ts,
+    ffi::ResultBuffer<ffi::F32> out_l, ffi::ResultBuffer<ffi::F32> out_w, ffi::ResultBuffer<ffi::F32> out_h,
+    float dt, float max_accel, float max_steering, int32_t normalize_actions, int32_t allow_injection) {
+  auto d = in_x.dimensions();
+  const int32_t T = static_cast<int32_t>(d[d.size() - 1]);
+  const int32_t N = static_cast<int32_t>(d[d.size() - 2]);
+  const int32_t B = (N > 0 && T > 0) ? static_cast<int32_t>(in_x.element_count() / (static_cast<int64_t>(N) * T)) : 0;
+  if (B <= 0 || N <= 0 || T <= 0) return ffi::Error::Success();
+  const size_t nbytes_f = static_cast<size_t>(in_x.element_count()) * sizeof(float);
+  const size_t nbytes_b = static_cast<size_t>(in_v.element_count());
+  const size_t nbytes_i = static_cast<size_t>(in_ts.element_count()) * sizeof(int32_t);
+  auto copy_if = [&](const void* s, void* dst, size_t nb) {
+    if (s != dst) cudaMemcpyAsync(dst, s, nb, cudaMemcpyDeviceToDevice, stream);
+  };
+  copy_if(in_x.typed_data(), out_x->typed_data(), nbytes_f);
+  copy_if(in_y.typed_data(), out_y->typed_data(), nbytes_f);
+  copy_if(in_z.typed_data(), out_z->typed_data(), nbytes_f);
+  copy_if(in_vx.typed_data(), out_vx->typed_data(), nbytes_f);
+  copy_if(in_vy.typed_data(), out_vy->typed_data(), nbytes_f);
+  copy_if(in_yaw.typed_data(), out_yaw->typed_data(), nbytes_f);
+  copy_if(in_v.typed_data(), out_v->typed_data(), nbytes_b);
+  copy_if(in_ts.typed_data(), out_ts->typed_data(), nbytes_i);
+  copy_if(in_l.typed_data(), out_l->typed_data(), nbytes_f);
+  copy_if(in_w.typed_data(), out_w->typed_data(), nbytes_f);
+  copy_if(in_h.typed_data(), out_h->typed_data(), nbytes_f);
+  const float dt2 = static_cast<float>(static_cast<double>(dt) * static_cast<double>(dt));
+  bicycle_step_sdc_only_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
+      out_x->typed_data(), out_y->typed_data(), out_z->typed_data(),
+      out_vx->typed_data(), out_vy->typed_data(), out_yaw->typed_data(),
+      reinterpret_cast<uint8_t*>(out_v->typed_data()), out_ts->typed_data(),
+      out_l->typed_data(), out_w->typed_data(), out_h->typed_data(),
+      reinterpret_cast<const uint8_t*>(log_v.typed_data()), log_ts.typed_data(),
+      act_data.typed_data(), sdc_idx.typed_data(),
+      B, N, T, 0, t_cur_buf.typed_data(),
+      dt, dt2, max_accel, max_steering, normalize_actions, allow_injection);
+  return ffi::Error::Success();
+}
+
 __global__ void state_step_sdc_only_kernel(
     float* __restrict__ sim_x, float* __restrict__ sim_y, float* __restrict__ sim_z,
     float* __restrict__ sim_vx, float* __restrict__ sim_vy, float* __restrict__ sim_yaw,
@@ -4022,13 +4171,14 @@ __global__ void state_step_sdc_only_kernel(
     float* __restrict__ sim_l, float* __restrict__ sim_w, float* __restrict__ sim_h,
     const uint8_t* __restrict__ log_v, const int32_t* __restrict__ log_ts,
     const float* __restrict__ act_data, const int32_t* __restrict__ sdc_idx,
-    int32_t B, int32_t N, int32_t T, int32_t t_raw,
+    int32_t B, int32_t N, int32_t T, int32_t t_raw_val, const int32_t* __restrict__ t_raw_ptr,
     int32_t allow_injection) {
   const int32_t b = static_cast<int32_t>(blockIdx.x) * 256 + threadIdx.x;
   if (b >= B) return;
   const int32_t n = sdc_idx[b];
   if (n < 0) return;
 
+  const int32_t t_raw = (t_raw_ptr != nullptr) ? *t_raw_ptr : t_raw_val;
   const int32_t t_cur = clamp_i32(t_raw, 0, T - 1);
   const int32_t t_next = clamp_i32(t_raw + 1, 0, T - 1);
   const int64_t off = (static_cast<int64_t>(b) * N + n) * T;
@@ -4051,6 +4201,52 @@ __global__ void state_step_sdc_only_kernel(
   sim_l[n_idx] = sim_l[c_idx];
   sim_w[n_idx] = sim_w[c_idx];
   sim_h[n_idx] = sim_h[c_idx];
+}
+
+ffi::Error StateStepSdcOnlyImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F32> in_x, ffi::Buffer<ffi::F32> in_y, ffi::Buffer<ffi::F32> in_z,
+    ffi::Buffer<ffi::F32> in_vx, ffi::Buffer<ffi::F32> in_vy, ffi::Buffer<ffi::F32> in_yaw,
+    ffi::Buffer<ffi::PRED> in_v, ffi::Buffer<ffi::S32> in_ts,
+    ffi::Buffer<ffi::F32> in_l, ffi::Buffer<ffi::F32> in_w, ffi::Buffer<ffi::F32> in_h,
+    ffi::Buffer<ffi::PRED> log_v, ffi::Buffer<ffi::S32> log_ts,
+    ffi::Buffer<ffi::F32> act_data, ffi::Buffer<ffi::S32> sdc_idx, ffi::Buffer<ffi::S32> t_cur_buf,
+    ffi::ResultBuffer<ffi::F32> out_x, ffi::ResultBuffer<ffi::F32> out_y, ffi::ResultBuffer<ffi::F32> out_z,
+    ffi::ResultBuffer<ffi::F32> out_vx, ffi::ResultBuffer<ffi::F32> out_vy, ffi::ResultBuffer<ffi::F32> out_yaw,
+    ffi::ResultBuffer<ffi::PRED> out_v, ffi::ResultBuffer<ffi::S32> out_ts,
+    ffi::ResultBuffer<ffi::F32> out_l, ffi::ResultBuffer<ffi::F32> out_w, ffi::ResultBuffer<ffi::F32> out_h,
+    int32_t allow_injection) {
+  auto d = in_x.dimensions();
+  const int32_t T = static_cast<int32_t>(d[d.size() - 1]);
+  const int32_t N = static_cast<int32_t>(d[d.size() - 2]);
+  const int32_t B = (N > 0 && T > 0) ? static_cast<int32_t>(in_x.element_count() / (static_cast<int64_t>(N) * T)) : 0;
+  if (B <= 0 || N <= 0 || T <= 0) return ffi::Error::Success();
+  const size_t nbytes_f = static_cast<size_t>(in_x.element_count()) * sizeof(float);
+  const size_t nbytes_b = static_cast<size_t>(in_v.element_count());
+  const size_t nbytes_i = static_cast<size_t>(in_ts.element_count()) * sizeof(int32_t);
+  auto copy_if = [&](const void* s, void* dst, size_t nb) {
+    if (s != dst) cudaMemcpyAsync(dst, s, nb, cudaMemcpyDeviceToDevice, stream);
+  };
+  copy_if(in_x.typed_data(), out_x->typed_data(), nbytes_f);
+  copy_if(in_y.typed_data(), out_y->typed_data(), nbytes_f);
+  copy_if(in_z.typed_data(), out_z->typed_data(), nbytes_f);
+  copy_if(in_vx.typed_data(), out_vx->typed_data(), nbytes_f);
+  copy_if(in_vy.typed_data(), out_vy->typed_data(), nbytes_f);
+  copy_if(in_yaw.typed_data(), out_yaw->typed_data(), nbytes_f);
+  copy_if(in_v.typed_data(), out_v->typed_data(), nbytes_b);
+  copy_if(in_ts.typed_data(), out_ts->typed_data(), nbytes_i);
+  copy_if(in_l.typed_data(), out_l->typed_data(), nbytes_f);
+  copy_if(in_w.typed_data(), out_w->typed_data(), nbytes_f);
+  copy_if(in_h.typed_data(), out_h->typed_data(), nbytes_f);
+  state_step_sdc_only_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
+      out_x->typed_data(), out_y->typed_data(), out_z->typed_data(),
+      out_vx->typed_data(), out_vy->typed_data(), out_yaw->typed_data(),
+      reinterpret_cast<uint8_t*>(out_v->typed_data()), out_ts->typed_data(),
+      out_l->typed_data(), out_w->typed_data(), out_h->typed_data(),
+      reinterpret_cast<const uint8_t*>(log_v.typed_data()), log_ts.typed_data(),
+      act_data.typed_data(), sdc_idx.typed_data(),
+      B, N, T, 0, t_cur_buf.typed_data(), allow_injection);
+  return ffi::Error::Success();
 }
 
 __global__ void gather_sdc_xy_kernel(
@@ -4179,7 +4375,7 @@ int32_t WaymaxDirectSliceWindow(
   const int32_t grid = static_cast<int32_t>((total + 255) / 256);
   slice_sim_traj_window_kernel<<<grid, 256, 0, stream>>>(
       sim_x, sim_y, sim_yaw, sim_vx, sim_vy, sim_l, sim_v,
-      out_vals, out_valid, B, N, T, H, w_start);
+      out_vals, out_valid, B, N, T, H, w_start, nullptr);
   return static_cast<int32_t>(cudaGetLastError());
 }
 
@@ -4253,7 +4449,7 @@ int32_t WaymaxDirectBicycleStepSdcOnly(
   bicycle_step_sdc_only_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
       sim_x, sim_y, sim_z, sim_vx, sim_vy, sim_yaw, sim_v, sim_ts,
       sim_l, sim_w, sim_h, log_v, log_ts, act_data, sdc_idx,
-      B, N, T, t_cur, dt, dt2, max_accel, max_steering,
+      B, N, T, t_cur, nullptr, dt, dt2, max_accel, max_steering,
       normalize_actions, allow_injection);
   return static_cast<int32_t>(cudaGetLastError());
 }
@@ -4276,7 +4472,7 @@ int32_t WaymaxDirectStateStepSdcOnly(
   state_step_sdc_only_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
       sim_x, sim_y, sim_z, sim_vx, sim_vy, sim_yaw, sim_v, sim_ts,
       sim_l, sim_w, sim_h, log_v, log_ts, act_data, sdc_idx,
-      B, N, T, t_cur, allow_injection);
+      B, N, T, t_cur, nullptr, allow_injection);
   return static_cast<int32_t>(cudaGetLastError());
 }
 
@@ -4311,7 +4507,8 @@ int32_t WaymaxDirectRgTopk(
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
   rg_topk_kernel<<<B, 256, 0, stream>>>(
       rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_dz, rg_types, rg_ids, rg_valid,
-      ref_xy, out_x, out_y, out_z, out_dx, out_dy, out_dz,
+      ref_xy, nullptr, nullptr, nullptr, nullptr, 0, 0,
+      out_x, out_y, out_z, out_dx, out_dy, out_dz,
       out_types, out_ids, out_valid, B, P, topk);
   return static_cast<int32_t>(cudaGetLastError());
 }
@@ -4887,4 +5084,118 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::F32>>()
         .Ret<ffi::Buffer<ffi::S32>>()
         .Attr<int32_t>("init_steps")
+        .Attr<int32_t>("allow_injection"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    WaymaxSliceWindowFfi, SliceWindowImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::PRED>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::PRED>>()
+        .Attr<int32_t>("H"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    WaymaxRgTopkSdcFfi, RgTopkSdcImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        .Arg<ffi::Buffer<ffi::PRED>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::S32>>()
+        .Ret<ffi::Buffer<ffi::S32>>()
+        .Ret<ffi::Buffer<ffi::PRED>>()
+        .Attr<int32_t>("topk"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    WaymaxBicycleStepSdcOnlyFfi, BicycleStepSdcOnlyImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::PRED>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::PRED>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::PRED>>()
+        .Ret<ffi::Buffer<ffi::S32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Attr<float>("dt")
+        .Attr<float>("max_accel")
+        .Attr<float>("max_steering")
+        .Attr<int32_t>("normalize_actions")
+        .Attr<int32_t>("allow_injection"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    WaymaxStateStepSdcOnlyFfi, StateStepSdcOnlyImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::PRED>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::PRED>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        .Arg<ffi::Buffer<ffi::F32>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::PRED>>()
+        .Ret<ffi::Buffer<ffi::S32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
+        .Ret<ffi::Buffer<ffi::F32>>()
         .Attr<int32_t>("allow_injection"));

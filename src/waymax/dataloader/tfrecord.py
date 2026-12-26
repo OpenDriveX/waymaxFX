@@ -759,12 +759,14 @@ class ExamplesDataset:
   def _iter_impl(self, *, yield_raw_dsts: bool) -> Iterator[Any]:
     # For small takes, iterate directly without background thread.
     if self._take_count is not None and self._take_count <= 2:
+      if self._take_count <= 0:
+        return
       for i, item in enumerate(
           self._batched_stream(yield_raw_dsts=yield_raw_dsts)
       ):
-        if i >= self._take_count:
-          break
         yield item
+        if i + 1 >= self._take_count:
+          break
       return
 
     q: queue.Queue[Any] = queue.Queue(maxsize=self._prefetch_size)

@@ -28,6 +28,11 @@ scenario_compile_args: list[str] = []
 scenario_link_args: list[str] = []
 libraries: list[str] = []
 
+cpu_eval_compile_args: list[str] = []
+cpu_eval_link_args: list[str] = []
+cpu_eval_include_dirs: list[str] = []
+cpu_eval_define_macros: list[tuple[str, str | None]] = []
+
 if sys.platform != 'win32':
   extra_compile_args = [
       '-O3',
@@ -37,12 +42,20 @@ if sys.platform != 'win32':
       f'-ffile-prefix-map={_REPO_ROOT}=.',
   ]
   scenario_compile_args = [*extra_compile_args, '-pthread']
+  cpu_eval_compile_args = [
+      *extra_compile_args,
+      '-std=c++17',
+      '-ffp-contract=off',
+      '-pthread',
+  ]
   libraries = ['m']
   if sys.platform.startswith('linux'):
     extra_link_args = ['-Wl,-s']
     scenario_link_args = ['-Wl,-s', '-pthread']
+    cpu_eval_link_args = ['-Wl,-s', '-pthread']
   else:
     scenario_link_args = ['-pthread']
+    cpu_eval_link_args = ['-pthread']
 
 
 def _find_nvcc() -> str | None:
@@ -174,6 +187,11 @@ class _WaymaxBuildExt(build_ext):
       )
 
 
+_FFI_INC = _find_jax_ffi_include_dir()
+if _FFI_INC:
+  cpu_eval_include_dirs.append(_FFI_INC)
+  cpu_eval_define_macros.append(('WAYMAX_HAVE_XLA_FFI', None))
+
 setup(
     cmdclass={'build_ext': _WaymaxBuildExt},
     ext_modules=[
@@ -192,6 +210,17 @@ setup(
             libraries=libraries,
             extra_compile_args=scenario_compile_args,
             extra_link_args=scenario_link_args,
+        ),
+        Extension(
+            'waymax._cpu_eval_c',
+            sources=['src/waymax/_cpu_eval_c.cpp'],
+            language='c++',
+            optional=True,
+            include_dirs=cpu_eval_include_dirs,
+            define_macros=cpu_eval_define_macros,
+            libraries=libraries,
+            extra_compile_args=cpu_eval_compile_args,
+            extra_link_args=cpu_eval_link_args,
         ),
     ],
 )

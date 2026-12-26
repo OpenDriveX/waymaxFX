@@ -20,6 +20,7 @@ import jax
 import jax.numpy as jnp
 from dm_env import specs
 
+from waymax import _cpu_kernels as _cpuk
 from waymax import _cuda_kernels as _ck
 from waymax import config as _config
 from waymax import datatypes, metrics, rewards
@@ -173,6 +174,123 @@ def _check_fused_sdc_cuda_eligibility(
       return False, 0, (), 0.1, 10.4, 0.3
 
   if not _ck.can_use_cuda_ffi(*f32_arrays):
+    return False, 0, (), 0.1, 10.4, 0.3
+  return True, mask, tuple(custom_names), kim_dt, kim_max_acc, kim_max_steer
+
+
+def _check_fused_sdc_cpu_eligibility(
+    metrics_to_run: Sequence[str],
+    state: datatypes.SimulatorState,
+    *,
+    require_all7: bool = False,
+) -> tuple[bool, int, tuple[str, ...], float, float, float]:
+  """Checks eligibility for fused SDC CPU FFI metrics (algo_exact & math_exact)."""
+  if (
+      state.sim_trajectory.num_objects <= 0
+      or state.sim_trajectory.num_timesteps < 1
+      or state.timestep.shape not in ((), state.shape)
+  ):
+    return False, 0, (), 0.1, 10.4, 0.3
+
+  custom_names: list[str] = []
+  mask = 0
+  reg = _metric_factory._METRICS_REGISTRY
+  for name in metrics_to_run:
+    bit = _ck._METRIC_NAME_TO_BIT.get(name)
+    if bit is not None:
+      mask |= bit
+    else:
+      custom_names.append(name)
+
+  if require_all7:
+    if mask != 0x7F or custom_names:
+      return False, 0, (), 0.1, 10.4, 0.3
+  elif mask == 0:
+    return False, 0, (), 0.1, 10.4, 0.3
+
+  need_offroad = bool(mask & 0x01)
+  need_kim = bool(mask & 0x08)
+  need_route = bool(mask & _ck._ROUTE_METRIC_MASK)
+
+  if need_kim and state.sim_trajectory.num_timesteps < 2:
+    return False, 0, (), 0.1, 10.4, 0.3
+  if need_offroad and (
+      state.roadgraph_points is None or state.roadgraph_points.num_points <= 0
+  ):
+    return False, 0, (), 0.1, 10.4, 0.3
+  if state.roadgraph_points is None:
+    return False, 0, (), 0.1, 10.4, 0.3
+  if need_route:
+    sp = state.sdc_paths
+    if (
+        sp is None
+        or sp.num_paths <= 0
+        or sp.num_points_per_path <= 0
+        or sp.ids.dtype != jnp.int32
+    ):
+      return False, 0, (), 0.1, 10.4, 0.3
+
+  sim_t = state.sim_trajectory
+  log_t = state.log_trajectory
+  rg = state.roadgraph_points
+  f32_arrays: list[jax.Array] = [
+      sim_t.x,
+      sim_t.y,
+      sim_t.z,
+      sim_t.vel_x,
+      sim_t.vel_y,
+      sim_t.yaw,
+      sim_t.length,
+      sim_t.width,
+      log_t.x,
+      log_t.y,
+      rg.x,
+      rg.y,
+      rg.z,
+      rg.dir_x,
+      rg.dir_y,
+  ]
+  if need_route and state.sdc_paths is not None:
+    f32_arrays.extend((
+        state.sdc_paths.x,
+        state.sdc_paths.y,
+        state.sdc_paths.arc_length,
+    ))
+  if any(a.dtype != jnp.float32 for a in f32_arrays):
+    return False, 0, (), 0.1, 10.4, 0.3
+  if rg.ids.dtype != jnp.int32 or rg.types.dtype != jnp.int32:
+    return False, 0, (), 0.1, 10.4, 0.3
+
+  kim_dt, kim_max_acc, kim_max_steer = 0.1, 10.4, 0.3
+  if mask & 0x01 and type(reg.get('offroad')) is not _roadgraph_metrics.OffroadMetric:
+    return False, 0, (), 0.1, 10.4, 0.3
+  if mask & 0x02 and type(reg.get('overlap')) is not _overlap_metrics.OverlapMetric:
+    return False, 0, (), 0.1, 10.4, 0.3
+  if mask & 0x04 and type(reg.get('log_divergence')) is not _imitation_metrics.LogDivergenceMetric:
+    return False, 0, (), 0.1, 10.4, 0.3
+  if mask & 0x08:
+    m_km = reg.get('kinematic_infeasibility')
+    if type(m_km) is not _comfort_metrics.KinematicsInfeasibilityMetric:
+      return False, 0, (), 0.1, 10.4, 0.3
+    kim_dt = float(m_km._dt)
+    kim_max_acc = float(m_km._max_acc)
+    kim_max_steer = float(m_km._max_steering)
+  if mask & 0x10:
+    m_ww = reg.get('sdc_wrongway')
+    if type(m_ww) is not _roadgraph_metrics.WrongWayMetric or m_ww.WRONG_WAY_THRES != 3.5:
+      return False, 0, (), 0.1, 10.4, 0.3
+  if mask & 0x20 and type(reg.get('sdc_progression')) is not _route_metrics.ProgressionMetric:
+    return False, 0, (), 0.1, 10.4, 0.3
+  if mask & 0x40:
+    m_of = reg.get('sdc_off_route')
+    if (
+        type(m_of) is not _route_metrics.OffRouteMetric
+        or m_of.MAX_DISTANCE_TO_ROUTE_PATH != 5
+        or m_of.MAX_RELATIVE_DISTANCE_TO_OFF_ROUTE_PATH != 2
+    ):
+      return False, 0, (), 0.1, 10.4, 0.3
+
+  if not _cpuk.can_use_cpu_ffi(*f32_arrays):
     return False, 0, (), 0.1, 10.4, 0.3
   return True, mask, tuple(custom_names), kim_dt, kim_max_acc, kim_max_steer
 

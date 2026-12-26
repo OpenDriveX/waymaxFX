@@ -1438,8 +1438,9 @@ typedef struct {
   int64_t cur_f32, cur_i32, cur_u8;
   char *sids_buf;
 
-  /* Destination dense arrays (39 pointers) for phase 3 */
-  void *dense_ptrs[39];
+  /* Destination dense arrays (39 or 50 pointers; 39..49 = optional sim_traj) for phase 3 */
+  void *dense_ptrs[50];
+  int has_sim_dense;
   char *dense_sids;
 } BatchJob;
 
@@ -1562,6 +1563,35 @@ static void execute_worker_slice(ScenarioReaderObject *self, int wid) {
             d[36] ? ((uint8_t *)d[36] + i * s_p) : NULL,
             d[37] ? ((float *)d[37] + i * s_p) : NULL,
             d[38] ? ((uint8_t *)d[38] + i * s_pr) : NULL);
+        if (job->has_sim_dense) {
+          /* Fill sim_trajectory directly in L1/L2 while log_traj is hot:
+           * t=0 copied from log_traj, t=1..MAX_T-1 zeroed. */
+          int max_o = job->max_obj;
+          for (int f = 0; f < 9; ++f) {
+            float *dst = (float *)d[39 + f] + i * s_obj;
+            const float *src = (const float *)d[f] + i * s_obj;
+            memset(dst, 0, s_obj * sizeof(float));
+            for (int o = 0; o < max_o; ++o) {
+              dst[(size_t)o * MAX_T] = src[(size_t)o * MAX_T];
+            }
+          }
+          {
+            uint8_t *dst = (uint8_t *)d[48] + i * s_obj;
+            const uint8_t *src = (const uint8_t *)d[9] + i * s_obj;
+            memset(dst, 0, s_obj);
+            for (int o = 0; o < max_o; ++o) {
+              dst[(size_t)o * MAX_T] = src[(size_t)o * MAX_T];
+            }
+          }
+          {
+            int32_t *dst = (int32_t *)d[49] + i * s_obj;
+            const int32_t *src = (const int32_t *)d[10] + i * s_obj;
+            memset(dst, 0, s_obj * sizeof(int32_t));
+            for (int o = 0; o < max_o; ++o) {
+              dst[(size_t)o * MAX_T] = src[(size_t)o * MAX_T];
+            }
+          }
+        }
       }
     }
   }
@@ -2050,7 +2080,7 @@ static PyObject *ScenarioReader_next_batch_compact(ScenarioReaderObject *self, P
 }
 
 /*
- * next_batch_dense(batch_size, dst_buffers_39, pad_last=True, return_sids=False)
+ * next_batch_dense(batch_size, dst_buffers_39_or_50, pad_last=True, return_sids=False)
  * -> (valid_count, sids_or_None)
  */
 static PyObject *ScenarioReader_next_batch_dense(ScenarioReaderObject *self, PyObject *args) {
@@ -2059,21 +2089,23 @@ static PyObject *ScenarioReader_next_batch_dense(ScenarioReaderObject *self, PyO
   if (!PyArg_ParseTuple(args, "iO|pp", &B, &dsts_obj, &pad_last, &return_sids)) {
     return NULL;
   }
-  PyObject *seq = PySequence_Fast(dsts_obj, "dst_buffers must be a sequence of 39 buffers");
+  PyObject *seq = PySequence_Fast(dsts_obj, "dst_buffers must be a sequence of 39 or 50 buffers");
   if (!seq) return NULL;
-  if (PySequence_Fast_GET_SIZE(seq) != 39) {
+  Py_ssize_t n_dst = PySequence_Fast_GET_SIZE(seq);
+  if (n_dst != 39 && n_dst != 50) {
     Py_DECREF(seq);
-    PyErr_SetString(PyExc_ValueError, "Expected exactly 39 destination buffers");
+    PyErr_SetString(PyExc_ValueError, "Expected 39 or 50 destination buffers");
     return NULL;
   }
   if (ensure_batch_cap(self, B) != 0) {
     Py_DECREF(seq);
     return PyErr_NoMemory();
   }
-  Py_buffer bufs[39];
-  int has_buf[39];
+  Py_buffer bufs[50];
+  int has_buf[50];
   memset(has_buf, 0, sizeof(has_buf));
-  for (int k = 0; k < 39; ++k) {
+  memset(self->job.dense_ptrs, 0, sizeof(self->job.dense_ptrs));
+  for (int k = 0; k < (int)n_dst; ++k) {
     PyObject *item = PySequence_Fast_GET_ITEM(seq, k);
     if (item == Py_None) {
       self->job.dense_ptrs[k] = NULL;
@@ -2088,10 +2120,20 @@ static PyObject *ScenarioReader_next_batch_dense(ScenarioReaderObject *self, PyO
     self->job.dense_ptrs[k] = bufs[k].buf;
   }
   Py_DECREF(seq);
+  int has_sim_dense = (n_dst == 50);
+  if (has_sim_dense) {
+    for (int k = 39; k < 50; ++k) {
+      if (self->job.dense_ptrs[k] == NULL) {
+        has_sim_dense = 0;
+        break;
+      }
+    }
+  }
+  self->job.has_sim_dense = has_sim_dense;
 
   char *sids_buf = (char *)malloc((size_t)B * 64);
   if (!sids_buf) {
-    for (int j = 0; j < 39; ++j) if (has_buf[j]) PyBuffer_Release(&bufs[j]);
+    for (int j = 0; j < 50; ++j) if (has_buf[j]) PyBuffer_Release(&bufs[j]);
     return PyErr_NoMemory();
   }
 
@@ -2119,7 +2161,7 @@ static PyObject *ScenarioReader_next_batch_dense(ScenarioReaderObject *self, PyO
   }
   Py_END_ALLOW_THREADS
 
-  for (int j = 0; j < 39; ++j) if (has_buf[j]) PyBuffer_Release(&bufs[j]);
+  for (int j = 0; j < 50; ++j) if (has_buf[j]) PyBuffer_Release(&bufs[j]);
 
   if (err_code < 0) {
     free(sids_buf);
@@ -2230,7 +2272,211 @@ static PyTypeObject ScenarioReaderType = {
     .tp_new = PyType_GenericNew,
 };
 
+/* ---------------- 64-Byte Aligned Recycled Host Slab (Zero-Copy DLPack) ---------------- */
+
+#define ALIGNED_POOL_MAX_SLOTS 16
+
+typedef struct {
+  void *ptr;
+  size_t nbytes;
+} AlignedPoolEntry;
+
+static AlignedPoolEntry g_aligned_pool[ALIGNED_POOL_MAX_SLOTS];
+static int g_aligned_pool_cnt = 0;
+static size_t g_aligned_pool_bytes = 0;
+static size_t g_aligned_pool_max_bytes = (512ULL << 20);
+#if WAYMAX_HAVE_POSIX
+static pthread_mutex_t g_aligned_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+static void *aligned_alloc_64(size_t nbytes) {
+  if (nbytes == 0) nbytes = 64;
+  void *ptr = NULL;
+#if WAYMAX_HAVE_POSIX
+  if (posix_memalign(&ptr, 64, nbytes) != 0) return NULL;
+#elif defined(_WIN32)
+  ptr = _aligned_malloc(nbytes, 64);
+#else
+  ptr = malloc(nbytes);
+#endif
+  return ptr;
+}
+
+static void aligned_free_64(void *ptr) {
+  if (!ptr) return;
+#if defined(_WIN32)
+  _aligned_free(ptr);
+#else
+  free(ptr);
+#endif
+}
+
+static void *aligned_pool_acquire(size_t nbytes) {
+  if (nbytes == 0) nbytes = 64;
+  void *found = NULL;
+#if WAYMAX_HAVE_POSIX
+  pthread_mutex_lock(&g_aligned_pool_mu);
+#endif
+  /* Search from MRU end (back) so hottest cache-warm slab is reused first. */
+  for (int i = g_aligned_pool_cnt - 1; i >= 0; --i) {
+    if (g_aligned_pool[i].nbytes == nbytes) {
+      found = g_aligned_pool[i].ptr;
+      g_aligned_pool_bytes -= nbytes;
+      for (int j = i; j + 1 < g_aligned_pool_cnt; ++j) {
+        g_aligned_pool[j] = g_aligned_pool[j + 1];
+      }
+      g_aligned_pool_cnt--;
+      break;
+    }
+  }
+#if WAYMAX_HAVE_POSIX
+  pthread_mutex_unlock(&g_aligned_pool_mu);
+#endif
+  if (found) return found;
+  return aligned_alloc_64(nbytes);
+}
+
+static void aligned_pool_release(void *ptr, size_t nbytes) {
+  if (!ptr) return;
+  void *evicted[ALIGNED_POOL_MAX_SLOTS];
+  int n_evict = 0;
+  int stored = 0;
+#if WAYMAX_HAVE_POSIX
+  pthread_mutex_lock(&g_aligned_pool_mu);
+#endif
+  if (nbytes > 0 && nbytes <= g_aligned_pool_max_bytes) {
+    /* Evict LRU entries (from index 0) until slot and byte budgets fit. */
+    while (g_aligned_pool_cnt > 0 &&
+           (g_aligned_pool_cnt >= ALIGNED_POOL_MAX_SLOTS ||
+            g_aligned_pool_bytes + nbytes > g_aligned_pool_max_bytes)) {
+      evicted[n_evict++] = g_aligned_pool[0].ptr;
+      g_aligned_pool_bytes -= g_aligned_pool[0].nbytes;
+      for (int j = 0; j + 1 < g_aligned_pool_cnt; ++j) {
+        g_aligned_pool[j] = g_aligned_pool[j + 1];
+      }
+      g_aligned_pool_cnt--;
+    }
+    if (g_aligned_pool_cnt < ALIGNED_POOL_MAX_SLOTS &&
+        g_aligned_pool_bytes + nbytes <= g_aligned_pool_max_bytes) {
+      g_aligned_pool[g_aligned_pool_cnt].ptr = ptr;
+      g_aligned_pool[g_aligned_pool_cnt].nbytes = nbytes;
+      g_aligned_pool_cnt++;
+      g_aligned_pool_bytes += nbytes;
+      stored = 1;
+    }
+  }
+#if WAYMAX_HAVE_POSIX
+  pthread_mutex_unlock(&g_aligned_pool_mu);
+#endif
+  for (int i = 0; i < n_evict; ++i) {
+    aligned_free_64(evicted[i]);
+  }
+  if (!stored) {
+    aligned_free_64(ptr);
+  }
+}
+
+typedef struct {
+  PyObject_HEAD
+  void *ptr;
+  size_t nbytes;
+} AlignedSlabObject;
+
+static void AlignedSlab_dealloc(AlignedSlabObject *self) {
+  if (self->ptr) {
+    aligned_pool_release(self->ptr, self->nbytes);
+    self->ptr = NULL;
+    self->nbytes = 0;
+  }
+  Py_TYPE(self)->tp_free((PyObject *)self);
+}
+
+static int AlignedSlab_getbuffer(AlignedSlabObject *self, Py_buffer *view, int flags) {
+  return PyBuffer_FillInfo(view, (PyObject *)self, self->ptr, (Py_ssize_t)self->nbytes, 0, flags);
+}
+
+static PyBufferProcs AlignedSlab_as_buffer = {
+    .bf_getbuffer = (getbufferproc)AlignedSlab_getbuffer,
+    .bf_releasebuffer = NULL,
+};
+
+static PyTypeObject AlignedSlabType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "waymax.dataloader._womd_scenario_c.AlignedSlab",
+    .tp_basicsize = sizeof(AlignedSlabObject),
+    .tp_dealloc = (destructor)AlignedSlab_dealloc,
+    .tp_as_buffer = &AlignedSlab_as_buffer,
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+};
+
+static PyObject *mod_alloc_aligned_slab(PyObject *Py_UNUSED(self), PyObject *args) {
+  long long nbytes_ll = 0;
+  if (!PyArg_ParseTuple(args, "L", &nbytes_ll)) return NULL;
+  if (nbytes_ll <= 0) {
+    PyErr_SetString(PyExc_ValueError, "nbytes must be positive");
+    return NULL;
+  }
+  size_t nbytes = (size_t)nbytes_ll;
+  void *ptr = aligned_pool_acquire(nbytes);
+  if (!ptr) return PyErr_NoMemory();
+  AlignedSlabObject *obj = PyObject_New(AlignedSlabObject, &AlignedSlabType);
+  if (!obj) {
+    aligned_pool_release(ptr, nbytes);
+    return NULL;
+  }
+  obj->ptr = ptr;
+  obj->nbytes = nbytes;
+  return (PyObject *)obj;
+}
+
+static PyObject *mod_clear_aligned_slab_pool(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(ignored)) {
+#if WAYMAX_HAVE_POSIX
+  pthread_mutex_lock(&g_aligned_pool_mu);
+#endif
+  for (int i = 0; i < g_aligned_pool_cnt; ++i) {
+    aligned_free_64(g_aligned_pool[i].ptr);
+  }
+  g_aligned_pool_cnt = 0;
+  g_aligned_pool_bytes = 0;
+#if WAYMAX_HAVE_POSIX
+  pthread_mutex_unlock(&g_aligned_pool_mu);
+#endif
+  Py_RETURN_NONE;
+}
+
+static PyObject *mod_set_aligned_slab_pool_limit(PyObject *Py_UNUSED(self), PyObject *args) {
+  unsigned long long limit_bytes = 0;
+  if (!PyArg_ParseTuple(args, "K", &limit_bytes)) return NULL;
+  void *evicted[ALIGNED_POOL_MAX_SLOTS];
+  int n_evict = 0;
+#if WAYMAX_HAVE_POSIX
+  pthread_mutex_lock(&g_aligned_pool_mu);
+#endif
+  g_aligned_pool_max_bytes = (size_t)limit_bytes;
+  while (g_aligned_pool_cnt > 0 && g_aligned_pool_bytes > g_aligned_pool_max_bytes) {
+    evicted[n_evict++] = g_aligned_pool[0].ptr;
+    g_aligned_pool_bytes -= g_aligned_pool[0].nbytes;
+    for (int j = 0; j + 1 < g_aligned_pool_cnt; ++j) {
+      g_aligned_pool[j] = g_aligned_pool[j + 1];
+    }
+    g_aligned_pool_cnt--;
+  }
+#if WAYMAX_HAVE_POSIX
+  pthread_mutex_unlock(&g_aligned_pool_mu);
+#endif
+  for (int i = 0; i < n_evict; ++i) {
+    aligned_free_64(evicted[i]);
+  }
+  Py_RETURN_NONE;
+}
+
 static PyMethodDef module_methods[] = {
+    {"alloc_aligned_slab", mod_alloc_aligned_slab, METH_VARARGS,
+     "Allocates or reuses a 64-byte-aligned host slab supporting the buffer protocol."},
+    {"clear_aligned_slab_pool", mod_clear_aligned_slab_pool, METH_NOARGS,
+     "Frees all cached 64-byte-aligned host slabs."},
+    {"set_aligned_slab_pool_limit", mod_set_aligned_slab_pool_limit, METH_VARARGS,
+     "Sets maximum total byte capacity of the recycled host slab pool (with LRU eviction)."},
     {NULL, NULL, 0, NULL}
 };
 
@@ -2252,11 +2498,18 @@ PyMODINIT_FUNC PyInit__womd_scenario_c(void) {
   g_scen_has_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
 #endif
   if (PyType_Ready(&ScenarioReaderType) < 0) return NULL;
+  if (PyType_Ready(&AlignedSlabType) < 0) return NULL;
   PyObject *m = PyModule_Create(&womd_scenario_c_module);
   if (!m) return NULL;
   Py_INCREF(&ScenarioReaderType);
   if (PyModule_AddObject(m, "ScenarioReader", (PyObject *)&ScenarioReaderType) < 0) {
     Py_DECREF(&ScenarioReaderType);
+    Py_DECREF(m);
+    return NULL;
+  }
+  Py_INCREF(&AlignedSlabType);
+  if (PyModule_AddObject(m, "AlignedSlab", (PyObject *)&AlignedSlabType) < 0) {
+    Py_DECREF(&AlignedSlabType);
     Py_DECREF(m);
     return NULL;
   }
