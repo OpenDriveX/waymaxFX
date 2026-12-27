@@ -961,6 +961,20 @@ class HardwareAdaptiveTest(test_utils.TestCase):
         hardware.recommend_runtime_config(hardware=p_dis).batch_size, 16
     )
 
+  def test_floor_power_of_2_non_finite_returns_min_val(self):
+    """_floor_power_of_2 handles nan, +inf, and -inf cleanly without crashing."""
+    for min_val in (1, 4):
+      for bad in (float('nan'), float('inf'), float('-inf')):
+        self.assertEqual(
+            hardware._floor_power_of_2(bad, min_val=min_val), min_val
+        )
+        self.assertEqual(
+            hardware._align_batch_size(bad, min_val=min_val), min_val
+        )
+    self.assertEqual(hardware._floor_power_of_2(0.5, min_val=4), 4)
+    self.assertEqual(hardware._floor_power_of_2(10.0, min_val=1), 8)
+    self.assertEqual(hardware._floor_power_of_2(1024.0, max_val=512), 512)
+
 
 if __name__ == '__main__':
   unittest.main()
