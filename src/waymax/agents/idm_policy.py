@@ -211,26 +211,21 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
         )
         sp_b = jnp.broadcast_to(speed[..., jnp.newaxis, :], pair_valid.shape)
 
+        def _step_sat(xk: jax.Array, yk: jax.Array) -> jax.Array:
+          dx, dy = xb - xk, yb - yk
+          return (
+              pair_valid
+              & (jnp.abs(dx * ca + dy * sa) < ra1)
+              & (jnp.abs(-dx * sa + dy * ca) < ra2)
+              & (jnp.abs(dx * cb + dy * sb) < rb1)
+              & (jnp.abs(-dx * sb + dy * cb) < rb2)
+          )
+
         if num_pts <= 32:
           k_first = jnp.full(pair_valid.shape, inf_k, dtype=jnp.int32)
           for k in range(num_pts + 1):
-            if k == 0:
-              xk = xa
-              yk = ya
-            else:
-              sk_k = spacings[k]
-              xk = ca * sk_k + xa
-              yk = sa * sk_k + ya
-            dx = xb - xk
-            dy = yb - yk
-            ov = (
-                pair_valid
-                & (jnp.abs(dx * ca + dy * sa) < ra1)
-                & (jnp.abs(-dx * sa + dy * ca) < ra2)
-                & (jnp.abs(dx * cb + dy * sb) < rb1)
-                & (jnp.abs(-dx * sb + dy * cb) < rb2)
-            )
-            k_first = jnp.where((k_first == inf_k) & ov, jnp.int32(k), k_first)
+            xk, yk = (xa, ya) if k == 0 else (ca * spacings[k] + xa, sa * spacings[k] + ya)
+            k_first = jnp.where((k_first == inf_k) & _step_sat(xk, yk), jnp.int32(k), k_first)
 
           sp_fin = jnp.isfinite(speed)[..., jnp.newaxis, :]
           k_vel = jnp.where(sp_fin, k_first, inf_k)
@@ -244,13 +239,10 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
             pa, v_a = a
             pb, v_b = b
             kd = jax.lax.min(pa >> jnp.int32(8), pb >> jnp.int32(8))
-            kv_a = pa & jnp.int32(0xFF)
-            kv_b = pb & jnp.int32(0xFF)
+            kv_a, kv_b = pa & jnp.int32(0xFF), pb & jnp.int32(0xFF)
             kv = jax.lax.min(kv_a, kv_b)
             v = jnp.where(
-                kv_a < kv_b,
-                v_a,
-                jnp.where(kv_b < kv_a, v_b, jax.lax.min(v_a, v_b)),
+                kv_a < kv_b, v_a, jnp.where(kv_b < kv_a, v_b, jax.lax.min(v_a, v_b))
             )
             return (kd << jnp.int32(8)) | kv, v
 
@@ -289,15 +281,7 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
             k_idx, sk_k = ks
             xk = jnp.where(k_idx == 0, xa, ca * sk_k + xa)
             yk = jnp.where(k_idx == 0, ya, sa * sk_k + ya)
-            dx = xb - xk
-            dy = yb - yk
-            ov = (
-                pair_valid
-                & (jnp.abs(dx * ca + dy * sa) < ra1)
-                & (jnp.abs(-dx * sa + dy * ca) < ra2)
-                & (jnp.abs(dx * cb + dy * sb) < rb1)
-                & (jnp.abs(-dx * sb + dy * cb) < rb2)
-            )
+            ov = _step_sat(xk, yk)
             vel_k = jnp.where(ov & jnp.isfinite(sp_b), sp_b, jnp.inf)
             if _ck._has_ad_tracer((vel_k,)):
               any_k = jnp.any(ov, axis=-1)

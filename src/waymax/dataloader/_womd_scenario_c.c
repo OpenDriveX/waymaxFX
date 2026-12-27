@@ -1045,6 +1045,25 @@ static inline int64_t atomic_bump_i64(int64_t *ptr, int64_t delta) {
 #endif
 }
 
+static inline int rg_step_and_written(int cnt, int rem, int *out_step) {
+  int step = 1;
+  if (cnt > rem) {
+    if (rem < 2) { *out_step = 1; return 0; }
+    step = (cnt + rem - 1) / rem;
+  }
+  int w = (cnt + step - 1) / step;
+  if (w > rem) w = rem;
+  *out_step = step;
+  return w;
+}
+
+static inline uint8_t track_ooi_flag(const ParsedMeta *pm, int32_t track_id) {
+  for (int k = 0; k < pm->n_ooi; ++k) {
+    if (pm->ooi_ids[k] == track_id) return 1;
+  }
+  return 0;
+}
+
 static int decode_one_to_slab_direct(
     const uint8_t *buf, size_t len,
     int b, int eff_B,
@@ -1071,19 +1090,8 @@ static int decode_one_to_slab_direct(
   /* Count exact roadgraph features/points and lane paths/points. */
   int rg_cur = 0, rg_fc = 0;
   for (int i = 0; i < n_feats && rg_cur < max_rg; ++i) {
-    int cnt = feats[i].pt_cnt;
-    int rem = max_rg - rg_cur;
-    int step = 1;
-    if (cnt > rem) {
-      if (rem < 2) break;
-      step = (cnt + rem - 1) / rem;
-    }
-    int written = (cnt + step - 1) / step;
-    if (written > rem) written = rem;
-    if (written > 0) {
-      rg_cur += written;
-      rg_fc++;
-    }
+    int step = 1, written = rg_step_and_written(feats[i].pt_cnt, max_rg - rg_cur, &step);
+    if (written > 0) { rg_cur += written; rg_fc++; }
   }
 
   int pp_fc = 0, pp_pc = 0;
@@ -1146,14 +1154,10 @@ static int decode_one_to_slab_direct(
     if (is_sdc) sdc_slot = slot;
     i_tr_id[slot] = tr->track_id;
     i_tr_type[slot] = tr->obj_type;
-    uint8_t ooi = 0;
-    for (int k = 0; k < pm.n_ooi; ++k) {
-      if (pm.ooi_ids[k] == tr->track_id) { ooi = 1; break; }
-    }
     u_tr_flags[slot] = (uint8_t)((is_sdc ? 1u : 0u) |
                                  (ws->ttp_flag[ti] ? 2u : 0u) |
                                  (tr->any_valid ? 4u : 0u) |
-                                 (ooi ? 8u : 0u));
+                                 (track_ooi_flag(&pm, tr->track_id) ? 8u : 0u));
     if (tr->cnt_v > 0) {
       float inv_c = (float)tr->cnt_v;
       f_tr_lwh[slot * 3 + 0] = tr->sum_l / inv_c;
@@ -1183,28 +1187,20 @@ static int decode_one_to_slab_direct(
 
   int out_pt = 0, out_f = 0;
   for (int i = 0; i < n_feats && out_pt < max_rg; ++i) {
-    int off = feats[i].pt_off, cnt = feats[i].pt_cnt;
-    int rem = max_rg - out_pt;
-    int step = 1;
-    if (cnt > rem) {
-      if (rem < 2) break;
-      step = (cnt + rem - 1) / rem;
-    }
+    int off = feats[i].pt_off, cnt = feats[i].pt_cnt, rem = max_rg - out_pt, step = 1;
+    int written = rg_step_and_written(cnt, rem, &step);
+    if (written == 0) break;
     int base = out_pt;
-    int written = 0;
     if (step == 1) {
-      written = (cnt < rem) ? cnt : rem;
       memcpy(f_rg_x + out_pt, pts_x + off, (size_t)written * sizeof(float));
       memcpy(f_rg_y + out_pt, pts_y + off, (size_t)written * sizeof(float));
       memcpy(f_rg_z + out_pt, pts_z + off, (size_t)written * sizeof(float));
       out_pt += written;
     } else {
-      for (int k = 0; k < cnt && out_pt < max_rg; k += step) {
+      for (int k = 0; k < cnt && out_pt < max_rg; k += step, ++out_pt) {
         f_rg_x[out_pt] = pts_x[off + k];
         f_rg_y[out_pt] = pts_y[off + k];
         f_rg_z[out_pt] = pts_z[off + k];
-        out_pt++;
-        written++;
       }
     }
     if (written > 0) {
@@ -1309,11 +1305,7 @@ static void decode_one_to_dense(
     m_is_sdc[slot] = (uint8_t)(ti == pm.sdc_idx);
     m_is_modeled[slot] = ws->ttp_flag[ti];
     m_is_valid[slot] = tr->any_valid;
-    uint8_t ooi = 0;
-    for (int k = 0; k < pm.n_ooi; ++k) {
-      if (pm.ooi_ids[k] == tr->track_id) { ooi = 1; break; }
-    }
-    m_ooi[slot] = ooi;
+    m_ooi[slot] = track_ooi_flag(&pm, tr->track_id);
     float ml = tr->cnt_v > 0 ? tr->sum_l / (float)tr->cnt_v : 0.0f;
     float mw = tr->cnt_v > 0 ? tr->sum_w / (float)tr->cnt_v : 0.0f;
     float mh = tr->cnt_v > 0 ? tr->sum_h / (float)tr->cnt_v : 0.0f;
@@ -1345,17 +1337,12 @@ static void decode_one_to_dense(
 
   int rg_cur = 0;
   for (int i = 0; i < pm.n_feats && rg_cur < max_rg; ++i) {
-    int off = feats[i].pt_off, cnt = feats[i].pt_cnt;
-    int rem = max_rg - rg_cur;
-    int step = 1;
-    if (cnt > rem) {
-      if (rem < 2) break;
-      step = (cnt + rem - 1) / rem;
-    }
+    int off = feats[i].pt_off, cnt = feats[i].pt_cnt, rem = max_rg - rg_cur, step = 1;
+    int written = rg_step_and_written(cnt, rem, &step);
+    if (written == 0) break;
     int base = rg_cur;
-    int written = 0;
     int32_t ft = feats[i].wm_type, fid = feats[i].id;
-    for (int k = 0; k < cnt && rg_cur < max_rg; k += step) {
+    for (int k = 0; k < cnt && rg_cur < max_rg; k += step, ++rg_cur) {
       rg_x[rg_cur] = pts_x[off + k];
       rg_y[rg_cur] = pts_y[off + k];
       rg_z[rg_cur] = pts_z[off + k];
@@ -1363,8 +1350,6 @@ static void decode_one_to_dense(
       rg_type[rg_cur] = ft;
       rg_id[rg_cur] = fid;
       rg_valid[rg_cur] = 1;
-      rg_cur++;
-      written++;
     }
     if (written >= 2) {
       for (int k = 0; k < written - 1; ++k) {
@@ -2162,6 +2147,18 @@ static int run_compact_direct_into_slabs(
   return 0;
 }
 
+static PyObject *build_sids_pylist(const char *sids_buf, int count) {
+  PyObject *lst = PyList_New(count);
+  if (!lst) return NULL;
+  for (int i = 0; i < count; ++i) {
+    const char *p = sids_buf + (size_t)i * 64;
+    PyObject *s = PyUnicode_DecodeUTF8(p, strlen(p), "replace");
+    if (!s) { Py_DECREF(lst); return NULL; }
+    PyList_SET_ITEM(lst, i, s);
+  }
+  return lst;
+}
+
 /*
  * next_batch_compact(batch_size, slab_f32, slab_i32, slab_u8, pad_last=True, return_sids=False)
  * -> (valid_count, used_f32, used_i32, used_u8, sids_or_None)
@@ -2223,22 +2220,8 @@ static PyObject *ScenarioReader_next_batch_compact(ScenarioReaderObject *self, P
   if (valid_count == 0) {
     return Py_BuildValue("(iLLLO)", 0, 0LL, 0LL, 0LL, Py_None);
   }
-  PyObject *sids_obj = Py_None;
-  if (return_sids) {
-    sids_obj = PyList_New(valid_count);
-    if (!sids_obj) return NULL;
-    for (int i = 0; i < valid_count; ++i) {
-      const char *p = self->sids_buf + (size_t)i * 64;
-      PyObject *s = PyUnicode_DecodeUTF8(p, strlen(p), "replace");
-      if (!s) {
-        Py_DECREF(sids_obj);
-        return NULL;
-      }
-      PyList_SET_ITEM(sids_obj, i, s);
-    }
-  } else {
-    Py_INCREF(Py_None);
-  }
+  PyObject *sids_obj = return_sids ? build_sids_pylist(self->sids_buf, valid_count) : Py_NewRef(Py_None);
+  if (!sids_obj) return NULL;
   PyObject *res = Py_BuildValue("(iLLLN)", valid_count, (long long)used_f32,
                                 (long long)used_i32, (long long)used_u8, sids_obj);
   return res;
@@ -2333,27 +2316,9 @@ static PyObject *ScenarioReader_next_batch_dense(ScenarioReaderObject *self, PyO
     PyErr_Format(PyExc_RuntimeError, "ScenarioReader dense error code=%d", err_code);
     return NULL;
   }
-  PyObject *sids_obj = Py_None;
-  if (return_sids && valid_count > 0) {
-    sids_obj = PyList_New(valid_count);
-    if (!sids_obj) {
-      free(sids_buf);
-      return NULL;
-    }
-    for (int i = 0; i < valid_count; ++i) {
-      const char *p = sids_buf + (size_t)i * 64;
-      PyObject *s = PyUnicode_DecodeUTF8(p, strlen(p), "replace");
-      if (!s) {
-        free(sids_buf);
-        Py_DECREF(sids_obj);
-        return NULL;
-      }
-      PyList_SET_ITEM(sids_obj, i, s);
-    }
-  } else {
-    Py_INCREF(Py_None);
-  }
+  PyObject *sids_obj = (return_sids && valid_count > 0) ? build_sids_pylist(sids_buf, valid_count) : Py_NewRef(Py_None);
   free(sids_buf);
+  if (!sids_obj) return NULL;
   return Py_BuildValue("(iN)", valid_count, sids_obj);
 }
 
@@ -2398,18 +2363,7 @@ static PyObject *ScenarioReader_last_sids(ScenarioReaderObject *self, PyObject *
   int valid_count = 0;
   if (!PyArg_ParseTuple(args, "i", &valid_count)) return NULL;
   if (valid_count < 0 || valid_count > self->last_valid_count) valid_count = self->last_valid_count;
-  PyObject *lst = PyList_New(valid_count);
-  if (!lst) return NULL;
-  for (int i = 0; i < valid_count; ++i) {
-    const char *p = self->sids_buf + (size_t)i * 64;
-    PyObject *s = PyUnicode_DecodeUTF8(p, strlen(p), "replace");
-    if (!s) {
-      Py_DECREF(lst);
-      return NULL;
-    }
-    PyList_SET_ITEM(lst, i, s);
-  }
-  return lst;
+  return build_sids_pylist(self->sids_buf, valid_count);
 }
 
 static PyMethodDef ScenarioReader_methods[] = {

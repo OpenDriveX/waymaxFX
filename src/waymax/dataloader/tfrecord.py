@@ -93,6 +93,44 @@ def _unbatch_item(
     yield {k: v[i] for k, v in item.items()}
 
 
+def _open_mmap_readonly(path: str, *, seq_advise: bool = True) -> tuple[mmap.mmap | None, int]:
+  fsize = 0
+  with open(path, 'rb') as f:
+    try:
+      fsize = os.fstat(f.fileno()).st_size
+      if fsize > 0:
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        if seq_advise and hasattr(mm, 'madvise') and hasattr(mmap, 'MADV_SEQUENTIAL'):
+          try:
+            mm.madvise(mmap.MADV_SEQUENTIAL)
+          except (OSError, ValueError):
+            pass
+        return mm, fsize
+    except (OSError, ValueError):
+      pass
+  return None, fsize
+
+
+def _close_mmap_res(res: tuple[mmap.mmap, memoryview]) -> None:
+  mm_obj, mv_obj = res
+  try:
+    mv_obj.release()
+  finally:
+    mm_obj.close()
+
+
+def _next_mmap_slice(
+    mm: mmap.mmap, mv_file: memoryview, pos: int, fsize: int, path: str
+) -> tuple[memoryview, int]:
+  if pos + 12 > fsize:
+    raise EOFError(f'Truncated TFRecord header in {path!r}')
+  length = struct.unpack_from('<Q', mm, pos)[0]
+  end_pos = pos + 16 + length
+  if end_pos > fsize:
+    raise EOFError(f'Truncated TFRecord payload in {path!r}')
+  return mv_file[pos + 12 : pos + 12 + length], end_pos
+
+
 class ExamplesDataset:
   """Lightweight TF-free dataset supporting the ``tf.data.Dataset`` subset used by Waymax."""
 
@@ -236,18 +274,12 @@ class ExamplesDataset:
     rec_mvs: list[memoryview] = []
     finished_mmaps: list[tuple[mmap.mmap, memoryview]] = []
     cur_res: tuple[mmap.mmap, memoryview] | None = None
-    use_pool = self._num_workers > 1 and bs >= 2
     pool: ThreadPoolExecutor | None = (
-        ThreadPoolExecutor(max_workers=self._num_workers) if use_pool else None
+        ThreadPoolExecutor(max_workers=self._num_workers)
+        if self._num_workers > 1 and bs >= 2
+        else None
     )
     buf_pool = self._recycle_pool if yield_raw_dsts else None
-
-    def _close_res(res: tuple[mmap.mmap, memoryview]) -> None:
-      mm_obj, mv_obj = res
-      try:
-        mv_obj.release()
-      finally:
-        mm_obj.close()
 
     def _release_recs() -> None:
       rec_buf.clear()
@@ -256,7 +288,7 @@ class ExamplesDataset:
 
     def _flush_finished() -> None:
       while finished_mmaps:
-        _close_res(finished_mmaps.pop())
+        _close_mmap_res(finished_mmaps.pop())
 
     def _emit_batch(is_full: bool) -> Any:
       batch = batch_filler(
@@ -279,30 +311,11 @@ class ExamplesDataset:
         for path in self._files:
           if stop_event is not None and stop_event.is_set():
             return
-          mm: mmap.mmap | None = None
-          mv_file: memoryview | None = None
-          fsize = 0
           if single_file_reuse and cached_single is not None:
             mm, mv_file, fsize = cached_single
           else:
-            with open(path, 'rb') as f:
-              try:
-                fsize = os.fstat(f.fileno()).st_size
-                if fsize > 0:
-                  mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-                  if hasattr(mm, 'madvise') and hasattr(mmap, 'MADV_SEQUENTIAL'):
-                    try:
-                      mm.madvise(mmap.MADV_SEQUENTIAL)
-                    except (OSError, ValueError):
-                      pass
-              except (OSError, ValueError):
-                mm = None
-            if (
-                fsize == 0
-                and mm is None
-                and os.path.isfile(path)
-                and os.path.getsize(path) == 0
-            ):
+            mm, fsize = _open_mmap_readonly(path, seq_advise=True)
+            if fsize == 0 and mm is None and os.path.isfile(path) and os.path.getsize(path) == 0:
               continue
             if mm is None:
               for raw in iter_tfrecord_bytes([path]):
@@ -314,31 +327,18 @@ class ExamplesDataset:
             cur_res = (mm, mv_file)
             if single_file_reuse:
               cached_single = (mm, mv_file, fsize)
-          assert mv_file is not None
           pos = 0
           while pos < fsize:
             if stop_event is not None and stop_event.is_set():
               return
-            if pos + 12 > fsize:
-              raise EOFError(f'Truncated TFRecord header in {path!r}')
-            length = struct.unpack_from('<Q', mm, pos)[0]
-            end_pos = pos + 16 + length
-            if end_pos > fsize:
-              raise EOFError(f'Truncated TFRecord payload in {path!r}')
-            rec_mv = mv_file[pos + 12 : pos + 12 + length]
+            rec_mv, pos = _next_mmap_slice(mm, mv_file, pos, fsize, path)
             rec_mvs.append(rec_mv)
             rec_buf.append(rec_mv)
-            pos = end_pos
             if len(rec_buf) == bs:
               yield _emit_batch(is_full=True)
-          if not single_file_reuse:
-            done_res = cur_res
-            cur_res = None
-            if done_res is not None:
-              if not rec_mvs:
-                _close_res(done_res)
-              else:
-                finished_mmaps.append(done_res)
+          if not single_file_reuse and cur_res is not None:
+            done_res, cur_res = cur_res, None
+            (_close_mmap_res if not rec_mvs else finished_mmaps.append)(done_res)
         epoch += 1
 
       if rec_buf and not self._drop_remainder:
@@ -353,7 +353,7 @@ class ExamplesDataset:
           _flush_finished()
         finally:
           if cur_res is not None:
-            _close_res(cur_res)
+            _close_mmap_res(cur_res)
 
   def _shuffled_direct_batched_stream(
       self,
@@ -466,29 +466,12 @@ class ExamplesDataset:
         for path in self._files:
           if stop_event is not None and stop_event.is_set():
             return
-          mm: mmap.mmap | None = None
-          fsize = 0
-          if len(active_handles) < max_open_mmaps:
-            with open(path, 'rb') as f:
-              try:
-                fsize = os.fstat(f.fileno()).st_size
-                if fsize > 0:
-                  mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-                  if hasattr(mm, 'madvise') and hasattr(
-                      mmap, 'MADV_SEQUENTIAL'
-                  ):
-                    try:
-                      mm.madvise(mmap.MADV_SEQUENTIAL)
-                    except (OSError, ValueError):
-                      pass
-              except (OSError, ValueError):
-                mm = None
-          if (
-              fsize == 0
-              and mm is None
-              and os.path.isfile(path)
-              and os.path.getsize(path) == 0
-          ):
+          mm, fsize = (
+              _open_mmap_readonly(path, seq_advise=True)
+              if len(active_handles) < max_open_mmaps
+              else (None, 0)
+          )
+          if fsize == 0 and mm is None and os.path.isfile(path) and os.path.getsize(path) == 0:
             continue
           if mm is None:
             for raw in iter_tfrecord_bytes([path]):
@@ -500,15 +483,8 @@ class ExamplesDataset:
           try:
             pos = 0
             while pos < fsize:
-              if pos + 12 > fsize:
-                raise EOFError(f'Truncated TFRecord header in {path!r}')
-              length = struct.unpack_from('<Q', mm, pos)[0]
-              end_pos = pos + 16 + length
-              if end_pos > fsize:
-                raise EOFError(f'Truncated TFRecord payload in {path!r}')
-              rec_mv = mv_file[pos + 12 : pos + 12 + length]
+              rec_mv, pos = _next_mmap_slice(mm, mv_file, pos, fsize, path)
               handle[2] += 1
-              pos = end_pos
               yield (rec_mv, handle)
           finally:
             _decref(handle)
@@ -589,16 +565,9 @@ class ExamplesDataset:
     finished_mmaps: list[tuple[mmap.mmap, memoryview]] = []
     cur_res: tuple[mmap.mmap, memoryview] | None = None
 
-    def _close_res(res: tuple[mmap.mmap, memoryview]) -> None:
-      mm_obj, mv_obj = res
-      try:
-        mv_obj.release()
-      finally:
-        mm_obj.close()
-
     def _flush_finished() -> None:
       while finished_mmaps:
-        _close_res(finished_mmaps.pop())
+        _close_mmap_res(finished_mmaps.pop())
 
     try:
       epoch = 0
@@ -606,21 +575,8 @@ class ExamplesDataset:
         for path in self._files:
           if stop_event is not None and stop_event.is_set():
             return
-          mm: mmap.mmap | None = None
-          fsize = 0
-          with open(path, 'rb') as f:
-            try:
-              fsize = os.fstat(f.fileno()).st_size
-              if fsize > 0:
-                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-            except (OSError, ValueError):
-              mm = None
-          if (
-              fsize == 0
-              and mm is None
-              and os.path.isfile(path)
-              and os.path.getsize(path) == 0
-          ):
+          mm, fsize = _open_mmap_readonly(path, seq_advise=False)
+          if fsize == 0 and mm is None and os.path.isfile(path) and os.path.getsize(path) == 0:
             continue
           if mm is None:
             for raw in iter_tfrecord_bytes([path]):
@@ -637,30 +593,18 @@ class ExamplesDataset:
           while pos < fsize:
             if stop_event is not None and stop_event.is_set():
               return
-            if pos + 12 > fsize:
-              raise EOFError(f'Truncated TFRecord header in {path!r}')
-            length = struct.unpack_from('<Q', mm, pos)[0]
-            end_pos = pos + 16 + length
-            if end_pos > fsize:
-              raise EOFError(f'Truncated TFRecord payload in {path!r}')
-            rec_mv = mv_file[pos + 12 : pos + 12 + length]
+            rec_mv, pos = _next_mmap_slice(mm, mv_file, pos, fsize, path)
             try:
               buf.append(self._preprocess_fn(rec_mv))
             finally:
               rec_mv.release()
-            pos = end_pos
             if len(buf) == bs:
               stacked = _stack_batch(buf)
               buf.clear()
               _flush_finished()
               yield stacked
-          # File finished: close immediately if no pending views remain in buf.
-          done_res = cur_res
-          cur_res = None
-          if not buf:
-            _close_res(done_res)
-          else:
-            finished_mmaps.append(done_res)
+          done_res, cur_res = cur_res, None
+          (_close_mmap_res if not buf else finished_mmaps.append)(done_res)
         epoch += 1
 
       if buf and not self._drop_remainder:
@@ -672,7 +616,7 @@ class ExamplesDataset:
       buf.clear()
       _flush_finished()
       if cur_res is not None:
-        _close_res(cur_res)
+        _close_mmap_res(cur_res)
 
   def _batched_stream(
       self,

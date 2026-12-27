@@ -121,67 +121,66 @@ static __attribute__((target("avx2"))) inline uint32_t avx2_road_edge_mask8(
   return out;
 }
 
-static __attribute__((target("avx2,fma"))) void avx2_fma_scan_topk_cell(
-    const float* px, const float* py, const int32_t* pidx,
-    int32_t s0, int32_t s1,
-    float rx, float ry, float tau_f, uint32_t tau_u32,
-    std::vector<uint64_t>& cand) {
-  const __m256 vrx = _mm256_set1_ps(rx);
-  const __m256 vry = _mm256_set1_ps(ry);
-  const __m256 vtau = _mm256_set1_ps(tau_f);
-  const bool finite_tau = std::isfinite(tau_f);
-  int32_t i = s0;
-  for (; i + 8 <= s1; i += 8) {
-    __m256 vx = _mm256_loadu_ps(px + i);
-    __m256 vy = _mm256_loadu_ps(py + i);
-    __m256 dx = _mm256_sub_ps(vrx, vx);
-    __m256 dy = _mm256_sub_ps(vry, vy);
-    __m256 d2 = _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy));
-    if (finite_tau) {
-      int mask = _mm256_movemask_ps(_mm256_cmp_ps(d2, vtau, _CMP_LE_OQ));
-      if (mask == 0) continue;
-      alignas(32) float buf[8];
-      _mm256_store_ps(buf, d2);
-      while (mask != 0) {
-        int bit = __builtin_ctz(static_cast<uint32_t>(mask));
-        mask &= mask - 1;
-        float v = buf[bit];
-        if (std::isfinite(v)) {
-          uint32_t k;
-          float vp = v + 0.0f;
-          std::memcpy(&k, &vp, 4);
-          if (k <= tau_u32) {
-            cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i + bit]));
-          }
-        }
-      }
-    } else {
-      alignas(32) float buf[8];
-      _mm256_store_ps(buf, d2);
-      for (int bit = 0; bit < 8; ++bit) {
-        float v = buf[bit];
-        if (std::isfinite(v)) {
-          uint32_t k;
-          float vp = v + 0.0f;
-          std::memcpy(&k, &vp, 4);
-          cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i + bit]));
-        }
-      }
-    }
+#define WM_DEF_SCAN_TOPK_CELL(NAME, TARGET_ATTR, SUB_X, SUB_Y, D2_VEC, D2_SCALAR)         \
+  static __attribute__((target(TARGET_ATTR))) void NAME(                                  \
+      const float* px, const float* py, const int32_t* pidx, int32_t s0, int32_t s1,      \
+      float rx, float ry, float tau_f, uint32_t tau_u32, std::vector<uint64_t>& cand) {   \
+    const __m256 vrx = _mm256_set1_ps(rx), vry = _mm256_set1_ps(ry);                      \
+    const __m256 vtau = _mm256_set1_ps(tau_f);                                            \
+    const bool finite_tau = std::isfinite(tau_f);                                         \
+    int32_t i = s0;                                                                       \
+    for (; i + 8 <= s1; i += 8) {                                                         \
+      __m256 vx = _mm256_loadu_ps(px + i), vy = _mm256_loadu_ps(py + i);                  \
+      __m256 dx = SUB_X, dy = SUB_Y;                                                      \
+      __m256 d2 = D2_VEC;                                                                 \
+      alignas(32) float buf[8];                                                           \
+      if (finite_tau) {                                                                   \
+        int mask = _mm256_movemask_ps(_mm256_cmp_ps(d2, vtau, _CMP_LE_OQ));               \
+        if (mask == 0) continue;                                                          \
+        _mm256_store_ps(buf, d2);                                                         \
+        while (mask != 0) {                                                               \
+          int bit = __builtin_ctz(static_cast<uint32_t>(mask));                           \
+          mask &= mask - 1;                                                               \
+          float v = buf[bit];                                                             \
+          if (std::isfinite(v)) {                                                         \
+            uint32_t k; float vp = v + 0.0f; std::memcpy(&k, &vp, 4);                     \
+            if (k <= tau_u32)                                                             \
+              cand.push_back((static_cast<uint64_t>(k) << 32) |                           \
+                             static_cast<uint32_t>(pidx[i + bit]));                       \
+          }                                                                               \
+        }                                                                                 \
+      } else {                                                                            \
+        _mm256_store_ps(buf, d2);                                                         \
+        for (int bit = 0; bit < 8; ++bit) {                                               \
+          float v = buf[bit];                                                             \
+          if (std::isfinite(v)) {                                                         \
+            uint32_t k; float vp = v + 0.0f; std::memcpy(&k, &vp, 4);                     \
+            cand.push_back((static_cast<uint64_t>(k) << 32) |                             \
+                           static_cast<uint32_t>(pidx[i + bit]));                         \
+          }                                                                               \
+        }                                                                                 \
+      }                                                                                   \
+    }                                                                                     \
+    for (; i < s1; ++i) {                                                                 \
+      float d2 = D2_SCALAR;                                                               \
+      if (std::isfinite(d2) && (!finite_tau || d2 <= tau_f)) {                            \
+        uint32_t k; float vp = d2 + 0.0f; std::memcpy(&k, &vp, 4);                        \
+        if (k <= tau_u32)                                                                 \
+          cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i])); \
+      }                                                                                   \
+    }                                                                                     \
   }
-  for (; i < s1; ++i) {
-    float dx = rx - px[i], dy = ry - py[i];
-    float d2 = std::fmaf(dx, dx, dy * dy);
-    if (std::isfinite(d2) && (!finite_tau || d2 <= tau_f)) {
-      uint32_t k;
-      float vp = d2 + 0.0f;
-      std::memcpy(&k, &vp, 4);
-      if (k <= tau_u32) {
-        cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i]));
-      }
-    }
-  }
-}
+WM_DEF_SCAN_TOPK_CELL(
+    avx2_fma_scan_topk_cell, "avx2,fma",
+    _mm256_sub_ps(vrx, vx), _mm256_sub_ps(vry, vy),
+    _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy)),
+    ([&]{ float dx = rx - px[i], dy = ry - py[i]; return std::fmaf(dx, dx, dy * dy); }()))
+WM_DEF_SCAN_TOPK_CELL(
+    avx2_scan_topk_cell, "avx2",
+    _mm256_sub_ps(vx, vrx), _mm256_sub_ps(vy, vry),
+    _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)),
+    ([&]{ float dx = px[i] - rx, dy = py[i] - ry; return dx * dx + dy * dy; }()))
+#undef WM_DEF_SCAN_TOPK_CELL
 
 static __attribute__((target("avx2"))) void avx2_scan_ed_cell_4corners(
     const float* px_p, const float* py_p, const float* pz_p, const int32_t* pi_p,
@@ -249,261 +248,126 @@ static __attribute__((target("avx2"))) void avx2_scan_ed_cell_4corners(
   }
 }
 
-static __attribute__((target("avx2,fma"))) bool avx2_fma_rescore_prev_hist(
-    const float* px, const float* py, const int32_t* pidx, int32_t K,
-    float rx, float ry, float scale, int32_t num_buckets,
-    uint64_t* cand, uint16_t* bkt, uint16_t* cnt, uint32_t& out_max_u32) {
-  const __m256 vrx = _mm256_set1_ps(rx);
-  const __m256 vry = _mm256_set1_ps(ry);
-  const __m256 vsc = _mm256_set1_ps(scale);
-  const __m256 vinf = _mm256_set1_ps(INFINITY);
-  const __m256 vzero = _mm256_setzero_ps();
-  const __m256i vhi = _mm256_set1_epi32(num_buckets - 1);
-  const __m256i vzi = _mm256_setzero_si256();
-  __m256 vmax = _mm256_setzero_ps();
-  __m256 vbad = _mm256_setzero_ps();
-  int32_t i = 0;
-  for (; i + 8 <= K; i += 8) {
-    __m256 dx = _mm256_sub_ps(vrx, _mm256_loadu_ps(px + i));
-    __m256 dy = _mm256_sub_ps(vry, _mm256_loadu_ps(py + i));
-    __m256 d2 = _mm256_add_ps(_mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy)), vzero);
-    vbad = _mm256_or_ps(vbad, _mm256_cmp_ps(d2, vinf, _CMP_NLT_UQ));
-    vmax = _mm256_max_ps(vmax, d2);
-    __m256i vb = _mm256_min_epi32(vhi, _mm256_max_epi32(vzi, _mm256_cvttps_epi32(_mm256_mul_ps(d2, vsc))));
-    alignas(32) uint32_t ubuf[8];
-    alignas(32) int32_t bbuf[8];
-    _mm256_store_si256(reinterpret_cast<__m256i*>(ubuf), _mm256_castps_si256(d2));
-    _mm256_store_si256(reinterpret_cast<__m256i*>(bbuf), vb);
-    for (int bit = 0; bit < 8; ++bit) {
-      const int32_t sl = i + bit;
-      cand[sl] = (static_cast<uint64_t>(ubuf[bit]) << 32) |
-                 (static_cast<uint64_t>(static_cast<uint32_t>(pidx[sl])) << 16) |
-                 static_cast<uint64_t>(static_cast<uint32_t>(sl));
-      const uint16_t bk = static_cast<uint16_t>(bbuf[bit]);
-      bkt[sl] = bk;
-      cnt[bk]++;
-    }
+#define WM_DEF_RESCORE_PREV_HIST(NAME, TARGET_ATTR, D2_VEC, D2_SCALAR)                      \
+  static __attribute__((target(TARGET_ATTR))) bool NAME(                                  \
+      const float* px, const float* py, const int32_t* pidx, int32_t K,                   \
+      float rx, float ry, float scale, int32_t num_buckets,                               \
+      uint64_t* cand, uint16_t* bkt, uint16_t* cnt, uint32_t& out_max_u32) {              \
+    const __m256 vrx = _mm256_set1_ps(rx), vry = _mm256_set1_ps(ry);                      \
+    const __m256 vsc = _mm256_set1_ps(scale), vinf = _mm256_set1_ps(INFINITY);            \
+    const __m256 vzero = _mm256_setzero_ps();                                             \
+    const __m256i vhi = _mm256_set1_epi32(num_buckets - 1), vzi = _mm256_setzero_si256(); \
+    __m256 vmax = _mm256_setzero_ps(), vbad = _mm256_setzero_ps();                        \
+    int32_t i = 0;                                                                        \
+    for (; i + 8 <= K; i += 8) {                                                          \
+      __m256 dx = _mm256_sub_ps(vrx, _mm256_loadu_ps(px + i));                            \
+      __m256 dy = _mm256_sub_ps(vry, _mm256_loadu_ps(py + i));                            \
+      __m256 d2 = _mm256_add_ps(D2_VEC, vzero);                                           \
+      vbad = _mm256_or_ps(vbad, _mm256_cmp_ps(d2, vinf, _CMP_NLT_UQ));                    \
+      vmax = _mm256_max_ps(vmax, d2);                                                     \
+      __m256i vb = _mm256_min_epi32(vhi, _mm256_max_epi32(vzi, _mm256_cvttps_epi32(_mm256_mul_ps(d2, vsc)))); \
+      alignas(32) uint32_t ubuf[8]; alignas(32) int32_t bbuf[8];                          \
+      _mm256_store_si256(reinterpret_cast<__m256i*>(ubuf), _mm256_castps_si256(d2));      \
+      _mm256_store_si256(reinterpret_cast<__m256i*>(bbuf), vb);                           \
+      for (int bit = 0; bit < 8; ++bit) {                                                 \
+        const int32_t sl = i + bit;                                                       \
+        cand[sl] = (static_cast<uint64_t>(ubuf[bit]) << 32) |                             \
+                   (static_cast<uint64_t>(static_cast<uint32_t>(pidx[sl])) << 16) |       \
+                   static_cast<uint64_t>(static_cast<uint32_t>(sl));                      \
+        const uint16_t bk = static_cast<uint16_t>(bbuf[bit]);                             \
+        bkt[sl] = bk; cnt[bk]++;                                                          \
+      }                                                                                   \
+    }                                                                                     \
+    if (_mm256_movemask_ps(vbad) != 0) return false;                                      \
+    alignas(32) float mbuf[8]; _mm256_store_ps(mbuf, vmax);                               \
+    float mf = 0.0f;                                                                      \
+    for (int b = 0; b < 8; ++b) if (mbuf[b] > mf) mf = mbuf[b];                           \
+    for (; i < K; ++i) {                                                                  \
+      const float dx = rx - px[i], dy = ry - py[i];                                       \
+      const float d2 = (D2_SCALAR) + 0.0f;                                                \
+      if (!std::isfinite(d2)) return false;                                               \
+      if (d2 > mf) mf = d2;                                                               \
+      uint32_t k; std::memcpy(&k, &d2, 4);                                                \
+      cand[i] = (static_cast<uint64_t>(k) << 32) |                                        \
+                (static_cast<uint64_t>(static_cast<uint32_t>(pidx[i])) << 16) |           \
+                static_cast<uint64_t>(static_cast<uint32_t>(i));                          \
+      int bk = static_cast<int>(d2 * scale);                                              \
+      if (bk < 0) bk = 0; else if (bk >= num_buckets) bk = num_buckets - 1;               \
+      bkt[i] = static_cast<uint16_t>(bk); cnt[bk]++;                                      \
+    }                                                                                     \
+    if (!std::isfinite(mf)) return false;                                                 \
+    float mfp = mf + 0.0f; std::memcpy(&out_max_u32, &mfp, 4);                            \
+    return true;                                                                          \
   }
-  if (_mm256_movemask_ps(vbad) != 0) return false;
-  alignas(32) float mbuf[8];
-  _mm256_store_ps(mbuf, vmax);
-  float mf = 0.0f;
-  for (int b = 0; b < 8; ++b) if (mbuf[b] > mf) mf = mbuf[b];
-  for (; i < K; ++i) {
-    const float dx = rx - px[i], dy = ry - py[i];
-    const float d2 = std::fmaf(dx, dx, dy * dy) + 0.0f;
-    if (!std::isfinite(d2)) return false;
-    if (d2 > mf) mf = d2;
-    uint32_t k;
-    std::memcpy(&k, &d2, 4);
-    cand[i] = (static_cast<uint64_t>(k) << 32) |
-              (static_cast<uint64_t>(static_cast<uint32_t>(pidx[i])) << 16) |
-              static_cast<uint64_t>(static_cast<uint32_t>(i));
-    int bk = static_cast<int>(d2 * scale);
-    if (bk < 0) bk = 0;
-    else if (bk >= num_buckets) bk = num_buckets - 1;
-    bkt[i] = static_cast<uint16_t>(bk);
-    cnt[bk]++;
-  }
-  if (!std::isfinite(mf)) return false;
-  float mfp = mf + 0.0f;
-  std::memcpy(&out_max_u32, &mfp, 4);
-  return true;
-}
+WM_DEF_RESCORE_PREV_HIST(avx2_fma_rescore_prev_hist, "avx2,fma",
+                         _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy)),
+                         std::fmaf(dx, dx, dy * dy))
+WM_DEF_RESCORE_PREV_HIST(avx2_rescore_prev_hist, "avx2",
+                         _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)),
+                         dx * dx + dy * dy)
+#undef WM_DEF_RESCORE_PREV_HIST
 
-static __attribute__((target("avx2"))) bool avx2_rescore_prev_hist(
-    const float* px, const float* py, const int32_t* pidx, int32_t K,
-    float rx, float ry, float scale, int32_t num_buckets,
-    uint64_t* cand, uint16_t* bkt, uint16_t* cnt, uint32_t& out_max_u32) {
-  const __m256 vrx = _mm256_set1_ps(rx);
-  const __m256 vry = _mm256_set1_ps(ry);
-  const __m256 vsc = _mm256_set1_ps(scale);
-  const __m256 vinf = _mm256_set1_ps(INFINITY);
-  const __m256 vzero = _mm256_setzero_ps();
-  const __m256i vhi = _mm256_set1_epi32(num_buckets - 1);
-  const __m256i vzi = _mm256_setzero_si256();
-  __m256 vmax = _mm256_setzero_ps();
-  __m256 vbad = _mm256_setzero_ps();
-  int32_t i = 0;
-  for (; i + 8 <= K; i += 8) {
-    __m256 dx = _mm256_sub_ps(vrx, _mm256_loadu_ps(px + i));
-    __m256 dy = _mm256_sub_ps(vry, _mm256_loadu_ps(py + i));
-    __m256 d2 = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)), vzero);
-    vbad = _mm256_or_ps(vbad, _mm256_cmp_ps(d2, vinf, _CMP_NLT_UQ));
-    vmax = _mm256_max_ps(vmax, d2);
-    __m256i vb = _mm256_min_epi32(vhi, _mm256_max_epi32(vzi, _mm256_cvttps_epi32(_mm256_mul_ps(d2, vsc))));
-    alignas(32) uint32_t ubuf[8];
-    alignas(32) int32_t bbuf[8];
-    _mm256_store_si256(reinterpret_cast<__m256i*>(ubuf), _mm256_castps_si256(d2));
-    _mm256_store_si256(reinterpret_cast<__m256i*>(bbuf), vb);
-    for (int bit = 0; bit < 8; ++bit) {
-      const int32_t sl = i + bit;
-      cand[sl] = (static_cast<uint64_t>(ubuf[bit]) << 32) |
-                 (static_cast<uint64_t>(static_cast<uint32_t>(pidx[sl])) << 16) |
-                 static_cast<uint64_t>(static_cast<uint32_t>(sl));
-      const uint16_t bk = static_cast<uint16_t>(bbuf[bit]);
-      bkt[sl] = bk;
-      cnt[bk]++;
-    }
+#define WM_DEF_SCAN_TOPK_BITSET(NAME, TARGET_ATTR, D2_VEC, D2_VEC_P, D2_SCALAR, D2_SCALAR_P) \
+  static __attribute__((target(TARGET_ATTR))) void NAME(                                  \
+      const float* px, const float* py, const int32_t* pidx, int32_t s0, int32_t s1,      \
+      float rx, float ry, float tau_f, uint32_t tau_u32,                                  \
+      float pqx, float pqy, float prev_tau_f,                                             \
+      const uint64_t* prev_bits, std::vector<uint64_t>& cand) {                           \
+    const __m256 vrx = _mm256_set1_ps(rx), vry = _mm256_set1_ps(ry);                      \
+    const __m256 vtau = _mm256_set1_ps(tau_f);                                            \
+    const __m256 vpqx = _mm256_set1_ps(pqx), vpqy = _mm256_set1_ps(pqy);                  \
+    const __m256 vptau = _mm256_set1_ps(prev_tau_f);                                      \
+    int32_t i = s0;                                                                       \
+    for (; i + 8 <= s1; i += 8) {                                                         \
+      const __m256 vx = _mm256_loadu_ps(px + i), vy = _mm256_loadu_ps(py + i);            \
+      const __m256 dx = _mm256_sub_ps(vrx, vx), dy = _mm256_sub_ps(vry, vy);              \
+      const __m256 d2 = D2_VEC;                                                           \
+      const __m256 m_new = _mm256_cmp_ps(d2, vtau, _CMP_LE_OQ);                           \
+      const __m256 dxp = _mm256_sub_ps(vpqx, vx), dyp = _mm256_sub_ps(vpqy, vy);          \
+      const __m256 d2p = D2_VEC_P;                                                        \
+      const __m256 m_out = _mm256_cmp_ps(d2p, vptau, _CMP_GE_OQ);                         \
+      int mask = _mm256_movemask_ps(_mm256_and_ps(m_new, m_out));                         \
+      if (mask == 0) continue;                                                            \
+      alignas(32) float buf[8];                                                           \
+      _mm256_store_ps(buf, d2);                                                           \
+      while (mask != 0) {                                                                 \
+        const int bit = __builtin_ctz(static_cast<uint32_t>(mask));                       \
+        mask &= mask - 1;                                                                 \
+        const int32_t idx = pidx[i + bit];                                                \
+        if ((prev_bits[idx >> 6] >> (idx & 63)) & 1ULL) continue;                         \
+        const float v = buf[bit];                                                         \
+        if (std::isfinite(v)) {                                                           \
+          uint32_t k; float vp = v + 0.0f; std::memcpy(&k, &vp, 4);                       \
+          if (k <= tau_u32)                                                               \
+            cand.push_back((static_cast<uint64_t>(k) << 32) |                             \
+                           (static_cast<uint64_t>(static_cast<uint32_t>(idx)) << 16) | 0xFFFFULL); \
+        }                                                                                 \
+      }                                                                                   \
+    }                                                                                     \
+    for (; i < s1; ++i) {                                                                 \
+      const float vx = px[i], vy = py[i];                                                 \
+      const float dx = rx - vx, dy = ry - vy, d2 = D2_SCALAR;                             \
+      if (d2 <= tau_f && std::isfinite(d2)) {                                             \
+        const float dxp = pqx - vx, dyp = pqy - vy, d2p = D2_SCALAR_P;                    \
+        if (d2p < prev_tau_f) continue;                                                   \
+        const int32_t idx = pidx[i];                                                      \
+        if ((prev_bits[idx >> 6] >> (idx & 63)) & 1ULL) continue;                         \
+        uint32_t k; float vp = d2 + 0.0f; std::memcpy(&k, &vp, 4);                        \
+        if (k <= tau_u32)                                                                 \
+          cand.push_back((static_cast<uint64_t>(k) << 32) |                               \
+                         (static_cast<uint64_t>(static_cast<uint32_t>(idx)) << 16) | 0xFFFFULL); \
+      }                                                                                   \
+    }                                                                                     \
   }
-  if (_mm256_movemask_ps(vbad) != 0) return false;
-  alignas(32) float mbuf[8];
-  _mm256_store_ps(mbuf, vmax);
-  float mf = 0.0f;
-  for (int b = 0; b < 8; ++b) if (mbuf[b] > mf) mf = mbuf[b];
-  for (; i < K; ++i) {
-    const float dx = rx - px[i], dy = ry - py[i];
-    const float d2 = (dx * dx + dy * dy) + 0.0f;
-    if (!std::isfinite(d2)) return false;
-    if (d2 > mf) mf = d2;
-    uint32_t k;
-    std::memcpy(&k, &d2, 4);
-    cand[i] = (static_cast<uint64_t>(k) << 32) |
-              (static_cast<uint64_t>(static_cast<uint32_t>(pidx[i])) << 16) |
-              static_cast<uint64_t>(static_cast<uint32_t>(i));
-    int bk = static_cast<int>(d2 * scale);
-    if (bk < 0) bk = 0;
-    else if (bk >= num_buckets) bk = num_buckets - 1;
-    bkt[i] = static_cast<uint16_t>(bk);
-    cnt[bk]++;
-  }
-  if (!std::isfinite(mf)) return false;
-  float mfp = mf + 0.0f;
-  std::memcpy(&out_max_u32, &mfp, 4);
-  return true;
-}
-
-static __attribute__((target("avx2,fma"))) void avx2_fma_scan_topk_cell_bitset(
-    const float* px, const float* py, const int32_t* pidx,
-    int32_t s0, int32_t s1,
-    float rx, float ry, float tau_f, uint32_t tau_u32,
-    float pqx, float pqy, float prev_tau_f,
-    const uint64_t* prev_bits, std::vector<uint64_t>& cand) {
-  const __m256 vrx = _mm256_set1_ps(rx);
-  const __m256 vry = _mm256_set1_ps(ry);
-  const __m256 vtau = _mm256_set1_ps(tau_f);
-  const __m256 vpqx = _mm256_set1_ps(pqx);
-  const __m256 vpqy = _mm256_set1_ps(pqy);
-  const __m256 vptau = _mm256_set1_ps(prev_tau_f);
-  int32_t i = s0;
-  for (; i + 8 <= s1; i += 8) {
-    const __m256 vx = _mm256_loadu_ps(px + i);
-    const __m256 vy = _mm256_loadu_ps(py + i);
-    const __m256 dx = _mm256_sub_ps(vrx, vx);
-    const __m256 dy = _mm256_sub_ps(vry, vy);
-    const __m256 d2 = _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy));
-    const __m256 m_new = _mm256_cmp_ps(d2, vtau, _CMP_LE_OQ);
-    const __m256 dxp = _mm256_sub_ps(vpqx, vx);
-    const __m256 dyp = _mm256_sub_ps(vpqy, vy);
-    const __m256 d2p = _mm256_fmadd_ps(dxp, dxp, _mm256_mul_ps(dyp, dyp));
-    const __m256 m_out = _mm256_cmp_ps(d2p, vptau, _CMP_GE_OQ);
-    int mask = _mm256_movemask_ps(_mm256_and_ps(m_new, m_out));
-    if (mask == 0) continue;
-    alignas(32) float buf[8];
-    _mm256_store_ps(buf, d2);
-    while (mask != 0) {
-      const int bit = __builtin_ctz(static_cast<uint32_t>(mask));
-      mask &= mask - 1;
-      const int32_t idx = pidx[i + bit];
-      if ((prev_bits[idx >> 6] >> (idx & 63)) & 1ULL) continue;
-      const float v = buf[bit];
-      if (std::isfinite(v)) {
-        uint32_t k;
-        float vp = v + 0.0f;
-        std::memcpy(&k, &vp, 4);
-        if (k <= tau_u32) {
-          cand.push_back((static_cast<uint64_t>(k) << 32) |
-                         (static_cast<uint64_t>(static_cast<uint32_t>(idx)) << 16) | 0xFFFFULL);
-        }
-      }
-    }
-  }
-  for (; i < s1; ++i) {
-    const float vx = px[i], vy = py[i];
-    const float dx = rx - vx, dy = ry - vy;
-    const float d2 = std::fmaf(dx, dx, dy * dy);
-    if (d2 <= tau_f && std::isfinite(d2)) {
-      const float dxp = pqx - vx, dyp = pqy - vy;
-      const float d2p = std::fmaf(dxp, dxp, dyp * dyp);
-      if (d2p < prev_tau_f) continue;
-      const int32_t idx = pidx[i];
-      if ((prev_bits[idx >> 6] >> (idx & 63)) & 1ULL) continue;
-      uint32_t k;
-      float vp = d2 + 0.0f;
-      std::memcpy(&k, &vp, 4);
-      if (k <= tau_u32) {
-        cand.push_back((static_cast<uint64_t>(k) << 32) |
-                       (static_cast<uint64_t>(static_cast<uint32_t>(idx)) << 16) | 0xFFFFULL);
-      }
-    }
-  }
-}
-
-static __attribute__((target("avx2"))) void avx2_scan_topk_cell_bitset(
-    const float* px, const float* py, const int32_t* pidx,
-    int32_t s0, int32_t s1,
-    float rx, float ry, float tau_f, uint32_t tau_u32,
-    float pqx, float pqy, float prev_tau_f,
-    const uint64_t* prev_bits, std::vector<uint64_t>& cand) {
-  const __m256 vrx = _mm256_set1_ps(rx);
-  const __m256 vry = _mm256_set1_ps(ry);
-  const __m256 vtau = _mm256_set1_ps(tau_f);
-  const __m256 vpqx = _mm256_set1_ps(pqx);
-  const __m256 vpqy = _mm256_set1_ps(pqy);
-  const __m256 vptau = _mm256_set1_ps(prev_tau_f);
-  int32_t i = s0;
-  for (; i + 8 <= s1; i += 8) {
-    const __m256 vx = _mm256_loadu_ps(px + i);
-    const __m256 vy = _mm256_loadu_ps(py + i);
-    const __m256 dx = _mm256_sub_ps(vrx, vx);
-    const __m256 dy = _mm256_sub_ps(vry, vy);
-    const __m256 d2 = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy));
-    const __m256 m_new = _mm256_cmp_ps(d2, vtau, _CMP_LE_OQ);
-    const __m256 dxp = _mm256_sub_ps(vpqx, vx);
-    const __m256 dyp = _mm256_sub_ps(vpqy, vy);
-    const __m256 d2p = _mm256_add_ps(_mm256_mul_ps(dxp, dxp), _mm256_mul_ps(dyp, dyp));
-    const __m256 m_out = _mm256_cmp_ps(d2p, vptau, _CMP_GE_OQ);
-    int mask = _mm256_movemask_ps(_mm256_and_ps(m_new, m_out));
-    if (mask == 0) continue;
-    alignas(32) float buf[8];
-    _mm256_store_ps(buf, d2);
-    while (mask != 0) {
-      const int bit = __builtin_ctz(static_cast<uint32_t>(mask));
-      mask &= mask - 1;
-      const int32_t idx = pidx[i + bit];
-      if ((prev_bits[idx >> 6] >> (idx & 63)) & 1ULL) continue;
-      const float v = buf[bit];
-      if (std::isfinite(v)) {
-        uint32_t k;
-        float vp = v + 0.0f;
-        std::memcpy(&k, &vp, 4);
-        if (k <= tau_u32) {
-          cand.push_back((static_cast<uint64_t>(k) << 32) |
-                         (static_cast<uint64_t>(static_cast<uint32_t>(idx)) << 16) | 0xFFFFULL);
-        }
-      }
-    }
-  }
-  for (; i < s1; ++i) {
-    const float vx = px[i], vy = py[i];
-    const float dx = rx - vx, dy = ry - vy;
-    const float d2 = dx * dx + dy * dy;
-    if (d2 <= tau_f && std::isfinite(d2)) {
-      const float dxp = pqx - vx, dyp = pqy - vy;
-      const float d2p = dxp * dxp + dyp * dyp;
-      if (d2p < prev_tau_f) continue;
-      const int32_t idx = pidx[i];
-      if ((prev_bits[idx >> 6] >> (idx & 63)) & 1ULL) continue;
-      uint32_t k;
-      float vp = d2 + 0.0f;
-      std::memcpy(&k, &vp, 4);
-      if (k <= tau_u32) {
-        cand.push_back((static_cast<uint64_t>(k) << 32) |
-                       (static_cast<uint64_t>(static_cast<uint32_t>(idx)) << 16) | 0xFFFFULL);
-      }
-    }
-  }
-}
+WM_DEF_SCAN_TOPK_BITSET(avx2_fma_scan_topk_cell_bitset, "avx2,fma",
+                        _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy)),
+                        _mm256_fmadd_ps(dxp, dxp, _mm256_mul_ps(dyp, dyp)),
+                        std::fmaf(dx, dx, dy * dy), std::fmaf(dxp, dxp, dyp * dyp))
+WM_DEF_SCAN_TOPK_BITSET(avx2_scan_topk_cell_bitset, "avx2",
+                        _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)),
+                        _mm256_add_ps(_mm256_mul_ps(dxp, dxp), _mm256_mul_ps(dyp, dyp)),
+                        dx * dx + dy * dy, dxp * dxp + dyp * dyp)
+#undef WM_DEF_SCAN_TOPK_BITSET
 
 static __attribute__((target("avx2"))) inline uint32_t avx2_classify_tk8(
     const float* px, const float* py, float ox, float oy, uint16_t out_c[8]) {
@@ -551,67 +415,6 @@ static __attribute__((target("avx2"))) void avx2_fill_rows_h11_f32(
   }
 }
 
-static __attribute__((target("avx2"))) void avx2_scan_topk_cell(
-    const float* px, const float* py, const int32_t* pidx,
-    int32_t s0, int32_t s1,
-    float rx, float ry, float tau_f, uint32_t tau_u32,
-    std::vector<uint64_t>& cand) {
-  const __m256 vrx = _mm256_set1_ps(rx);
-  const __m256 vry = _mm256_set1_ps(ry);
-  const __m256 vtau = _mm256_set1_ps(tau_f);
-  const bool finite_tau = std::isfinite(tau_f);
-  int32_t i = s0;
-  for (; i + 8 <= s1; i += 8) {
-    __m256 vx = _mm256_loadu_ps(px + i);
-    __m256 vy = _mm256_loadu_ps(py + i);
-    __m256 dx = _mm256_sub_ps(vx, vrx);
-    __m256 dy = _mm256_sub_ps(vy, vry);
-    __m256 d2 = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy));
-    if (finite_tau) {
-      int mask = _mm256_movemask_ps(_mm256_cmp_ps(d2, vtau, _CMP_LE_OQ));
-      if (mask == 0) continue;
-      alignas(32) float buf[8];
-      _mm256_store_ps(buf, d2);
-      while (mask != 0) {
-        int bit = __builtin_ctz(static_cast<uint32_t>(mask));
-        mask &= mask - 1;
-        float v = buf[bit];
-        if (std::isfinite(v)) {
-          uint32_t k;
-          float vp = v + 0.0f;
-          std::memcpy(&k, &vp, 4);
-          if (k <= tau_u32) {
-            cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i + bit]));
-          }
-        }
-      }
-    } else {
-      alignas(32) float buf[8];
-      _mm256_store_ps(buf, d2);
-      for (int bit = 0; bit < 8; ++bit) {
-        float v = buf[bit];
-        if (std::isfinite(v)) {
-          uint32_t k;
-          float vp = v + 0.0f;
-          std::memcpy(&k, &vp, 4);
-          cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i + bit]));
-        }
-      }
-    }
-  }
-  for (; i < s1; ++i) {
-    float dx = px[i] - rx, dy = py[i] - ry;
-    float d2 = dx * dx + dy * dy;
-    if (std::isfinite(d2) && (!finite_tau || d2 <= tau_f)) {
-      uint32_t k;
-      float vp = d2 + 0.0f;
-      std::memcpy(&k, &vp, 4);
-      if (k <= tau_u32) {
-        cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i]));
-      }
-    }
-  }
-}
 #else
 #define WM_CPU_HAVE_X86_SIMD 0
 static inline float xla_fmaf(float a, float b, float c) {
@@ -1582,6 +1385,63 @@ struct ScenarioGrid {
     }
   }
 
+  template <typename ScanCellFn, typename BdArr>
+  void scan_ed_4corners(
+      bool brute_force,
+      double qx_min, double qx_max, double qy_min, double qy_max,
+      double ex, double ey, const BdArr& bd, ScanCellFn&& scan_cell) const {
+    if (brute_force) {
+      for (int32_t gy = 0; gy < kGridG; ++gy) {
+        uint32_t rm = occ_bits[0][gy];
+        while (rm != 0u) {
+          int32_t gx = __builtin_ctz(rm);
+          rm &= rm - 1u;
+          scan_cell(gy * kGridG + gx);
+        }
+      }
+      if (cell_offs[0][kCellOverflow + 1] > cell_offs[0][kCellOverflow]) {
+        scan_cell(kCellOverflow);
+      }
+      return;
+    }
+    double d_max = static_cast<double>(std::max(std::max(bd[0], bd[1]), std::max(bd[2], bd[3])));
+    bool need = (d_max != -INFINITY);
+    const int32_t gcx = safe_floor_clamp((ex - static_cast<double>(ox)) * static_cast<double>(kGridInvCellSize), 0, kGridG - 1);
+    const int32_t gcy = safe_floor_clamp((ey - static_cast<double>(oy)) * static_cast<double>(kGridInvCellSize), 0, kGridG - 1);
+    const int32_t max_r = std::max(std::max(gcx, kGridG - 1 - gcx), std::max(gcy, kGridG - 1 - gcy));
+    for (int32_t r = 0; r <= max_r && need; ++r) {
+      const int32_t y_lo = std::max(0, gcy - r);
+      const int32_t y_hi = std::min(kGridG - 1, gcy + r);
+      const int32_t x_lo = std::max(0, gcx - r);
+      const int32_t x_hi = std::min(kGridG - 1, gcx + r);
+      const uint32_t edge_xmask = range_mask_u32(x_lo, x_hi);
+      const uint32_t side_xmask =
+          ((gcx - r >= 0) ? (1u << (gcx - r)) : 0u) |
+          ((gcx + r < kGridG) ? (1u << (gcx + r)) : 0u);
+      for (int32_t gy = y_lo; gy <= y_hi; ++gy) {
+        const bool is_edge_y = (gy == gcy - r) || (gy == gcy + r);
+        uint32_t rm = occ_bits[0][gy] & (is_edge_y ? edge_xmask : side_xmask);
+        while (rm != 0u) {
+          const int32_t gx = __builtin_ctz(rm);
+          rm &= rm - 1u;
+          const int32_t cell = gy * kGridG + gx;
+          if (std::isfinite(d_max)) {
+            const double clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy) * 0.9995;
+            if (clb > d_max) continue;
+          }
+          scan_cell(cell);
+        }
+      }
+      d_max = static_cast<double>(std::max(std::max(bd[0], bd[1]), std::max(bd[2], bd[3])));
+      const double next_lb = box_ring_lb_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gcx, gcy, r + 1);
+      if (d_max < next_lb) need = false;
+    }
+    if (need && cell_offs[0][kCellOverflow + 1] > cell_offs[0][kCellOverflow]) {
+      const double ov_lb = box_overflow_lb_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy);
+      if (!(d_max < ov_lb)) scan_cell(kCellOverflow);
+    }
+  }
+
   void query_ed_4corners_algo(
       float qz, const float qx[4], const float qy[4], int32_t out_idx[4]) const {
     if (!has_ed) {
@@ -1635,56 +1495,7 @@ struct ScenarioGrid {
       scan_cell(kCellNan);
     }
 
-    if (!q_fin) {
-      for (int32_t gy = 0; gy < kGridG; ++gy) {
-        uint32_t rm = occ_bits[0][gy];
-        while (rm != 0u) {
-          int32_t gx = __builtin_ctz(rm);
-          rm &= rm - 1u;
-          scan_cell(gy * kGridG + gx);
-        }
-      }
-      if (cell_offs[0][kCellOverflow + 1] > cell_offs[0][kCellOverflow]) {
-        scan_cell(kCellOverflow);
-      }
-    } else {
-      float d_max = std::max(std::max(bd[0], bd[1]), std::max(bd[2], bd[3]));
-      bool need = (d_max != -INFINITY);
-      const int32_t gcx = safe_floor_clamp((static_cast<double>(ex) - static_cast<double>(ox)) * static_cast<double>(kGridInvCellSize), 0, kGridG - 1);
-      const int32_t gcy = safe_floor_clamp((static_cast<double>(ey) - static_cast<double>(oy)) * static_cast<double>(kGridInvCellSize), 0, kGridG - 1);
-      const int32_t max_r = std::max(std::max(gcx, kGridG - 1 - gcx), std::max(gcy, kGridG - 1 - gcy));
-      for (int32_t r = 0; r <= max_r && need; ++r) {
-        const int32_t y_lo = std::max(0, gcy - r);
-        const int32_t y_hi = std::min(kGridG - 1, gcy + r);
-        const int32_t x_lo = std::max(0, gcx - r);
-        const int32_t x_hi = std::min(kGridG - 1, gcx + r);
-        const uint32_t edge_xmask = range_mask_u32(x_lo, x_hi);
-        const uint32_t side_xmask =
-            ((gcx - r >= 0) ? (1u << (gcx - r)) : 0u) |
-            ((gcx + r < kGridG) ? (1u << (gcx + r)) : 0u);
-        for (int32_t gy = y_lo; gy <= y_hi; ++gy) {
-          const bool is_edge_y = (gy == gcy - r) || (gy == gcy + r);
-          uint32_t rm = occ_bits[0][gy] & (is_edge_y ? edge_xmask : side_xmask);
-          while (rm != 0u) {
-            const int32_t gx = __builtin_ctz(rm);
-            rm &= rm - 1u;
-            const int32_t cell = gy * kGridG + gx;
-            if (std::isfinite(d_max)) {
-              const double clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy) * 0.9995;
-              if (clb > static_cast<double>(d_max)) continue;
-            }
-            scan_cell(cell);
-          }
-        }
-        d_max = std::max(std::max(bd[0], bd[1]), std::max(bd[2], bd[3]));
-        const double next_lb = box_ring_lb_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gcx, gcy, r + 1);
-        if (static_cast<double>(d_max) < next_lb) need = false;
-      }
-      if (need && cell_offs[0][kCellOverflow + 1] > cell_offs[0][kCellOverflow]) {
-        const double ov_lb = box_overflow_lb_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy);
-        if (!(static_cast<double>(d_max) < ov_lb)) scan_cell(kCellOverflow);
-      }
-    }
+    scan_ed_4corners(!q_fin, qx_min, qx_max, qy_min, qy_max, ex, ey, bd, scan_cell);
     for (int c = 0; c < 4; ++c) {
       out_idx[c] = (bi[c] == INT32_MAX || bd[c] == INFINITY) ? 0 : bi[c];
     }
@@ -1802,54 +1613,7 @@ struct ScenarioGrid {
 
     if (cell_offs[0][kCellNan + 1] > cell_offs[0][kCellNan]) scan_cell(kCellNan);
     for (int32_t lk : long_ed_segs) eval_cand_seg(lk);
-    if (!q_fin || has_nonfinite_ed_seg) {
-      for (int32_t gy = 0; gy < kGridG; ++gy) {
-        uint32_t rm = occ_bits[0][gy];
-        while (rm != 0u) {
-          int32_t gx = __builtin_ctz(rm);
-          rm &= rm - 1u;
-          scan_cell(gy * kGridG + gx);
-        }
-      }
-      if (cell_offs[0][kCellOverflow + 1] > cell_offs[0][kCellOverflow]) scan_cell(kCellOverflow);
-    } else {
-      double d_max = std::max(std::max(bd[0], bd[1]), std::max(bd[2], bd[3]));
-      bool need = (d_max != -INFINITY);
-      const int32_t gcx = safe_floor_clamp((ex - static_cast<double>(ox)) * static_cast<double>(kGridInvCellSize), 0, kGridG - 1);
-      const int32_t gcy = safe_floor_clamp((ey - static_cast<double>(oy)) * static_cast<double>(kGridInvCellSize), 0, kGridG - 1);
-      const int32_t max_r = std::max(std::max(gcx, kGridG - 1 - gcx), std::max(gcy, kGridG - 1 - gcy));
-      for (int32_t r = 0; r <= max_r && need; ++r) {
-        const int32_t y_lo = std::max(0, gcy - r);
-        const int32_t y_hi = std::min(kGridG - 1, gcy + r);
-        const int32_t x_lo = std::max(0, gcx - r);
-        const int32_t x_hi = std::min(kGridG - 1, gcx + r);
-        const uint32_t edge_xmask = range_mask_u32(x_lo, x_hi);
-        const uint32_t side_xmask =
-            ((gcx - r >= 0) ? (1u << (gcx - r)) : 0u) |
-            ((gcx + r < kGridG) ? (1u << (gcx + r)) : 0u);
-        for (int32_t gy = y_lo; gy <= y_hi; ++gy) {
-          const bool is_edge_y = (gy == gcy - r) || (gy == gcy + r);
-          uint32_t rm = occ_bits[0][gy] & (is_edge_y ? edge_xmask : side_xmask);
-          while (rm != 0u) {
-            const int32_t gx = __builtin_ctz(rm);
-            rm &= rm - 1u;
-            const int32_t cell = gy * kGridG + gx;
-            if (std::isfinite(d_max)) {
-              const double clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy) * 0.9995;
-              if (clb > d_max) continue;
-            }
-            scan_cell(cell);
-          }
-        }
-        d_max = std::max(std::max(bd[0], bd[1]), std::max(bd[2], bd[3]));
-        const double next_lb = box_ring_lb_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gcx, gcy, r + 1);
-        if (d_max < next_lb) need = false;
-      }
-      if (need && cell_offs[0][kCellOverflow + 1] > cell_offs[0][kCellOverflow]) {
-        const double ov_lb = box_overflow_lb_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy);
-        if (!(d_max < ov_lb)) scan_cell(kCellOverflow);
-      }
-    }
+    scan_ed_4corners(!q_fin || has_nonfinite_ed_seg, qx_min, qx_max, qy_min, qy_max, ex, ey, bd, scan_cell);
 
     auto unit_normal = [&](int32_t idx, double& nx, double& ny) -> bool {
       if (!is_seg_valid(idx)) { nx = 0.0; ny = 0.0; return false; }
@@ -2959,6 +2723,90 @@ struct MetricOutputs {
   float* offrt_v;   uint8_t* offrt_m;
 };
 
+static inline void eval_sdc_offroad_and_overlap(
+    int32_t b, int64_t out_idx, int32_t t_eval, int32_t t0_dim, int32_t t_dim,
+    int32_t N, int32_t T, int32_t P, int32_t skip_idx,
+    float cx, float cy, float cz, float cl, float cw, float cyaw, uint8_t cv,
+    const int32_t* active_others, int32_t n_active_others,
+    bool other_use_tdim, int32_t allow_injection,
+    const float* other_x, const float* other_y, const float* other_l,
+    const float* other_w, const float* other_yaw, const uint8_t* other_v,
+    const float* rg_x, const float* rg_y, const float* rg_z,
+    const float* rg_dx, const float* rg_dy,
+    const int32_t* rg_ids, const int32_t* rg_types, const uint8_t* rg_valid,
+    const ScenarioGrid* grid_b, int32_t metric_mask, int32_t math_exact,
+    const MetricOutputs& out) {
+  const float ca = cos_exact_f32(cyaw), sa = sin_exact_f32(cyaw);
+  if (metric_mask & 0x01) {
+    bool any_off = false;
+    if (P > 0 && grid_b != nullptr) {
+      const float hl = cl * 0.5f, hw = cw * 0.5f;
+      const float lc = hl * ca, ls = hl * sa, wc = hw * ca, ws = hw * sa;
+      float qx[4] = {(lc + ws) + cx, (lc - ws) + cx, (-lc - ws) + cx, (-lc + ws) + cx};
+      float qy[4] = {(ls - wc) + cy, (ls + wc) + cy, (-ls + wc) + cy, (-ls - wc) + cy};
+      const int64_t bp = static_cast<int64_t>(b) * P;
+      const float* rx = rg_x + bp;
+      const float* ry = rg_y + bp;
+      const float* rdx = rg_dx + bp;
+      const float* rdy = rg_dy + bp;
+      const int32_t* rids = rg_ids + bp;
+      if (math_exact) {
+        any_off = grid_b->eval_offroad_4corners_math(
+            cz, qx, qy, rx, ry, rg_z + bp, rdx, rdy, rids, rg_types + bp, rg_valid + bp, P);
+      } else {
+        int32_t bidx[4];
+        grid_b->query_ed_4corners_algo(cz, qx, qy, bidx);
+        for (int c = 0; c < 4; ++c) {
+          const int32_t bi = bidx[c], pi = (bi > 0) ? (bi - 1) : 0;
+          const float nx = rx[bi], ny = ry[bi];
+          const float tex = qx[c] - nx, tey = qy[c] - ny;
+          const float cp = tex * rdy[bi] - tey * rdx[bi];
+          const float cp_prior = tex * rdy[pi] - tey * rdx[pi];
+          const float sgn = sign_f32((rids[bi] == rids[pi] && (cp_prior < cp)) ? cp_prior : cp);
+          const float ddx = nx - qx[c], ddy = ny - qy[c];
+          if (std::sqrt(ddx * ddx + ddy * ddy) * sgn > 0.0f) { any_off = true; break; }
+        }
+      }
+    }
+    out.offroad_v[out_idx] = any_off ? 1.0f : 0.0f;
+    out.offroad_m[out_idx] = 1;
+  }
+  if (metric_mask & 0x02) {
+    bool hit = false;
+    if (cl != 0.0f && cw != 0.0f) {
+      const float ra_bound = 0.5f * std::fabs(cl) + 0.5f * std::fabs(cw);
+      const int64_t b_obj = static_cast<int64_t>(b) * N;
+      const int32_t t_dim_o = other_use_tdim ? t_dim : t_eval;
+      for (int32_t ai = 0; ai < n_active_others; ++ai) {
+        const int32_t j = active_others[ai];
+        if (j == skip_idx) continue;
+        const int64_t jrow = (b_obj + j) * T;
+        uint8_t jv = other_v[jrow + t_eval];
+        if (!allow_injection && t_eval > t0_dim && jv) {
+          for (int32_t tk = t0_dim; tk < t_eval; ++tk) {
+            if (!other_v[jrow + tk]) { jv = 0; break; }
+          }
+        }
+        if (!jv) continue;
+        const float lb = other_l[jrow + t_dim_o], wb = other_w[jrow + t_dim_o];
+        if (lb == 0.0f || wb == 0.0f) continue;
+        const float xb = other_x[jrow + t_eval], yb = other_y[jrow + t_eval];
+        const float r_sum = ra_bound + 0.5f * std::fabs(lb) + 0.5f * std::fabs(wb);
+        if (std::fabs(xb - cx) > r_sum || std::fabs(yb - cy) > r_sum) continue;
+        const float ybw = other_yaw[jrow + t_eval];
+        if (math_exact ? overlap_boxes_math_f64(cx, cy, cl, cw, cyaw, xb, yb, lb, wb, ybw)
+                       : upstream_overlap_boxes_f32(cx, cy, cl, cw, ca, sa, xb, yb, lb, wb,
+                                                    cos_exact_f32(ybw), sin_exact_f32(ybw))) {
+          hit = true;
+          break;
+        }
+      }
+    }
+    out.overlap_v[out_idx] = hit ? 1.0f : 0.0f;
+    out.overlap_m[out_idx] = cv;
+  }
+}
+
 static inline void eval_one_step_metrics(
     int32_t b, int32_t s, int32_t S, int32_t start_step, int32_t init_steps,
     int32_t N, int32_t T, int32_t P, int32_t M_paths, int32_t L_pts,
@@ -3074,113 +2922,17 @@ static inline void eval_one_step_metrics(
     if (metric_mask & 0x08) { out.kim_v[out_idx] = 0.0f; out.kim_m[out_idx] = 0; }
   }
 
-  const float ca = cos_exact_f32(cyaw), sa = sin_exact_f32(cyaw);
-
-  // 3) offroad (exact 2D spatial grid!)
-  if (metric_mask & 0x01) {
-    if (P > 0 && grid_b != nullptr) {
-      const float hl = cl * 0.5f, hw = cw * 0.5f;
-      const float lc = hl * ca, ls = hl * sa, wc = hw * ca, ws = hw * sa;
-      float qx[4] = {(lc + ws) + cx, (lc - ws) + cx, (-lc - ws) + cx, (-lc + ws) + cx};
-      float qy[4] = {(ls - wc) + cy, (ls + wc) + cy, (-ls + wc) + cy, (-ls - wc) + cy};
-      const int64_t base_p = static_cast<int64_t>(b) * P;
-      const float* rx = rg_x + base_p;
-      const float* ry = rg_y + base_p;
-      const float* rz = rg_z + base_p;
-      const float* rdx = rg_dx + base_p;
-      const float* rdy = rg_dy + base_p;
-      const int32_t* rids = rg_ids + base_p;
-      const int32_t* rtypes = rg_types + base_p;
-      const uint8_t* rv = rg_valid + base_p;
-
-      bool any_off = false;
-      if (math_exact) {
-        any_off = grid_b->eval_offroad_4corners_math(
-            cz, qx, qy, rx, ry, rz, rdx, rdy, rids, rtypes, rv, P);
-      } else {
-        int32_t bidx[4];
-        grid_b->query_ed_4corners_algo(cz, qx, qy, bidx);
-        for (int c = 0; c < 4; ++c) {
-          const int32_t bi = bidx[c];
-          const int32_t pi = (bi > 0) ? (bi - 1) : 0;
-          const float nx = rx[bi], ny = ry[bi];
-          const float nvx = rdx[bi], nvy = rdy[bi];
-          const float pvx = rdx[pi], pvy = rdy[pi];
-          const float tex = qx[c] - nx, tey = qy[c] - ny;
-          const float cp = tex * nvy - tey * nvx;
-          const float cp_prior = tex * pvy - tey * pvx;
-          const bool prior_same = (rids[bi] == rids[pi]);
-          const float chosen = (prior_same && (cp_prior < cp)) ? cp_prior : cp;
-          const float sgn = sign_f32(chosen);
-          const float ddx = nx - qx[c], ddy = ny - qy[c];
-          const float dist = std::sqrt(ddx * ddx + ddy * ddy) * sgn;
-          if (dist > 0.0f) { any_off = true; break; }
-        }
-      }
-      out.offroad_v[out_idx] = any_off ? 1.0f : 0.0f;
-      out.offroad_m[out_idx] = 1;
-    } else {
-      out.offroad_v[out_idx] = 0.0f;
-      out.offroad_m[out_idx] = 1;
-    }
-  }
-
-  // 4) overlap (active-agent AABB-pruned exact 4-corner SAT!)
-  if (metric_mask & 0x02) {
-    bool hit = false;
-    if (cl != 0.0f && cw != 0.0f) {
-      const float ra_bound = 0.5f * std::fabs(cl) + 0.5f * std::fabs(cw);
-      for (int32_t ai = 0; ai < n_active_others; ++ai) {
-        const int32_t j = active_others[ai];
-        if (j == sdc_idx) continue;
-        const int64_t jrow = (b_obj + j) * T;
-        uint8_t jv;
-        float xb, yb, lb, wb, ybw;
-        if (use_sdc_buf) {
-          jv = log_v[jrow + t_eval];
-          if (!allow_injection && t_eval > t0_dim && jv) {
-            // If !allow_injection, non-SDC object dies permanently once invalid after t0_dim.
-            // Check previous validity at t0_dim..t_eval (rare branch).
-            for (int32_t tk = t0_dim; tk < t_eval; ++tk) {
-              if (!log_v[jrow + tk]) { jv = 0; break; }
-            }
-          }
-          if (!jv) continue;
-          lb = log_l[jrow + t_dim];
-          wb = log_w[jrow + t_dim];
-          if (lb == 0.0f || wb == 0.0f) continue;
-          xb = log_x[jrow + t_eval];
-          yb = log_y[jrow + t_eval];
-          const float r_sum = ra_bound + 0.5f * std::fabs(lb) + 0.5f * std::fabs(wb);
-          if (std::fabs(xb - cx) > r_sum || std::fabs(yb - cy) > r_sum) continue;
-          ybw = log_yaw[jrow + t_eval];
-        } else {
-          if (!sim_v[jrow + t_eval]) continue;
-          lb = sim_l[jrow + t_eval];
-          wb = sim_w[jrow + t_eval];
-          if (lb == 0.0f || wb == 0.0f) continue;
-          xb = sim_x[jrow + t_eval];
-          yb = sim_y[jrow + t_eval];
-          const float r_sum = ra_bound + 0.5f * std::fabs(lb) + 0.5f * std::fabs(wb);
-          if (std::fabs(xb - cx) > r_sum || std::fabs(yb - cy) > r_sum) continue;
-          ybw = sim_yaw[jrow + t_eval];
-        }
-        if (math_exact) {
-          if (overlap_boxes_math_f64(cx, cy, cl, cw, cyaw, xb, yb, lb, wb, ybw)) {
-            hit = true;
-            break;
-          }
-        } else {
-          if (upstream_overlap_boxes_f32(cx, cy, cl, cw, ca, sa,
-                                         xb, yb, lb, wb, cos_exact_f32(ybw), sin_exact_f32(ybw))) {
-            hit = true;
-            break;
-          }
-        }
-      }
-    }
-    out.overlap_v[out_idx] = hit ? 1.0f : 0.0f;
-    out.overlap_m[out_idx] = cv;
+  // 3) offroad (2D spatial grid) & 4) overlap (active-agent AABB-pruned 4-corner SAT)
+  if (metric_mask & 0x03) {
+    eval_sdc_offroad_and_overlap(
+        b, out_idx, t_eval, t0_dim, t_dim, N, T, P, sdc_idx,
+        cx, cy, cz, cl, cw, cyaw, cv,
+        active_others, n_active_others, use_sdc_buf, use_sdc_buf ? allow_injection : 1,
+        use_sdc_buf ? log_x : sim_x, use_sdc_buf ? log_y : sim_y,
+        use_sdc_buf ? log_l : sim_l, use_sdc_buf ? log_w : sim_w,
+        use_sdc_buf ? log_yaw : sim_yaw, use_sdc_buf ? log_v : sim_v,
+        rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+        grid_b, metric_mask, math_exact, out);
   }
 
   // 5) Route3 metrics (sdc_wrongway, sdc_progression, sdc_off_route)
@@ -3418,308 +3170,236 @@ struct ExpertEvalCoreArgs {
   float kim_dt, kim_dt2, kim_max_acc, kim_max_steer;
 };
 
+static inline void compute_inv_action_algo(
+    const ExpertEvalCoreArgs& a,
+    float cvx, float cvy, float cyaw, uint8_t cv,
+    float lvx_n, float lvy_n, float lyaw_n, uint8_t lv_n,
+    float& out_acc, float& out_steer) {
+  const float min_a = a.dyn_norm ? -1.0f : -a.dyn_max_acc;
+  const float max_a = a.dyn_norm ? 1.0f : a.dyn_max_acc;
+  const float min_s = a.dyn_norm ? -1.0f : -a.dyn_max_steer;
+  const float max_s = a.dyn_norm ? 1.0f : a.dyn_max_steer;
+  const bool act_valid = (cv != 0) && (lv_n != 0);
+  const float spd0 = std::sqrt(xla_fmaf(cvx, cvx, cvy * cvy));
+  const float spd1_log = std::sqrt(xla_fmaf(lvx_n, lvx_n, lvy_n * lvy_n));
+  float inv_acc = (spd1_log - spd0) / a.dyn_dt;
+  const float y0_w = wrap_yaw_f32(cyaw), y1_w = wrap_yaw_f32(lyaw_n);
+  float real_y1 = atan2_exact_f32(lvy_n, lvx_n);
+  if (std::fabs(spd1_log) <= kSpeedLimit) real_y1 = y1_w;
+  const float dyaw_inv = wrap_yaw_f32(real_y1 - y0_w);
+  const float arc_inv = xla_fmaf(spd0, a.dyn_dt, (inv_acc * 0.5f) * a.dyn_dt2);
+  float inv_steer = dyaw_inv / arc_inv;
+  if (std::fabs(spd0) < kSpeedLimit || std::fabs(spd1_log) < kSpeedLimit) inv_steer = 0.0f;
+  if (!act_valid) { inv_acc = 0.0f; inv_steer = 0.0f; }
+  if (a.dyn_norm) { inv_acc /= a.dyn_max_acc; inv_steer /= a.dyn_max_steer; }
+  out_acc = clamp_nan_f32(inv_acc, min_a, max_a);
+  out_steer = clamp_nan_f32(inv_steer, min_s, max_s);
+}
+
+static inline int32_t prep_and_rollout_expert_scenario(
+    const ExpertEvalCoreArgs& a, int32_t b,
+    std::vector<int32_t>& slist, std::vector<int32_t>& others,
+    float* sb, uint8_t* sv,
+    std::vector<float>& mbuf, std::vector<uint8_t>& mval,
+    ScenarioGrid& grid, ScenarioPathsCache& pcache) {
+  const int32_t N = a.N, T = a.T, P = a.P, S = a.S;
+  const int32_t t0 = clamp_i32(a.init_steps - 1, 0, T - 1);
+  const int64_t b_obj = static_cast<int64_t>(b) * N;
+  slist.clear();
+  others.clear();
+  for (int32_t j = 0; j < N; ++j) {
+    if (a.is_sdc[b_obj + j]) {
+      slist.push_back(j);
+    } else {
+      const uint8_t* jv = a.lv + (b_obj + j) * T;
+      for (int32_t t = a.init_steps; t < a.init_steps + S && t < T; ++t) {
+        if (jv[t]) { others.push_back(j); break; }
+      }
+    }
+  }
+  const int32_t si = slist.empty() ? -1 : slist[0];
+  float lx0 = 0.0f, ly0 = 0.0f, lx_end = 0.0f, ly_end = 0.0f;
+  float grid_cx = 0.0f, grid_cy = 0.0f;
+
+  auto copy_prefix = [&](int64_t soff, float* dst_b, uint8_t* dst_v) {
+    for (int32_t t = 0; t <= t0; ++t) {
+      dst_b[0 * T + t] = a.lx[soff + t]; dst_b[1 * T + t] = a.ly[soff + t];
+      dst_b[2 * T + t] = a.lvx[soff + t]; dst_b[3 * T + t] = a.lvy[soff + t];
+      dst_b[4 * T + t] = a.lyaw[soff + t]; dst_v[t] = a.lv[soff + t] ? 1 : 0;
+    }
+  };
+
+  if (slist.size() == 1) {
+    const int64_t soff = (b_obj + si) * T;
+    copy_prefix(soff, sb, sv);
+    float cx = a.lx[soff + t0], cy = a.ly[soff + t0], cz = a.lz[soff + t0];
+    float cvx = a.lvx[soff + t0], cvy = a.lvy[soff + t0], cyaw = a.lyaw[soff + t0];
+    uint8_t cv = a.lv[soff + t0] ? 1 : 0;
+    grid_cx = cx; grid_cy = cy;
+    lx0 = a.lx[soff + 0]; ly0 = a.ly[soff + 0];
+    lx_end = a.lx[soff + (T - 1)]; ly_end = a.ly[soff + (T - 1)];
+    for (int32_t s = 0; s < S; ++s) {
+      const int32_t tn = clamp_i32(a.init_steps + s, 0, T - 1);
+      const uint8_t lv_n = a.lv[soff + tn] ? 1 : 0;
+      float inv_acc = 0.0f, inv_steer = 0.0f;
+      compute_inv_action_algo(a, cvx, cvy, cyaw, cv, a.lvx[soff + tn], a.lvy[soff + tn],
+                              a.lyaw[soff + tn], lv_n, inv_acc, inv_steer);
+      float nx, ny, nvx, nvy, nyaw;
+      bicycle_forward(cx, cy, cvx, cvy, cyaw, inv_acc, inv_steer,
+                      a.dyn_dt, a.dyn_dt2, a.dyn_max_acc, a.dyn_max_steer,
+                      a.dyn_norm, a.math_exact, nx, ny, nvx, nvy, nyaw);
+      cx = nx; cy = ny; cvx = nvx; cvy = nvy; cyaw = nyaw;
+      cv = (cv != 0) ? 1 : (a.allow_injection ? lv_n : 0);
+      sb[0 * T + tn] = cx; sb[1 * T + tn] = cy;
+      sb[2 * T + tn] = cvx; sb[3 * T + tn] = cvy;
+      sb[4 * T + tn] = cyaw; sv[tn] = cv;
+    }
+    a.end_x[b] = cx; a.end_y[b] = cy; a.end_z[b] = cz;
+    a.end_vx[b] = cvx; a.end_vy[b] = cvy; a.end_yaw[b] = cyaw; a.end_v[b] = cv;
+  } else if (slist.size() > 1) {
+    const size_t ns = slist.size();
+    mbuf.resize(ns * 6 * static_cast<size_t>(T));
+    mval.resize(ns * static_cast<size_t>(T));
+    for (size_t k = 0; k < ns; ++k) {
+      const int64_t soff = (b_obj + slist[k]) * T;
+      copy_prefix(soff, mbuf.data() + k * 6 * T, mval.data() + k * T);
+      grid_cx += a.lx[soff + t0]; grid_cy += a.ly[soff + t0];
+    }
+    const int64_t s0off = (b_obj + si) * T;
+    lx0 = a.lx[s0off + 0]; ly0 = a.ly[s0off + 0];
+    lx_end = a.lx[s0off + (T - 1)]; ly_end = a.ly[s0off + (T - 1)];
+    for (int32_t s = 0; s < S; ++s) {
+      const int32_t tc = clamp_i32(a.init_steps + s - 1, 0, T - 1);
+      const int32_t tn = clamp_i32(a.init_steps + s, 0, T - 1);
+      float sum_acc = 0.0f, sum_steer = 0.0f;
+      for (size_t k = 0; k < ns; ++k) {
+        const int64_t soff = (b_obj + slist[k]) * T;
+        const float* kb = mbuf.data() + k * 6 * T;
+        const uint8_t* kv = mval.data() + k * T;
+        float ia = 0.0f, is_ = 0.0f;
+        compute_inv_action_algo(a, kb[2 * T + tc], kb[3 * T + tc], kb[4 * T + tc], kv[tc],
+                                a.lvx[soff + tn], a.lvy[soff + tn], a.lyaw[soff + tn],
+                                a.lv[soff + tn] ? 1 : 0, ia, is_);
+        sum_acc += ia; sum_steer += is_;
+      }
+      for (size_t k = 0; k < ns; ++k) {
+        const int64_t soff = (b_obj + slist[k]) * T;
+        float* kb = mbuf.data() + k * 6 * T;
+        uint8_t* kv = mval.data() + k * T;
+        const uint8_t lv_n = a.lv[soff + tn] ? 1 : 0;
+        float nx, ny, nvx, nvy, nyaw;
+        bicycle_forward(kb[0 * T + tc], kb[1 * T + tc], kb[2 * T + tc], kb[3 * T + tc], kb[4 * T + tc],
+                        sum_acc, sum_steer, a.dyn_dt, a.dyn_dt2, a.dyn_max_acc, a.dyn_max_steer,
+                        a.dyn_norm, a.math_exact, nx, ny, nvx, nvy, nyaw);
+        kb[0 * T + tn] = nx; kb[1 * T + tn] = ny;
+        kb[2 * T + tn] = nvx; kb[3 * T + tn] = nvy; kb[4 * T + tn] = nyaw;
+        kv[tn] = (kv[tc] != 0) ? 1 : (a.allow_injection ? lv_n : 0);
+      }
+    }
+    std::memcpy(sb, mbuf.data(), static_cast<size_t>(6 * T) * sizeof(float));
+    std::memcpy(sv, mval.data(), static_cast<size_t>(T));
+    const int32_t t_end = clamp_i32(a.init_steps + S - 1, 0, T - 1);
+    float ex = 0.0f, ey = 0.0f, ez = 0.0f, evx = 0.0f, evy = 0.0f, eyaw = 0.0f;
+    uint8_t ev = 0;
+    for (size_t k = 0; k < ns; ++k) {
+      const int64_t soff = (b_obj + slist[k]) * T;
+      const float* kb = mbuf.data() + k * 6 * T;
+      const uint8_t* kv = mval.data() + k * T;
+      ex += kb[0 * T + t_end]; ey += kb[1 * T + t_end]; ez += a.lz[soff + t0];
+      evx += kb[2 * T + t_end]; evy += kb[3 * T + t_end]; eyaw += kb[4 * T + t_end];
+      ev |= kv[t_end];
+    }
+    a.end_x[b] = ex; a.end_y[b] = ey; a.end_z[b] = ez;
+    a.end_vx[b] = evx; a.end_vy[b] = evy; a.end_yaw[b] = eyaw; a.end_v[b] = ev;
+  } else {
+    a.end_x[b] = 0.0f; a.end_y[b] = 0.0f; a.end_z[b] = 0.0f;
+    a.end_vx[b] = 0.0f; a.end_vy[b] = 0.0f; a.end_yaw[b] = 0.0f; a.end_v[b] = 0;
+  }
+
+  if (P > 0) {
+    const int64_t bp = static_cast<int64_t>(b) * P;
+    grid.build(a.rg_x + bp, a.rg_y + bp, a.rg_z + bp,
+               a.rg_types + bp, a.rg_ids + bp, a.rg_valid + bp,
+               P, grid_cx, grid_cy, false, a.math_exact != 0);
+  }
+  if (a.M_paths > 0 && a.L_pts > 0) {
+    const int64_t spb = static_cast<int64_t>(b) * a.M_paths * a.L_pts;
+    const uint8_t* onr_b = a.sp_on_route + static_cast<int64_t>(b) * a.M_paths;
+    pcache.build(a.sp_x + spb, a.sp_y + spb, a.sp_arc + spb, a.sp_valid + spb,
+                 onr_b, a.sp_ids ? (a.sp_ids + spb) : nullptr,
+                 a.M_paths, a.L_pts, lx0, ly0, lx_end, ly_end, a.math_exact != 0);
+  }
+  return si;
+}
+
+static inline void eval_expert_step_b_s(
+    const ExpertEvalCoreArgs& a, int32_t b, int32_t s, int32_t si,
+    const std::vector<int32_t>& slist, const std::vector<int32_t>& others,
+    const float* sb, const uint8_t* sv,
+    const std::vector<float>& mbuf, const std::vector<uint8_t>& mval,
+    const ScenarioGrid& grid, const ScenarioPathsCache& pcache) {
+  const int32_t S = a.S, N = a.N, T = a.T, P = a.P;
+  const int32_t has_sp = (a.M_paths > 0 && a.L_pts > 0) ? 1 : 0;
+  const int32_t n_oth = static_cast<int32_t>(others.size());
+  const bool multi = (slist.size() > 1);
+  eval_one_step_metrics(
+      b, s, S, a.init_steps, a.init_steps, N, T, P, a.M_paths, a.L_pts,
+      si, others.data(), n_oth, true, sb, sv,
+      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+      a.lx, a.ly, a.lz, a.lvx, a.lvy, a.lyaw, a.ll, a.lw, a.lv,
+      a.is_sdc, a.rg_x, a.rg_y, a.rg_z, a.rg_dx, a.rg_dy, a.rg_ids, a.rg_types, a.rg_valid,
+      a.sp_x, a.sp_y, a.sp_arc, a.sp_valid, a.sp_on_route, a.sp_ids,
+      multi ? nullptr : &grid, &pcache,
+      a.kim_dt, a.kim_dt2, a.kim_max_acc, a.kim_max_steer,
+      multi ? 0x7C : 0x7F, has_sp, a.math_exact, a.allow_injection, a.out);
+  if (!multi) return;
+
+  const int64_t out_idx = static_cast<int64_t>(b) * S + s;
+  const int32_t t_eval = clamp_i32(a.init_steps + s, 0, T - 1);
+  const int32_t t0_dim = clamp_i32(a.init_steps - 1, 0, T - 1);
+  const int32_t t_dim = (t_eval <= t0_dim) ? t_eval : t0_dim;
+  const int64_t b_obj = static_cast<int64_t>(b) * N;
+  float cx = 0.0f, cy = 0.0f, cz = 0.0f, cl = 0.0f, cw = 0.0f, cyaw = 0.0f;
+  uint8_t cv = 0;
+  for (size_t idx_s = 0; idx_s < slist.size(); ++idx_s) {
+    const int64_t soff = (b_obj + slist[idx_s]) * T;
+    const float* kb = mbuf.data() + idx_s * 6 * T;
+    const uint8_t* kv = mval.data() + idx_s * T;
+    cx += kb[0 * T + t_eval]; cy += kb[1 * T + t_eval]; cz += a.lz[soff + t_dim];
+    cl += a.ll[soff + t_dim]; cw += a.lw[soff + t_dim]; cyaw += kb[4 * T + t_eval];
+    cv |= kv[t_eval] ? 1 : 0;
+  }
+  eval_sdc_offroad_and_overlap(
+      b, out_idx, t_eval, t0_dim, t_dim, N, T, P, -1,
+      cx, cy, cz, cl, cw, cyaw, cv,
+      others.data(), n_oth, true, a.allow_injection,
+      a.lx, a.ly, a.ll, a.lw, a.lyaw, a.lv,
+      a.rg_x, a.rg_y, a.rg_z, a.rg_dx, a.rg_dy, a.rg_ids, a.rg_types, a.rg_valid,
+      &grid, 0x03, a.math_exact, a.out);
+}
+
 static void run_expert_eval_core(const ExpertEvalCoreArgs& a) {
   const int32_t B = a.B, T = a.T, S = a.S;
   if (B <= 0 || S <= 0) return;
 
-  // Fused L2-hot single-phase execution when B >= 16 (or single-threaded):
-  // eliminates inter-phase barrier, keeps ScenarioGrid & ScenarioPathsCache in
-  // thread-local L1/L2 cache, and avoids touching B-wide scratch arrays!
   if (B >= 16 || g_pool.desired_threads.load(std::memory_order_relaxed) <= 1) {
     struct FusedCtx { const ExpertEvalCoreArgs* a; } fctx{&a};
     g_pool.parallel_for(B, 1, [](void* raw, int b0, int b1) {
       const auto& a = *static_cast<FusedCtx*>(raw)->a;
-      const int32_t N = a.N, T = a.T, P = a.P, S = a.S;
-      const int32_t t0 = clamp_i32(a.init_steps - 1, 0, T - 1);
-      const int32_t t0_dim = t0;
-      const float min_a = a.dyn_norm ? -1.0f : -a.dyn_max_acc;
-      const float max_a = a.dyn_norm ? 1.0f : a.dyn_max_acc;
-      const float min_s = a.dyn_norm ? -1.0f : -a.dyn_max_steer;
-      const float max_s = a.dyn_norm ? 1.0f : a.dyn_max_steer;
-
-      auto compute_inv_action = [&](float cvx, float cvy, float cyaw, uint8_t cv,
-                                    float lvx_n, float lvy_n, float lyaw_n, uint8_t lv_n,
-                                    float& out_acc, float& out_steer) {
-        const bool act_valid = (cv != 0) && (lv_n != 0);
-        const float spd0 = std::sqrt(xla_fmaf(cvx, cvx, cvy * cvy));
-        const float spd1_log = std::sqrt(xla_fmaf(lvx_n, lvx_n, lvy_n * lvy_n));
-        float inv_acc = (spd1_log - spd0) / a.dyn_dt;
-        const float y0_w = wrap_yaw_f32(cyaw);
-        const float y1_w = wrap_yaw_f32(lyaw_n);
-        float real_y1 = atan2_exact_f32(lvy_n, lvx_n);
-        if (std::fabs(spd1_log) <= kSpeedLimit) real_y1 = y1_w;
-        const float dyaw_inv = wrap_yaw_f32(real_y1 - y0_w);
-        const float arc_inv = xla_fmaf(spd0, a.dyn_dt, (inv_acc * 0.5f) * a.dyn_dt2);
-        float inv_steer = dyaw_inv / arc_inv;
-        if (std::fabs(spd0) < kSpeedLimit || std::fabs(spd1_log) < kSpeedLimit) inv_steer = 0.0f;
-        if (!act_valid) { inv_acc = 0.0f; inv_steer = 0.0f; }
-        if (a.dyn_norm) {
-          inv_acc /= a.dyn_max_acc;
-          inv_steer /= a.dyn_max_steer;
-        }
-        out_acc = clamp_nan_f32(inv_acc, min_a, max_a);
-        out_steer = clamp_nan_f32(inv_steer, min_s, max_s);
-      };
-
       thread_local ScenarioGrid tl_grid;
       thread_local ScenarioPathsCache tl_pcache;
-      thread_local std::vector<int32_t> tl_slist;
-      thread_local std::vector<int32_t> tl_others;
-      thread_local std::vector<float> tl_sb;
-      thread_local std::vector<uint8_t> tl_sv;
-      thread_local std::vector<float> tl_mbuf;
-      thread_local std::vector<uint8_t> tl_mval;
-
-      if (static_cast<int32_t>(tl_sb.size()) < 6 * T) tl_sb.resize(static_cast<size_t>(6) * T);
-      if (static_cast<int32_t>(tl_sv.size()) < T) tl_sv.resize(static_cast<size_t>(T));
-      float* sb = tl_sb.data();
-      uint8_t* sv = tl_sv.data();
-
+      thread_local std::vector<int32_t> tl_slist, tl_others;
+      thread_local std::vector<float> tl_sb, tl_mbuf;
+      thread_local std::vector<uint8_t> tl_sv, tl_mval;
+      if (static_cast<int32_t>(tl_sb.size()) < 6 * a.T) tl_sb.resize(static_cast<size_t>(6) * a.T);
+      if (static_cast<int32_t>(tl_sv.size()) < a.T) tl_sv.resize(static_cast<size_t>(a.T));
       for (int b = b0; b < b1; ++b) {
-        const int64_t b_obj = static_cast<int64_t>(b) * N;
-        tl_slist.clear();
-        tl_others.clear();
-        for (int32_t j = 0; j < N; ++j) {
-          if (a.is_sdc[b_obj + j]) {
-            tl_slist.push_back(j);
-          } else {
-            const uint8_t* jv = a.lv + (b_obj + j) * T;
-            bool any_v = false;
-            for (int32_t t = a.init_steps; t < a.init_steps + S && t < T; ++t) {
-              if (jv[t]) { any_v = true; break; }
-            }
-            if (any_v) tl_others.push_back(j);
-          }
-        }
-        const int32_t si = tl_slist.empty() ? -1 : tl_slist[0];
-        float cx = 0.0f, cy = 0.0f, cz = 0.0f, cvx = 0.0f, cvy = 0.0f, cyaw = 0.0f;
-        uint8_t cv = 0;
-        float lx0 = 0.0f, ly0 = 0.0f, lx_end = 0.0f, ly_end = 0.0f;
-        float grid_cx = 0.0f, grid_cy = 0.0f;
-
-        if (tl_slist.size() == 1) {
-          const int64_t soff = (b_obj + si) * T;
-          for (int32_t t = 0; t <= t0; ++t) {
-            sb[0 * T + t] = a.lx[soff + t];
-            sb[1 * T + t] = a.ly[soff + t];
-            sb[2 * T + t] = a.lvx[soff + t];
-            sb[3 * T + t] = a.lvy[soff + t];
-            sb[4 * T + t] = a.lyaw[soff + t];
-            sv[t] = a.lv[soff + t] ? 1 : 0;
-          }
-          cx = a.lx[soff + t0]; cy = a.ly[soff + t0]; cz = a.lz[soff + t0];
-          cvx = a.lvx[soff + t0]; cvy = a.lvy[soff + t0]; cyaw = a.lyaw[soff + t0];
-          cv = a.lv[soff + t0] ? 1 : 0;
-          grid_cx = cx; grid_cy = cy;
-          lx0 = a.lx[soff + 0]; ly0 = a.ly[soff + 0];
-          lx_end = a.lx[soff + (T - 1)]; ly_end = a.ly[soff + (T - 1)];
-          for (int32_t s = 0; s < S; ++s) {
-            const int32_t tn = clamp_i32(a.init_steps + s, 0, T - 1);
-            const uint8_t lv_n = a.lv[soff + tn] ? 1 : 0;
-            float inv_acc = 0.0f, inv_steer = 0.0f;
-            compute_inv_action(cvx, cvy, cyaw, cv, a.lvx[soff + tn], a.lvy[soff + tn],
-                               a.lyaw[soff + tn], lv_n, inv_acc, inv_steer);
-            float nx, ny, nvx, nvy, nyaw;
-            bicycle_forward(cx, cy, cvx, cvy, cyaw, inv_acc, inv_steer,
-                            a.dyn_dt, a.dyn_dt2, a.dyn_max_acc, a.dyn_max_steer,
-                            a.dyn_norm, a.math_exact, nx, ny, nvx, nvy, nyaw);
-            cx = nx; cy = ny; cvx = nvx; cvy = nvy; cyaw = nyaw;
-            cv = (cv != 0) ? 1 : (a.allow_injection ? lv_n : 0);
-            sb[0 * T + tn] = cx; sb[1 * T + tn] = cy;
-            sb[2 * T + tn] = cvx; sb[3 * T + tn] = cvy;
-            sb[4 * T + tn] = cyaw; sv[tn] = cv;
-          }
-          a.end_x[b] = cx; a.end_y[b] = cy; a.end_z[b] = cz;
-          a.end_vx[b] = cvx; a.end_vy[b] = cvy; a.end_yaw[b] = cyaw; a.end_v[b] = cv;
-        } else if (tl_slist.size() > 1) {
-          const size_t ns = tl_slist.size();
-          tl_mbuf.resize(ns * 6 * static_cast<size_t>(T));
-          tl_mval.resize(ns * static_cast<size_t>(T));
-          for (size_t k = 0; k < ns; ++k) {
-            const int64_t soff = (b_obj + tl_slist[k]) * T;
-            float* kb = tl_mbuf.data() + k * 6 * T;
-            uint8_t* kv = tl_mval.data() + k * T;
-            for (int32_t t = 0; t <= t0; ++t) {
-              kb[0 * T + t] = a.lx[soff + t]; kb[1 * T + t] = a.ly[soff + t];
-              kb[2 * T + t] = a.lvx[soff + t]; kb[3 * T + t] = a.lvy[soff + t];
-              kb[4 * T + t] = a.lyaw[soff + t]; kv[t] = a.lv[soff + t] ? 1 : 0;
-            }
-            grid_cx += a.lx[soff + t0]; grid_cy += a.ly[soff + t0];
-          }
-          const int64_t s0off = (b_obj + si) * T;
-          lx0 = a.lx[s0off + 0]; ly0 = a.ly[s0off + 0];
-          lx_end = a.lx[s0off + (T - 1)]; ly_end = a.ly[s0off + (T - 1)];
-          for (int32_t s = 0; s < S; ++s) {
-            const int32_t tc = clamp_i32(a.init_steps + s - 1, 0, T - 1);
-            const int32_t tn = clamp_i32(a.init_steps + s, 0, T - 1);
-            float sum_acc = 0.0f, sum_steer = 0.0f;
-            for (size_t k = 0; k < ns; ++k) {
-              const int64_t soff = (b_obj + tl_slist[k]) * T;
-              const float* kb = tl_mbuf.data() + k * 6 * T;
-              const uint8_t* kv = tl_mval.data() + k * T;
-              float ia = 0.0f, is_ = 0.0f;
-              compute_inv_action(kb[2 * T + tc], kb[3 * T + tc], kb[4 * T + tc], kv[tc],
-                                 a.lvx[soff + tn], a.lvy[soff + tn], a.lyaw[soff + tn],
-                                 a.lv[soff + tn] ? 1 : 0, ia, is_);
-              sum_acc += ia; sum_steer += is_;
-            }
-            for (size_t k = 0; k < ns; ++k) {
-              const int64_t soff = (b_obj + tl_slist[k]) * T;
-              float* kb = tl_mbuf.data() + k * 6 * T;
-              uint8_t* kv = tl_mval.data() + k * T;
-              const uint8_t lv_n = a.lv[soff + tn] ? 1 : 0;
-              float nx, ny, nvx, nvy, nyaw;
-              bicycle_forward(kb[0 * T + tc], kb[1 * T + tc], kb[2 * T + tc], kb[3 * T + tc], kb[4 * T + tc],
-                              sum_acc, sum_steer, a.dyn_dt, a.dyn_dt2, a.dyn_max_acc, a.dyn_max_steer,
-                              a.dyn_norm, a.math_exact, nx, ny, nvx, nvy, nyaw);
-              kb[0 * T + tn] = nx; kb[1 * T + tn] = ny;
-              kb[2 * T + tn] = nvx; kb[3 * T + tn] = nvy;
-              kb[4 * T + tn] = nyaw;
-              kv[tn] = (kv[tc] != 0) ? 1 : (a.allow_injection ? lv_n : 0);
-            }
-          }
-          std::memcpy(sb, tl_mbuf.data(), static_cast<size_t>(6 * T) * sizeof(float));
-          std::memcpy(sv, tl_mval.data(), static_cast<size_t>(T));
-          const int32_t t_end = clamp_i32(a.init_steps + S - 1, 0, T - 1);
-          float ex = 0.0f, ey = 0.0f, ez = 0.0f, evx = 0.0f, evy = 0.0f, eyaw = 0.0f;
-          uint8_t ev = 0;
-          for (size_t k = 0; k < ns; ++k) {
-            const int64_t soff = (b_obj + tl_slist[k]) * T;
-            const float* kb = tl_mbuf.data() + k * 6 * T;
-            const uint8_t* kv = tl_mval.data() + k * T;
-            ex += kb[0 * T + t_end]; ey += kb[1 * T + t_end]; ez += a.lz[soff + t0];
-            evx += kb[2 * T + t_end]; evy += kb[3 * T + t_end]; eyaw += kb[4 * T + t_end];
-            ev |= kv[t_end];
-          }
-          a.end_x[b] = ex; a.end_y[b] = ey; a.end_z[b] = ez;
-          a.end_vx[b] = evx; a.end_vy[b] = evy; a.end_yaw[b] = eyaw; a.end_v[b] = ev;
-        } else {
-          a.end_x[b] = 0.0f; a.end_y[b] = 0.0f; a.end_z[b] = 0.0f;
-          a.end_vx[b] = 0.0f; a.end_vy[b] = 0.0f; a.end_yaw[b] = 0.0f; a.end_v[b] = 0;
-        }
-
-        if (P > 0) {
-          const int64_t bp = static_cast<int64_t>(b) * P;
-          tl_grid.build(a.rg_x + bp, a.rg_y + bp, a.rg_z + bp,
-                        a.rg_types + bp, a.rg_ids + bp, a.rg_valid + bp,
-                        P, grid_cx, grid_cy, false, a.math_exact != 0);
-        }
-        if (a.M_paths > 0 && a.L_pts > 0) {
-          const int64_t spb = static_cast<int64_t>(b) * a.M_paths * a.L_pts;
-          const uint8_t* onr_b = a.sp_on_route + static_cast<int64_t>(b) * a.M_paths;
-          tl_pcache.build(a.sp_x + spb, a.sp_y + spb, a.sp_arc + spb, a.sp_valid + spb,
-                          onr_b, a.sp_ids ? (a.sp_ids + spb) : nullptr,
-                          a.M_paths, a.L_pts, lx0, ly0, lx_end, ly_end, a.math_exact != 0);
-        }
-
-        const int32_t has_sp = (a.M_paths > 0 && a.L_pts > 0) ? 1 : 0;
-        const int32_t n_oth = static_cast<int32_t>(tl_others.size());
-        if (tl_slist.size() <= 1) {
-          for (int32_t s = 0; s < S; ++s) {
-            eval_one_step_metrics(
-                b, s, S, a.init_steps, a.init_steps,
-                N, T, P, a.M_paths, a.L_pts,
-                si, tl_others.data(), n_oth, true, sb, sv,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                a.lx, a.ly, a.lz, a.lvx, a.lvy, a.lyaw, a.ll, a.lw, a.lv,
-                a.is_sdc, a.rg_x, a.rg_y, a.rg_z, a.rg_dx, a.rg_dy, a.rg_ids, a.rg_types, a.rg_valid,
-                a.sp_x, a.sp_y, a.sp_arc, a.sp_valid, a.sp_on_route, a.sp_ids,
-                &tl_grid, &tl_pcache,
-                a.kim_dt, a.kim_dt2, a.kim_max_acc, a.kim_max_steer,
-                0x7F, has_sp, a.math_exact, a.allow_injection, a.out);
-          }
-        } else {
-          for (int32_t s = 0; s < S; ++s) {
-            eval_one_step_metrics(
-                b, s, S, a.init_steps, a.init_steps,
-                N, T, P, a.M_paths, a.L_pts,
-                si, tl_others.data(), n_oth, true, sb, sv,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                a.lx, a.ly, a.lz, a.lvx, a.lvy, a.lyaw, a.ll, a.lw, a.lv,
-                a.is_sdc, a.rg_x, a.rg_y, a.rg_z, a.rg_dx, a.rg_dy, a.rg_ids, a.rg_types, a.rg_valid,
-                a.sp_x, a.sp_y, a.sp_arc, a.sp_valid, a.sp_on_route, a.sp_ids,
-                nullptr, &tl_pcache,
-                a.kim_dt, a.kim_dt2, a.kim_max_acc, a.kim_max_steer,
-                0x7C, has_sp, a.math_exact, a.allow_injection, a.out);
-            const int64_t out_idx = static_cast<int64_t>(b) * S + s;
-            const int32_t t_eval = clamp_i32(a.init_steps + s, 0, T - 1);
-            const int32_t t_dim = (t_eval <= t0_dim) ? t_eval : t0_dim;
-            float mcx = 0.0f, mcy = 0.0f, mcz = 0.0f, mcl = 0.0f, mcw = 0.0f, mcyaw = 0.0f;
-            uint8_t mcv = 0;
-            for (size_t idx_s = 0; idx_s < tl_slist.size(); ++idx_s) {
-              const int64_t soff = (b_obj + tl_slist[idx_s]) * T;
-              const float* kb = tl_mbuf.data() + idx_s * 6 * T;
-              const uint8_t* kv = tl_mval.data() + idx_s * T;
-              mcx += kb[0 * T + t_eval]; mcy += kb[1 * T + t_eval]; mcz += a.lz[soff + t_dim];
-              mcl += a.ll[soff + t_dim]; mcw += a.lw[soff + t_dim]; mcyaw += kb[4 * T + t_eval];
-              mcv |= kv[t_eval] ? 1 : 0;
-            }
-            const float mca = cos_exact_f32(mcyaw), msa = sin_exact_f32(mcyaw);
-            if (P > 0) {
-              const float hl = mcl * 0.5f, hw = mcw * 0.5f;
-              const float lc = hl * mca, ls = hl * msa, wc = hw * mca, ws = hw * msa;
-              float qx[4] = {(lc + ws) + mcx, (lc - ws) + mcx, (-lc - ws) + mcx, (-lc + ws) + mcx};
-              float qy[4] = {(ls - wc) + mcy, (ls + wc) + mcy, (-ls + wc) + mcy, (-ls - wc) + mcy};
-              const int64_t bp = static_cast<int64_t>(b) * P;
-              bool any_off = false;
-              if (a.math_exact) {
-                any_off = tl_grid.eval_offroad_4corners_math(
-                    mcz, qx, qy, a.rg_x + bp, a.rg_y + bp, a.rg_z + bp,
-                    a.rg_dx + bp, a.rg_dy + bp, a.rg_ids + bp, a.rg_types + bp, a.rg_valid + bp, P);
-              } else {
-                int32_t ed_idx[4];
-                tl_grid.query_ed_4corners_algo(mcz, qx, qy, ed_idx);
-                for (int corner = 0; corner < 4; ++corner) {
-                  const int32_t ie = ed_idx[corner];
-                  const int32_t ip = (ie > 0) ? (ie - 1) : 0;
-                  const float nx = a.rg_x[bp + ie], ny = a.rg_y[bp + ie];
-                  const float nvx = a.rg_dx[bp + ie], nvy = a.rg_dy[bp + ie];
-                  const float pvx = a.rg_dx[bp + ip], pvy = a.rg_dy[bp + ip];
-                  const bool prior_same = (a.rg_ids[bp + ie] == a.rg_ids[bp + ip]);
-                  const float tex = qx[corner] - nx, tey = qy[corner] - ny;
-                  const float cp = tex * nvy - tey * nvx;
-                  const float cp_prior = tex * pvy - tey * pvx;
-                  const float chosen = (prior_same && (cp_prior < cp)) ? cp_prior : cp;
-                  const float sgn = sign_f32(chosen);
-                  const float ddx = nx - qx[corner], ddy = ny - qy[corner];
-                  if (std::sqrt(ddx * ddx + ddy * ddy) * sgn > 0.0f) { any_off = true; break; }
-                }
-              }
-              a.out.offroad_v[out_idx] = any_off ? 1.0f : 0.0f;
-              a.out.offroad_m[out_idx] = 1;
-            } else {
-              a.out.offroad_v[out_idx] = 0.0f;
-              a.out.offroad_m[out_idx] = 1;
-            }
-            bool hit = false;
-            if (mcl != 0.0f && mcw != 0.0f) {
-              const float ra_bound = 0.5f * std::fabs(mcl) + 0.5f * std::fabs(mcw);
-              for (int32_t j : tl_others) {
-                const int64_t jrow = (b_obj + j) * T;
-                uint8_t jv = a.lv[jrow + t_eval];
-                if (!a.allow_injection && t_eval > t0_dim && jv) {
-                  for (int32_t tk = t0_dim; tk < t_eval; ++tk) {
-                    if (!a.lv[jrow + tk]) { jv = 0; break; }
-                  }
-                }
-                if (!jv) continue;
-                const float lb = a.ll[jrow + t_dim], wb = a.lw[jrow + t_dim];
-                if (lb == 0.0f || wb == 0.0f) continue;
-                const float xb = a.lx[jrow + t_eval], yb = a.ly[jrow + t_eval];
-                const float r_sum = ra_bound + 0.5f * std::fabs(lb) + 0.5f * std::fabs(wb);
-                if (std::fabs(xb - mcx) > r_sum || std::fabs(yb - mcy) > r_sum) continue;
-                const float ybw = a.lyaw[jrow + t_eval];
-                if (a.math_exact ? overlap_boxes_math_f64(mcx, mcy, mcl, mcw, mcyaw, xb, yb, lb, wb, ybw)
-                                 : upstream_overlap_boxes_f32(mcx, mcy, mcl, mcw, mca, msa, xb, yb, lb, wb,
-                                                              cos_exact_f32(ybw), sin_exact_f32(ybw))) {
-                  hit = true;
-                  break;
-                }
-              }
-            }
-            a.out.overlap_v[out_idx] = hit ? 1.0f : 0.0f;
-            a.out.overlap_m[out_idx] = mcv;
-          }
+        const int32_t si = prep_and_rollout_expert_scenario(
+            a, b, tl_slist, tl_others, tl_sb.data(), tl_sv.data(),
+            tl_mbuf, tl_mval, tl_grid, tl_pcache);
+        for (int32_t s = 0; s < a.S; ++s) {
+          eval_expert_step_b_s(a, b, s, si, tl_slist, tl_others,
+                               tl_sb.data(), tl_sv.data(), tl_mbuf, tl_mval, tl_grid, tl_pcache);
         }
       }
     }, &fctx);
@@ -3747,8 +3427,7 @@ static void run_expert_eval_core(const ExpertEvalCoreArgs& a) {
   if (static_cast<int32_t>(grids.size()) < B) grids.resize(static_cast<size_t>(B));
   if (static_cast<int32_t>(pcaches.size()) < B) pcaches.resize(static_cast<size_t>(B));
 
-  // Phase 1: Per-scenario expert trajectory rollout + spatial grid & paths cache build
-  struct Phase1Ctx {
+  struct ScratchCtx {
     const ExpertEvalCoreArgs* a;
     int32_t* sdc_idx;
     std::vector<int32_t>* sdc_lists;
@@ -3759,340 +3438,37 @@ static void run_expert_eval_core(const ExpertEvalCoreArgs& a) {
     std::vector<uint8_t>* multi_sdc_val;
     ScenarioGrid* grids;
     ScenarioPathsCache* pcaches;
-  } p1{&a, sdc_idx.data(), sdc_lists.data(), active_others.data(),
-       sdc_buf.data(), sdc_val.data(), multi_sdc_buf.data(), multi_sdc_val.data(),
-       grids.data(), pcaches.data()};
+  } sctx{&a, sdc_idx.data(), sdc_lists.data(), active_others.data(),
+         sdc_buf.data(), sdc_val.data(), multi_sdc_buf.data(), multi_sdc_val.data(),
+         grids.data(), pcaches.data()};
 
   g_pool.parallel_for(B, 1, [](void* raw, int b0, int b1) {
-    auto* c = static_cast<Phase1Ctx*>(raw);
+    auto* c = static_cast<ScratchCtx*>(raw);
     const auto& a = *c->a;
-    const int32_t N = a.N, T = a.T, P = a.P, S = a.S;
-    const int32_t t0 = clamp_i32(a.init_steps - 1, 0, T - 1);
-    const float min_a = a.dyn_norm ? -1.0f : -a.dyn_max_acc;
-    const float max_a = a.dyn_norm ? 1.0f : a.dyn_max_acc;
-    const float min_s = a.dyn_norm ? -1.0f : -a.dyn_max_steer;
-    const float max_s = a.dyn_norm ? 1.0f : a.dyn_max_steer;
-
-    auto compute_inv_action = [&](float cvx, float cvy, float cyaw, uint8_t cv,
-                                  float lvx_n, float lvy_n, float lyaw_n, uint8_t lv_n,
-                                  float& out_acc, float& out_steer) {
-      const bool act_valid = (cv != 0) && (lv_n != 0);
-      const float spd0 = std::sqrt(xla_fmaf(cvx, cvx, cvy * cvy));
-      const float spd1_log = std::sqrt(xla_fmaf(lvx_n, lvx_n, lvy_n * lvy_n));
-      float inv_acc = (spd1_log - spd0) / a.dyn_dt;
-      const float y0_w = wrap_yaw_f32(cyaw);
-      const float y1_w = wrap_yaw_f32(lyaw_n);
-      float real_y1 = atan2_exact_f32(lvy_n, lvx_n);
-      if (std::fabs(spd1_log) <= kSpeedLimit) real_y1 = y1_w;
-      const float dyaw_inv = wrap_yaw_f32(real_y1 - y0_w);
-      const float arc_inv = xla_fmaf(spd0, a.dyn_dt, (inv_acc * 0.5f) * a.dyn_dt2);
-      float inv_steer = dyaw_inv / arc_inv;
-      if (std::fabs(spd0) < kSpeedLimit || std::fabs(spd1_log) < kSpeedLimit) inv_steer = 0.0f;
-      if (!act_valid) { inv_acc = 0.0f; inv_steer = 0.0f; }
-      if (a.dyn_norm) {
-        inv_acc /= a.dyn_max_acc;
-        inv_steer /= a.dyn_max_steer;
-      }
-      out_acc = clamp_nan_f32(inv_acc, min_a, max_a);
-      out_steer = clamp_nan_f32(inv_steer, min_s, max_s);
-    };
-
     for (int b = b0; b < b1; ++b) {
-      const int64_t b_obj = static_cast<int64_t>(b) * N;
-      auto& slist = c->sdc_lists[b];
-      slist.clear();
-      auto& others = c->active_others[b];
-      others.clear();
-      for (int32_t j = 0; j < N; ++j) {
-        if (a.is_sdc[b_obj + j]) {
-          slist.push_back(j);
-        } else {
-          const uint8_t* jv = a.lv + (b_obj + j) * T;
-          bool any_v = false;
-          for (int32_t t = a.init_steps; t < a.init_steps + S && t < T; ++t) {
-            if (jv[t]) { any_v = true; break; }
-          }
-          if (any_v) others.push_back(j);
-        }
-      }
-      const int32_t si = slist.empty() ? -1 : slist[0];
-      c->sdc_idx[b] = si;
-
-      float* sb = c->sdc_buf + static_cast<int64_t>(b) * 6 * T;
-      uint8_t* sv = c->sdc_val + static_cast<int64_t>(b) * T;
-      float cx = 0.0f, cy = 0.0f, cz = 0.0f, cvx = 0.0f, cvy = 0.0f, cyaw = 0.0f;
-      uint8_t cv = 0;
-      float lx0 = 0.0f, ly0 = 0.0f, lx_end = 0.0f, ly_end = 0.0f;
-      float grid_cx = 0.0f, grid_cy = 0.0f;
-
-      if (slist.size() == 1) {
-        const int64_t soff = (b_obj + si) * T;
-        for (int32_t t = 0; t <= t0; ++t) {
-          sb[0 * T + t] = a.lx[soff + t];
-          sb[1 * T + t] = a.ly[soff + t];
-          sb[2 * T + t] = a.lvx[soff + t];
-          sb[3 * T + t] = a.lvy[soff + t];
-          sb[4 * T + t] = a.lyaw[soff + t];
-          sv[t] = a.lv[soff + t] ? 1 : 0;
-        }
-        cx = a.lx[soff + t0]; cy = a.ly[soff + t0]; cz = a.lz[soff + t0];
-        cvx = a.lvx[soff + t0]; cvy = a.lvy[soff + t0]; cyaw = a.lyaw[soff + t0];
-        cv = a.lv[soff + t0] ? 1 : 0;
-        grid_cx = cx; grid_cy = cy;
-        lx0 = a.lx[soff + 0]; ly0 = a.ly[soff + 0];
-        lx_end = a.lx[soff + (T - 1)]; ly_end = a.ly[soff + (T - 1)];
-
-        for (int32_t s = 0; s < S; ++s) {
-          const int32_t tn = clamp_i32(a.init_steps + s, 0, T - 1);
-          const uint8_t lv_n = a.lv[soff + tn] ? 1 : 0;
-          float inv_acc = 0.0f, inv_steer = 0.0f;
-          compute_inv_action(cvx, cvy, cyaw, cv, a.lvx[soff + tn], a.lvy[soff + tn],
-                             a.lyaw[soff + tn], lv_n, inv_acc, inv_steer);
-          float nx, ny, nvx, nvy, nyaw;
-          bicycle_forward(cx, cy, cvx, cvy, cyaw, inv_acc, inv_steer,
-                          a.dyn_dt, a.dyn_dt2, a.dyn_max_acc, a.dyn_max_steer,
-                          a.dyn_norm, a.math_exact, nx, ny, nvx, nvy, nyaw);
-          cx = nx; cy = ny; cvx = nvx; cvy = nvy; cyaw = nyaw;
-          cv = (cv != 0) ? 1 : (a.allow_injection ? lv_n : 0);
-          sb[0 * T + tn] = cx; sb[1 * T + tn] = cy;
-          sb[2 * T + tn] = cvx; sb[3 * T + tn] = cvy;
-          sb[4 * T + tn] = cyaw; sv[tn] = cv;
-        }
-        a.end_x[b] = cx; a.end_y[b] = cy; a.end_z[b] = cz;
-        a.end_vx[b] = cvx; a.end_vy[b] = cvy; a.end_yaw[b] = cyaw; a.end_v[b] = cv;
-      } else if (slist.size() > 1) {
-        // Multi-SDC exact parity with PlanningAgentEnvironment:
-        // expert computes per-object inverse from log_traj[t..t+1], select_by_onehot sums
-        // actions across all SDCs, and PlanningAgentDynamics applies the summed action to every SDC.
-        const size_t ns = slist.size();
-        auto& mbuf = c->multi_sdc_buf[b];
-        auto& mval = c->multi_sdc_val[b];
-        mbuf.resize(ns * 6 * static_cast<size_t>(T));
-        mval.resize(ns * static_cast<size_t>(T));
-        for (size_t k = 0; k < ns; ++k) {
-          const int64_t soff = (b_obj + slist[k]) * T;
-          float* kb = mbuf.data() + k * 6 * T;
-          uint8_t* kv = mval.data() + k * T;
-          for (int32_t t = 0; t <= t0; ++t) {
-            kb[0 * T + t] = a.lx[soff + t]; kb[1 * T + t] = a.ly[soff + t];
-            kb[2 * T + t] = a.lvx[soff + t]; kb[3 * T + t] = a.lvy[soff + t];
-            kb[4 * T + t] = a.lyaw[soff + t]; kv[t] = a.lv[soff + t] ? 1 : 0;
-          }
-          grid_cx += a.lx[soff + t0]; grid_cy += a.ly[soff + t0];
-        }
-        const int64_t s0off = (b_obj + si) * T;
-        lx0 = a.lx[s0off + 0]; ly0 = a.ly[s0off + 0];
-        lx_end = a.lx[s0off + (T - 1)]; ly_end = a.ly[s0off + (T - 1)];
-        for (int32_t s = 0; s < S; ++s) {
-          const int32_t tc = clamp_i32(a.init_steps + s - 1, 0, T - 1);
-          const int32_t tn = clamp_i32(a.init_steps + s, 0, T - 1);
-          float sum_acc = 0.0f, sum_steer = 0.0f;
-          for (size_t k = 0; k < ns; ++k) {
-            const int64_t soff = (b_obj + slist[k]) * T;
-            const float* kb = mbuf.data() + k * 6 * T;
-            const uint8_t* kv = mval.data() + k * T;
-            float ia = 0.0f, is_ = 0.0f;
-            compute_inv_action(kb[2 * T + tc], kb[3 * T + tc], kb[4 * T + tc], kv[tc],
-                               a.lvx[soff + tn], a.lvy[soff + tn], a.lyaw[soff + tn],
-                               a.lv[soff + tn] ? 1 : 0, ia, is_);
-            sum_acc += ia;
-            sum_steer += is_;
-          }
-          for (size_t k = 0; k < ns; ++k) {
-            const int64_t soff = (b_obj + slist[k]) * T;
-            float* kb = mbuf.data() + k * 6 * T;
-            uint8_t* kv = mval.data() + k * T;
-            const uint8_t lv_n = a.lv[soff + tn] ? 1 : 0;
-            float nx, ny, nvx, nvy, nyaw;
-            bicycle_forward(kb[0 * T + tc], kb[1 * T + tc], kb[2 * T + tc], kb[3 * T + tc], kb[4 * T + tc],
-                            sum_acc, sum_steer, a.dyn_dt, a.dyn_dt2, a.dyn_max_acc, a.dyn_max_steer,
-                            a.dyn_norm, a.math_exact, nx, ny, nvx, nvy, nyaw);
-            kb[0 * T + tn] = nx; kb[1 * T + tn] = ny;
-            kb[2 * T + tn] = nvx; kb[3 * T + tn] = nvy;
-            kb[4 * T + tn] = nyaw;
-            kv[tn] = (kv[tc] != 0) ? 1 : (a.allow_injection ? lv_n : 0);
-          }
-        }
-        // Copy argmax SDC (k=0) into sb/sv for standard argmax metrics
-        std::memcpy(sb, mbuf.data(), static_cast<size_t>(6 * T) * sizeof(float));
-        std::memcpy(sv, mval.data(), static_cast<size_t>(T));
-        const int32_t t_end = clamp_i32(a.init_steps + S - 1, 0, T - 1);
-        float ex = 0.0f, ey = 0.0f, ez = 0.0f, evx = 0.0f, evy = 0.0f, eyaw = 0.0f;
-        uint8_t ev = 0;
-        for (size_t k = 0; k < ns; ++k) {
-          const int64_t soff = (b_obj + slist[k]) * T;
-          const float* kb = mbuf.data() + k * 6 * T;
-          const uint8_t* kv = mval.data() + k * T;
-          ex += kb[0 * T + t_end]; ey += kb[1 * T + t_end]; ez += a.lz[soff + t0];
-          evx += kb[2 * T + t_end]; evy += kb[3 * T + t_end]; eyaw += kb[4 * T + t_end];
-          ev |= kv[t_end];
-        }
-        a.end_x[b] = ex; a.end_y[b] = ey; a.end_z[b] = ez;
-        a.end_vx[b] = evx; a.end_vy[b] = evy; a.end_yaw[b] = eyaw; a.end_v[b] = ev;
-      } else {
-        a.end_x[b] = 0.0f; a.end_y[b] = 0.0f; a.end_z[b] = 0.0f;
-        a.end_vx[b] = 0.0f; a.end_vy[b] = 0.0f; a.end_yaw[b] = 0.0f; a.end_v[b] = 0;
-      }
-
-      if (P > 0) {
-        const int64_t bp = static_cast<int64_t>(b) * P;
-        c->grids[b].build(a.rg_x + bp, a.rg_y + bp, a.rg_z + bp,
-                          a.rg_types + bp, a.rg_ids + bp, a.rg_valid + bp,
-                          P, grid_cx, grid_cy, false, a.math_exact != 0);
-      }
-      if (a.M_paths > 0 && a.L_pts > 0) {
-        const int64_t spb = static_cast<int64_t>(b) * a.M_paths * a.L_pts;
-        const uint8_t* onr_b = a.sp_on_route + static_cast<int64_t>(b) * a.M_paths;
-        c->pcaches[b].build(a.sp_x + spb, a.sp_y + spb, a.sp_arc + spb, a.sp_valid + spb,
-                            onr_b, a.sp_ids ? (a.sp_ids + spb) : nullptr,
-                            a.M_paths, a.L_pts, lx0, ly0, lx_end, ly_end, a.math_exact != 0);
-      }
+      c->sdc_idx[b] = prep_and_rollout_expert_scenario(
+          a, b, c->sdc_lists[b], c->active_others[b],
+          c->sdc_buf + static_cast<int64_t>(b) * 6 * a.T,
+          c->sdc_val + static_cast<int64_t>(b) * a.T,
+          c->multi_sdc_buf[b], c->multi_sdc_val[b], c->grids[b], c->pcaches[b]);
     }
-  }, &p1);
-
-  // Phase 2: Parallelize all (B * S) step metric evaluations directly into (*batch, S) outputs!
-  struct Phase2Ctx {
-    const ExpertEvalCoreArgs* a;
-    const int32_t* sdc_idx;
-    const std::vector<int32_t>* sdc_lists;
-    const std::vector<int32_t>* active_others;
-    const float* sdc_buf;
-    const uint8_t* sdc_val;
-    const std::vector<float>* multi_sdc_buf;
-    const std::vector<uint8_t>* multi_sdc_val;
-    const ScenarioGrid* grids;
-    const ScenarioPathsCache* pcaches;
-  } p2{&a, sdc_idx.data(), sdc_lists.data(), active_others.data(),
-       sdc_buf.data(), sdc_val.data(), multi_sdc_buf.data(), multi_sdc_val.data(),
-       grids.data(), pcaches.data()};
+  }, &sctx);
 
   const int total_bs = B * S;
   const int chunk_bs = std::max(1, std::min(16, total_bs / std::max(1, g_pool.desired_threads.load(std::memory_order_relaxed) * 4)));
   g_pool.parallel_for(total_bs, chunk_bs, [](void* raw, int k0, int k1) {
-    auto* c = static_cast<Phase2Ctx*>(raw);
+    auto* c = static_cast<ScratchCtx*>(raw);
     const auto& a = *c->a;
-    const int32_t S = a.S;
     for (int k = k0; k < k1; ++k) {
-      const int32_t b = k / S;
-      const int32_t s = k - b * S;
-      const auto& others = c->active_others[b];
-      const auto& slist = c->sdc_lists[b];
-      if (slist.size() <= 1) {
-        eval_one_step_metrics(
-            b, s, S, a.init_steps, a.init_steps,
-            a.N, a.T, a.P, a.M_paths, a.L_pts,
-            c->sdc_idx[b], others.data(), static_cast<int32_t>(others.size()),
-            true, c->sdc_buf + static_cast<int64_t>(b) * 6 * a.T,
-            c->sdc_val + static_cast<int64_t>(b) * a.T,
-            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-            a.lx, a.ly, a.lz, a.lvx, a.lvy, a.lyaw, a.ll, a.lw, a.lv,
-            a.is_sdc, a.rg_x, a.rg_y, a.rg_z, a.rg_dx, a.rg_dy, a.rg_ids, a.rg_types, a.rg_valid,
-            a.sp_x, a.sp_y, a.sp_arc, a.sp_valid, a.sp_on_route, a.sp_ids,
-            &c->grids[b], &c->pcaches[b],
-            a.kim_dt, a.kim_dt2, a.kim_max_acc, a.kim_max_steer,
-            0x7F, (a.M_paths > 0 && a.L_pts > 0) ? 1 : 0, a.math_exact,
-            a.allow_injection, a.out);
-      } else {
-        // Multi-SDC: argmax for 0x7C, summed select_by_onehot for offroad/overlap (0x03)
-        eval_one_step_metrics(
-            b, s, S, a.init_steps, a.init_steps,
-            a.N, a.T, a.P, a.M_paths, a.L_pts,
-            slist[0], others.data(), static_cast<int32_t>(others.size()),
-            true, c->sdc_buf + static_cast<int64_t>(b) * 6 * a.T,
-            c->sdc_val + static_cast<int64_t>(b) * a.T,
-            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-            a.lx, a.ly, a.lz, a.lvx, a.lvy, a.lyaw, a.ll, a.lw, a.lv,
-            a.is_sdc, a.rg_x, a.rg_y, a.rg_z, a.rg_dx, a.rg_dy, a.rg_ids, a.rg_types, a.rg_valid,
-            a.sp_x, a.sp_y, a.sp_arc, a.sp_valid, a.sp_on_route, a.sp_ids,
-            nullptr, &c->pcaches[b],
-            a.kim_dt, a.kim_dt2, a.kim_max_acc, a.kim_max_steer,
-            0x7C, (a.M_paths > 0 && a.L_pts > 0) ? 1 : 0, a.math_exact,
-            a.allow_injection, a.out);
-        const int64_t out_idx = static_cast<int64_t>(b) * S + s;
-        const int32_t t_eval = clamp_i32(a.init_steps + s, 0, a.T - 1);
-        const int32_t t0_dim = clamp_i32(a.init_steps - 1, 0, a.T - 1);
-        const int32_t t_dim = (t_eval <= t0_dim) ? t_eval : t0_dim;
-        const int64_t b_obj = static_cast<int64_t>(b) * a.N;
-        const auto& mbuf = c->multi_sdc_buf[b];
-        const auto& mval = c->multi_sdc_val[b];
-        float cx = 0.0f, cy = 0.0f, cz = 0.0f, cl = 0.0f, cw = 0.0f, cyaw = 0.0f;
-        uint8_t cv = 0;
-        for (size_t idx_s = 0; idx_s < slist.size(); ++idx_s) {
-          const int64_t soff = (b_obj + slist[idx_s]) * a.T;
-          const float* kb = mbuf.data() + idx_s * 6 * a.T;
-          const uint8_t* kv = mval.data() + idx_s * a.T;
-          cx += kb[0 * a.T + t_eval]; cy += kb[1 * a.T + t_eval]; cz += a.lz[soff + t_dim];
-          cl += a.ll[soff + t_dim]; cw += a.lw[soff + t_dim]; cyaw += kb[4 * a.T + t_eval];
-          cv |= kv[t_eval] ? 1 : 0;
-        }
-        const float ca = cos_exact_f32(cyaw), sa = sin_exact_f32(cyaw);
-        if (a.P > 0) {
-          const float hl = cl * 0.5f, hw = cw * 0.5f;
-          const float lc = hl * ca, ls = hl * sa, wc = hw * ca, ws = hw * sa;
-          float qx[4] = {(lc + ws) + cx, (lc - ws) + cx, (-lc - ws) + cx, (-lc + ws) + cx};
-          float qy[4] = {(ls - wc) + cy, (ls + wc) + cy, (-ls + wc) + cy, (-ls - wc) + cy};
-          const int64_t bp = static_cast<int64_t>(b) * a.P;
-          bool any_off = false;
-          if (a.math_exact) {
-            any_off = c->grids[b].eval_offroad_4corners_math(
-                cz, qx, qy, a.rg_x + bp, a.rg_y + bp, a.rg_z + bp,
-                a.rg_dx + bp, a.rg_dy + bp, a.rg_ids + bp, a.rg_types + bp, a.rg_valid + bp, a.P);
-          } else {
-            int32_t ed_idx[4];
-            c->grids[b].query_ed_4corners_algo(cz, qx, qy, ed_idx);
-            for (int corner = 0; corner < 4; ++corner) {
-              const int32_t ie = ed_idx[corner];
-              const int32_t ip = (ie > 0) ? (ie - 1) : 0;
-              const float nx = a.rg_x[bp + ie], ny = a.rg_y[bp + ie];
-              const float nvx = a.rg_dx[bp + ie], nvy = a.rg_dy[bp + ie];
-              const float pvx = a.rg_dx[bp + ip], pvy = a.rg_dy[bp + ip];
-              const bool prior_same = (a.rg_ids[bp + ie] == a.rg_ids[bp + ip]);
-              const float tex = qx[corner] - nx, tey = qy[corner] - ny;
-              const float cp = tex * nvy - tey * nvx;
-              const float cp_prior = tex * pvy - tey * pvx;
-              const float chosen = (prior_same && (cp_prior < cp)) ? cp_prior : cp;
-              const float sgn = sign_f32(chosen);
-              const float ddx = nx - qx[corner], ddy = ny - qy[corner];
-              if (std::sqrt(ddx * ddx + ddy * ddy) * sgn > 0.0f) { any_off = true; break; }
-            }
-          }
-          a.out.offroad_v[out_idx] = any_off ? 1.0f : 0.0f;
-          a.out.offroad_m[out_idx] = 1;
-        } else {
-          a.out.offroad_v[out_idx] = 0.0f;
-          a.out.offroad_m[out_idx] = 1;
-        }
-        bool hit = false;
-        if (cl != 0.0f && cw != 0.0f) {
-          const float ra_bound = 0.5f * std::fabs(cl) + 0.5f * std::fabs(cw);
-          for (int32_t j : others) {
-            const int64_t jrow = (b_obj + j) * a.T;
-            uint8_t jv = a.lv[jrow + t_eval];
-            if (!a.allow_injection && t_eval > t0_dim && jv) {
-              for (int32_t tk = t0_dim; tk < t_eval; ++tk) {
-                if (!a.lv[jrow + tk]) { jv = 0; break; }
-              }
-            }
-            if (!jv) continue;
-            const float lb = a.ll[jrow + t_dim], wb = a.lw[jrow + t_dim];
-            if (lb == 0.0f || wb == 0.0f) continue;
-            const float xb = a.lx[jrow + t_eval], yb = a.ly[jrow + t_eval];
-            const float r_sum = ra_bound + 0.5f * std::fabs(lb) + 0.5f * std::fabs(wb);
-            if (std::fabs(xb - cx) > r_sum || std::fabs(yb - cy) > r_sum) continue;
-            const float ybw = a.lyaw[jrow + t_eval];
-            if (a.math_exact ? overlap_boxes_math_f64(cx, cy, cl, cw, cyaw, xb, yb, lb, wb, ybw)
-                             : upstream_overlap_boxes_f32(cx, cy, cl, cw, ca, sa, xb, yb, lb, wb,
-                                                          cos_exact_f32(ybw), sin_exact_f32(ybw))) {
-              hit = true;
-              break;
-            }
-          }
-        }
-        a.out.overlap_v[out_idx] = hit ? 1.0f : 0.0f;
-        a.out.overlap_m[out_idx] = cv;
-      }
+      const int32_t b = k / a.S;
+      const int32_t s = k - b * a.S;
+      eval_expert_step_b_s(
+          a, b, s, c->sdc_idx[b], c->sdc_lists[b], c->active_others[b],
+          c->sdc_buf + static_cast<int64_t>(b) * 6 * a.T,
+          c->sdc_val + static_cast<int64_t>(b) * a.T,
+          c->multi_sdc_buf[b], c->multi_sdc_val[b], c->grids[b], c->pcaches[b]);
     }
-  }, &p2);
+  }, &sctx);
   g_ffi_scratch.unlock();
 }
 
@@ -4270,69 +3646,13 @@ static void run_rollout_metrics_core(const RolloutMetricsCoreArgs& a) {
             cl += a.sl[off]; cw += a.sw[off]; cyaw += a.syaw[off];
             cv |= a.sv[off] ? 1 : 0;
           }
-          const float ca = cos_exact_f32(cyaw), sa = sin_exact_f32(cyaw);
-          if (a.metric_mask & 0x01) {
-            if (a.P > 0) {
-              const float hl = cl * 0.5f, hw = cw * 0.5f;
-              const float lc = hl * ca, ls = hl * sa, wc = hw * ca, ws = hw * sa;
-              float qx[4] = {(lc + ws) + cx, (lc - ws) + cx, (-lc - ws) + cx, (-lc + ws) + cx};
-              float qy[4] = {(ls - wc) + cy, (ls + wc) + cy, (-ls + wc) + cy, (-ls - wc) + cy};
-              const int64_t bp = static_cast<int64_t>(b) * a.P;
-              bool any_off = false;
-              if (a.math_exact) {
-                any_off = c->grids[b].eval_offroad_4corners_math(
-                    cz, qx, qy, a.rg_x + bp, a.rg_y + bp, a.rg_z + bp,
-                    a.rg_dx + bp, a.rg_dy + bp, a.rg_ids + bp, a.rg_types + bp, a.rg_valid + bp, a.P);
-              } else {
-                int32_t ed_idx[4];
-                c->grids[b].query_ed_4corners_algo(cz, qx, qy, ed_idx);
-                for (int corner = 0; corner < 4; ++corner) {
-                  const int32_t ie = ed_idx[corner];
-                  const int32_t ip = (ie > 0) ? (ie - 1) : 0;
-                  const float nx = a.rg_x[bp + ie], ny = a.rg_y[bp + ie];
-                  const float nvx = a.rg_dx[bp + ie], nvy = a.rg_dy[bp + ie];
-                  const float pvx = a.rg_dx[bp + ip], pvy = a.rg_dy[bp + ip];
-                  const bool prior_same = (a.rg_ids[bp + ie] == a.rg_ids[bp + ip]);
-                  const float tex = qx[corner] - nx, tey = qy[corner] - ny;
-                  const float cp = tex * nvy - tey * nvx;
-                  const float cp_prior = tex * pvy - tey * pvx;
-                  const float chosen = (prior_same && (cp_prior < cp)) ? cp_prior : cp;
-                  const float sgn = sign_f32(chosen);
-                  const float ddx = nx - qx[corner], ddy = ny - qy[corner];
-                  if (std::sqrt(ddx * ddx + ddy * ddy) * sgn > 0.0f) { any_off = true; break; }
-                }
-              }
-              a.out.offroad_v[out_idx] = any_off ? 1.0f : 0.0f;
-              a.out.offroad_m[out_idx] = 1;
-            } else {
-              a.out.offroad_v[out_idx] = 0.0f;
-              a.out.offroad_m[out_idx] = 1;
-            }
-          }
-          if (a.metric_mask & 0x02) {
-            bool hit = false;
-            if (cl != 0.0f && cw != 0.0f) {
-              const float ra_bound = 0.5f * std::fabs(cl) + 0.5f * std::fabs(cw);
-              for (int32_t j : others) {
-                const int64_t joff = (b_obj + j) * a.T + t_eval;
-                if (!a.sv[joff]) continue;
-                const float lb = a.sl[joff], wb = a.sw[joff];
-                if (lb == 0.0f || wb == 0.0f) continue;
-                const float xb = a.sx[joff], yb = a.sy[joff];
-                const float r_sum = ra_bound + 0.5f * std::fabs(lb) + 0.5f * std::fabs(wb);
-                if (std::fabs(xb - cx) > r_sum || std::fabs(yb - cy) > r_sum) continue;
-                const float ybw = a.syaw[joff];
-                if (a.math_exact ? overlap_boxes_math_f64(cx, cy, cl, cw, cyaw, xb, yb, lb, wb, ybw)
-                                 : upstream_overlap_boxes_f32(cx, cy, cl, cw, ca, sa, xb, yb, lb, wb,
-                                                              cos_exact_f32(ybw), sin_exact_f32(ybw))) {
-                  hit = true;
-                  break;
-                }
-              }
-            }
-            a.out.overlap_v[out_idx] = hit ? 1.0f : 0.0f;
-            a.out.overlap_m[out_idx] = cv;
-          }
+          eval_sdc_offroad_and_overlap(
+              b, out_idx, t_eval, t_eval, t_eval, a.N, a.T, a.P, -1,
+              cx, cy, cz, cl, cw, cyaw, cv,
+              others.data(), static_cast<int32_t>(others.size()), false, 1,
+              a.sx, a.sy, a.sl, a.sw, a.syaw, a.sv,
+              a.rg_x, a.rg_y, a.rg_z, a.rg_dx, a.rg_dy, a.rg_ids, a.rg_types, a.rg_valid,
+              &c->grids[b], a.metric_mask & 0x03, a.math_exact, a.out);
         }
       }
     }
@@ -4709,6 +4029,94 @@ static PyObject* CpuSession_step(CpuSessionObject* self, PyObject* args) {
   Py_RETURN_NONE;
 }
 
+static inline void copy_history_window_channel(
+    const CpuSessionData* d, int32_t b, int32_t ch, int32_t H, int32_t ws,
+    float* out_vals, uint8_t* out_valid) {
+  const int32_t N = d->N, T = d->T, t_cur = d->t_cur;
+  const int32_t t0_dim = clamp_i32(d->init_steps - 1, 0, T - 1);
+  const int32_t si = d->sdc_idx[static_cast<size_t>(b)];
+  const int64_t nh = static_cast<int64_t>(N) * H;
+  const int64_t b_nt = static_cast<int64_t>(b) * N * T;
+  const int64_t b_val = static_cast<int64_t>(b) * 6 * nh;
+  const size_t h_fbytes = static_cast<size_t>(H) * sizeof(float);
+  const size_t h_bbytes = static_cast<size_t>(H);
+  if (ch < 5) {
+    static constexpr int kLogIdx[5] = {0, 1, 5, 3, 4};
+    static constexpr int kSdcIdx[5] = {0, 1, 4, 2, 3};
+    const float* src_b = static_cast<const float*>(d->log_b[kLogIdx[ch]].buf) + b_nt + ws;
+    float* dst_b = out_vals + b_val + static_cast<int64_t>(ch) * nh;
+#if WM_CPU_HAVE_X86_SIMD
+    if (H == 11 && g_has_avx2) avx2_copy_rows_h11_f32(dst_b, src_b, N, T);
+    else
+#endif
+    for (int32_t n = 0; n < N; ++n) {
+      std::memcpy(dst_b + static_cast<int64_t>(n) * H, src_b + static_cast<int64_t>(n) * T, h_fbytes);
+    }
+    if (si >= 0) {
+      const float* sb = d->sdc_buf.data() + static_cast<int64_t>(b) * 6 * T;
+      std::memcpy(dst_b + static_cast<int64_t>(si) * H, sb + kSdcIdx[ch] * T + ws, h_fbytes);
+    }
+  } else if (ch == 5) {
+    const float* ll_b = static_cast<const float*>(d->log_b[8].buf) + b_nt;
+    float* dst_l = out_vals + b_val + 5 * nh;
+    if (ws >= t0_dim) {
+#if WM_CPU_HAVE_X86_SIMD
+      if (H == 11 && g_has_avx2) avx2_fill_rows_h11_f32(dst_l, ll_b, N, T, t0_dim);
+      else
+#endif
+      for (int32_t n = 0; n < N; ++n) {
+        const float v = ll_b[static_cast<int64_t>(n) * T + t0_dim];
+        float* drow = dst_l + static_cast<int64_t>(n) * H;
+        for (int32_t h = 0; h < H; ++h) drow[h] = v;
+      }
+    } else {
+      const int32_t n_pre = std::min(H, t0_dim - ws + 1);
+      const size_t pre_bytes = static_cast<size_t>(n_pre) * sizeof(float);
+      for (int32_t n = 0; n < N; ++n) {
+        const float* srow = ll_b + static_cast<int64_t>(n) * T;
+        float* drow = dst_l + static_cast<int64_t>(n) * H;
+        std::memcpy(drow, srow + ws, pre_bytes);
+        if (n_pre < H) {
+          const float v = srow[t0_dim];
+          for (int32_t h = n_pre; h < H; ++h) drow[h] = v;
+        }
+      }
+    }
+  } else {
+    const uint8_t* lv_b = static_cast<const uint8_t*>(d->log_b[6].buf) + b_nt;
+    uint8_t* dm_b = out_valid + static_cast<int64_t>(b) * nh;
+    if (d->allow_inj) {
+      if (H == 11) {
+        for (int32_t n = 0; n < N; ++n) {
+          const uint8_t* s = lv_b + static_cast<int64_t>(n) * T + ws;
+          uint8_t* dr = dm_b + static_cast<int64_t>(n) * 11;
+          uint64_t v8; uint32_t v4;
+          std::memcpy(&v8, s, 8); std::memcpy(&v4, s + 7, 4);
+          std::memcpy(dr, &v8, 8); std::memcpy(dr + 7, &v4, 4);
+        }
+      } else {
+        for (int32_t n = 0; n < N; ++n) {
+          std::memcpy(dm_b + static_cast<int64_t>(n) * H, lv_b + static_cast<int64_t>(n) * T + ws, h_bbytes);
+        }
+      }
+    } else {
+      for (int32_t n = 0; n < N; ++n) {
+        const uint8_t* srow = lv_b + static_cast<int64_t>(n) * T;
+        uint8_t* drow = dm_b + static_cast<int64_t>(n) * H;
+        int32_t first_inv = T + 1;
+        for (int32_t t = t0_dim; t <= t_cur && t < T; ++t) {
+          if (!srow[t]) { first_inv = t; break; }
+        }
+        for (int32_t h = 0; h < H; ++h) drow[h] = (ws + h >= first_inv) ? 0 : (srow[ws + h] ? 1 : 0);
+      }
+    }
+    if (si >= 0) {
+      const uint8_t* sv = d->sdc_val.data() + static_cast<int64_t>(b) * T;
+      std::memcpy(dm_b + static_cast<int64_t>(si) * H, sv + ws, h_bbytes);
+    }
+  }
+}
+
 static PyObject* CpuSession_history_window(CpuSessionObject* self, PyObject* args) {
   int H = 11;
   Py_buffer out_vals_b, out_valid_b;
@@ -4741,112 +4149,9 @@ static PyObject* CpuSession_history_window(CpuSessionObject* self, PyObject* arg
       const int b_chunk = std::max(1, (B + n_th - 1) / n_th);
       g_pool.parallel_for(B, b_chunk, [](void* raw, int b0, int b1) {
         auto* c = static_cast<WinCtx*>(raw);
-        auto* d = c->d;
-        const int32_t N = d->N, T = d->T, H = c->H, t_cur = d->t_cur;
-        const int32_t t0_dim = clamp_i32(d->init_steps - 1, 0, T - 1);
-        const int32_t ws = c->w_start;
-        const int64_t nh = static_cast<int64_t>(N) * H;
-        const size_t h_fbytes = static_cast<size_t>(H) * sizeof(float);
-        const size_t h_bbytes = static_cast<size_t>(H);
-        const float* log_chs[5] = {
-            static_cast<const float*>(d->log_b[0].buf),
-            static_cast<const float*>(d->log_b[1].buf),
-            static_cast<const float*>(d->log_b[5].buf),
-            static_cast<const float*>(d->log_b[3].buf),
-            static_cast<const float*>(d->log_b[4].buf),
-        };
-        const int sdc_ch_map[5] = {0, 1, 4, 2, 3};
-        const float* ll = static_cast<const float*>(d->log_b[8].buf);
-        const uint8_t* lv = static_cast<const uint8_t*>(d->log_b[6].buf);
-
         for (int b = b0; b < b1; ++b) {
-          const int32_t si = d->sdc_idx[static_cast<size_t>(b)];
-          const int64_t b_nt = static_cast<int64_t>(b) * N * T;
-          const int64_t b_val = static_cast<int64_t>(b) * 6 * nh;
-          const float* sb = (si >= 0) ? (d->sdc_buf.data() + static_cast<int64_t>(b) * 6 * T) : nullptr;
-          for (int ch = 0; ch < 5; ++ch) {
-            const float* src_b = log_chs[ch] + b_nt + ws;
-            float* dst_b = c->out_vals + b_val + static_cast<int64_t>(ch) * nh;
-#if WM_CPU_HAVE_X86_SIMD
-            if (H == 11 && g_has_avx2) {
-              avx2_copy_rows_h11_f32(dst_b, src_b, N, T);
-            } else
-#endif
-            {
-              for (int32_t n = 0; n < N; ++n) {
-                std::memcpy(dst_b + static_cast<int64_t>(n) * H, src_b + static_cast<int64_t>(n) * T, h_fbytes);
-              }
-            }
-            if (si >= 0) {
-              std::memcpy(dst_b + static_cast<int64_t>(si) * H, sb + sdc_ch_map[ch] * T + ws, h_fbytes);
-            }
-          }
-          {
-            const float* ll_b = ll + b_nt;
-            float* dst_l = c->out_vals + b_val + 5 * nh;
-            if (ws >= t0_dim) {
-#if WM_CPU_HAVE_X86_SIMD
-              if (H == 11 && g_has_avx2) {
-                avx2_fill_rows_h11_f32(dst_l, ll_b, N, T, t0_dim);
-              } else
-#endif
-              {
-                for (int32_t n = 0; n < N; ++n) {
-                  const float v = ll_b[static_cast<int64_t>(n) * T + t0_dim];
-                  float* drow = dst_l + static_cast<int64_t>(n) * H;
-                  for (int32_t h = 0; h < H; ++h) drow[h] = v;
-                }
-              }
-            } else {
-              const int32_t n_pre = std::min(H, t0_dim - ws + 1);
-              const size_t pre_bytes = static_cast<size_t>(n_pre) * sizeof(float);
-              for (int32_t n = 0; n < N; ++n) {
-                const float* srow = ll_b + static_cast<int64_t>(n) * T;
-                float* drow = dst_l + static_cast<int64_t>(n) * H;
-                std::memcpy(drow, srow + ws, pre_bytes);
-                if (n_pre < H) {
-                  const float v = srow[t0_dim];
-                  for (int32_t h = n_pre; h < H; ++h) drow[h] = v;
-                }
-              }
-            }
-          }
-          {
-            const uint8_t* lv_b = lv + b_nt;
-            uint8_t* dm_b = c->out_valid + static_cast<int64_t>(b) * nh;
-            if (d->allow_inj) {
-              if (H == 11) {
-                for (int32_t n = 0; n < N; ++n) {
-                  const uint8_t* s = lv_b + static_cast<int64_t>(n) * T + ws;
-                  uint8_t* dr = dm_b + static_cast<int64_t>(n) * 11;
-                  uint64_t v8; uint32_t v4;
-                  std::memcpy(&v8, s, 8);
-                  std::memcpy(&v4, s + 7, 4);
-                  std::memcpy(dr, &v8, 8);
-                  std::memcpy(dr + 7, &v4, 4);
-                }
-              } else {
-                for (int32_t n = 0; n < N; ++n) {
-                  std::memcpy(dm_b + static_cast<int64_t>(n) * H, lv_b + static_cast<int64_t>(n) * T + ws, h_bbytes);
-                }
-              }
-            } else {
-              for (int32_t n = 0; n < N; ++n) {
-                const uint8_t* srow = lv_b + static_cast<int64_t>(n) * T;
-                uint8_t* drow = dm_b + static_cast<int64_t>(n) * H;
-                int32_t first_inv = T + 1;
-                for (int32_t t = t0_dim; t <= t_cur && t < T; ++t) {
-                  if (!srow[t]) { first_inv = t; break; }
-                }
-                for (int32_t h = 0; h < H; ++h) {
-                  drow[h] = (ws + h >= first_inv) ? 0 : (srow[ws + h] ? 1 : 0);
-                }
-              }
-            }
-            if (si >= 0) {
-              const uint8_t* sv = d->sdc_val.data() + static_cast<int64_t>(b) * T;
-              std::memcpy(dm_b + static_cast<int64_t>(si) * H, sv + ws, h_bbytes);
-            }
+          for (int ch = 0; ch < 7; ++ch) {
+            copy_history_window_channel(c->d, b, ch, c->H, c->w_start, c->out_vals, c->out_valid);
           }
         }
       }, &ctx);
@@ -4854,116 +4159,11 @@ static PyObject* CpuSession_history_window(CpuSessionObject* self, PyObject* arg
       const int total_bch = B * 7;
       const int ch_chunk = std::max(1, total_bch / std::max(1, g_pool.desired_threads.load(std::memory_order_relaxed) * 2));
       g_pool.parallel_for(total_bch, ch_chunk, [](void* raw, int k0, int k1) {
-      auto* c = static_cast<WinCtx*>(raw);
-      auto* d = c->d;
-      const int32_t N = d->N, T = d->T, H = c->H, t_cur = d->t_cur;
-      const int32_t t0_dim = clamp_i32(d->init_steps - 1, 0, T - 1);
-      const int32_t ws = c->w_start;
-      const int64_t nh = static_cast<int64_t>(N) * H;
-      const size_t h_fbytes = static_cast<size_t>(H) * sizeof(float);
-      const size_t h_bbytes = static_cast<size_t>(H);
-      const float* log_chs[5] = {
-          static_cast<const float*>(d->log_b[0].buf),
-          static_cast<const float*>(d->log_b[1].buf),
-          static_cast<const float*>(d->log_b[5].buf),
-          static_cast<const float*>(d->log_b[3].buf),
-          static_cast<const float*>(d->log_b[4].buf),
-      };
-      const int sdc_ch_map[5] = {0, 1, 4, 2, 3};
-      const float* ll = static_cast<const float*>(d->log_b[8].buf);
-      const uint8_t* lv = static_cast<const uint8_t*>(d->log_b[6].buf);
-
-      for (int k = k0; k < k1; ++k) {
-        const int32_t b = k / 7;
-        const int32_t ch = k - b * 7;
-        const int32_t si = d->sdc_idx[static_cast<size_t>(b)];
-        const int64_t b_nt = static_cast<int64_t>(b) * N * T;
-        const int64_t b_val = static_cast<int64_t>(b) * 6 * nh;
-        if (ch < 5) {
-          const float* src_b = log_chs[ch] + b_nt + ws;
-          float* dst_b = c->out_vals + b_val + static_cast<int64_t>(ch) * nh;
-#if WM_CPU_HAVE_X86_SIMD
-          if (H == 11 && g_has_avx2) {
-            avx2_copy_rows_h11_f32(dst_b, src_b, N, T);
-          } else
-#endif
-          {
-            for (int32_t n = 0; n < N; ++n) {
-              std::memcpy(dst_b + static_cast<int64_t>(n) * H, src_b + static_cast<int64_t>(n) * T, h_fbytes);
-            }
-          }
-          if (si >= 0) {
-            const float* sb = d->sdc_buf.data() + static_cast<int64_t>(b) * 6 * T;
-            std::memcpy(dst_b + static_cast<int64_t>(si) * H, sb + sdc_ch_map[ch] * T + ws, h_fbytes);
-          }
-        } else if (ch == 5) {
-          const float* ll_b = ll + b_nt;
-          float* dst_l = c->out_vals + b_val + 5 * nh;
-          if (ws >= t0_dim) {
-#if WM_CPU_HAVE_X86_SIMD
-            if (H == 11 && g_has_avx2) {
-              avx2_fill_rows_h11_f32(dst_l, ll_b, N, T, t0_dim);
-            } else
-#endif
-            {
-              for (int32_t n = 0; n < N; ++n) {
-                const float v = ll_b[static_cast<int64_t>(n) * T + t0_dim];
-                float* drow = dst_l + static_cast<int64_t>(n) * H;
-                for (int32_t h = 0; h < H; ++h) drow[h] = v;
-              }
-            }
-          } else {
-            const int32_t n_pre = std::min(H, t0_dim - ws + 1);
-            const size_t pre_bytes = static_cast<size_t>(n_pre) * sizeof(float);
-            for (int32_t n = 0; n < N; ++n) {
-              const float* srow = ll_b + static_cast<int64_t>(n) * T;
-              float* drow = dst_l + static_cast<int64_t>(n) * H;
-              std::memcpy(drow, srow + ws, pre_bytes);
-              if (n_pre < H) {
-                const float v = srow[t0_dim];
-                for (int32_t h = n_pre; h < H; ++h) drow[h] = v;
-              }
-            }
-          }
-        } else {
-          const uint8_t* lv_b = lv + b_nt;
-          uint8_t* dm_b = c->out_valid + static_cast<int64_t>(b) * nh;
-          if (d->allow_inj) {
-            if (H == 11) {
-              for (int32_t n = 0; n < N; ++n) {
-                const uint8_t* s = lv_b + static_cast<int64_t>(n) * T + ws;
-                uint8_t* dr = dm_b + static_cast<int64_t>(n) * 11;
-                uint64_t v8; uint32_t v4;
-                std::memcpy(&v8, s, 8);
-                std::memcpy(&v4, s + 7, 4);
-                std::memcpy(dr, &v8, 8);
-                std::memcpy(dr + 7, &v4, 4);
-              }
-            } else {
-              for (int32_t n = 0; n < N; ++n) {
-                std::memcpy(dm_b + static_cast<int64_t>(n) * H, lv_b + static_cast<int64_t>(n) * T + ws, h_bbytes);
-              }
-            }
-          } else {
-            for (int32_t n = 0; n < N; ++n) {
-              const uint8_t* srow = lv_b + static_cast<int64_t>(n) * T;
-              uint8_t* drow = dm_b + static_cast<int64_t>(n) * H;
-              int32_t first_inv = T + 1;
-              for (int32_t t = t0_dim; t <= t_cur && t < T; ++t) {
-                if (!srow[t]) { first_inv = t; break; }
-              }
-              for (int32_t h = 0; h < H; ++h) {
-                drow[h] = (ws + h >= first_inv) ? 0 : (srow[ws + h] ? 1 : 0);
-              }
-            }
-          }
-          if (si >= 0) {
-            const uint8_t* sv = d->sdc_val.data() + static_cast<int64_t>(b) * T;
-            std::memcpy(dm_b + static_cast<int64_t>(si) * H, sv + ws, h_bbytes);
-          }
+        auto* c = static_cast<WinCtx*>(raw);
+        for (int k = k0; k < k1; ++k) {
+          copy_history_window_channel(c->d, k / 7, k % 7, c->H, c->w_start, c->out_vals, c->out_valid);
         }
-      }
-    }, &ctx);
+      }, &ctx);
     }
   } else {
     g_pool.parallel_for(B, 1, [](void* raw, int b0, int b1) {
@@ -5456,28 +4656,21 @@ ffi::Error WaymaxEvalExpertAll7CpuImpl(
   return ffi::Error::Success();
 }
 
+#define WM_F32 .Arg<ffi::Buffer<ffi::F32>>()
+#define WM_S32 .Arg<ffi::Buffer<ffi::S32>>()
+#define WM_PR  .Arg<ffi::Buffer<ffi::PRED>>()
+#define WM_RF  .Ret<ffi::Buffer<ffi::F32>>()
+#define WM_RP  .Ret<ffi::Buffer<ffi::PRED>>()
+#define WM_RP7 WM_RF WM_RP WM_RF WM_RP WM_RF WM_RP WM_RF WM_RP WM_RF WM_RP WM_RF WM_RP WM_RF WM_RP
+#define WM_COMMON_SP_RG \
+  WM_F32 WM_F32 WM_F32 WM_F32 WM_F32 WM_S32 WM_S32 WM_PR \
+  WM_F32 WM_F32 WM_F32 WM_PR WM_PR WM_S32
+
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     WaymaxEvalExpertAll7CpuFfi, WaymaxEvalExpertAll7CpuImpl,
     ffi::Ffi::Bind()
-        .Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>()
-        .Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>()
-        .Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::PRED>>()
-        .Arg<ffi::Buffer<ffi::PRED>>()
-        .Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>()
-        .Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>()
-        .Arg<ffi::Buffer<ffi::S32>>().Arg<ffi::Buffer<ffi::S32>>().Arg<ffi::Buffer<ffi::PRED>>()
-        .Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>()
-        .Arg<ffi::Buffer<ffi::PRED>>().Arg<ffi::Buffer<ffi::PRED>>().Arg<ffi::Buffer<ffi::S32>>()
-        .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::PRED>>()
-        .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::PRED>>()
-        .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::PRED>>()
-        .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::PRED>>()
-        .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::PRED>>()
-        .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::PRED>>()
-        .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::PRED>>()
-        .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::F32>>()
-        .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::F32>>()
-        .Ret<ffi::Buffer<ffi::PRED>>()
+        WM_F32 WM_F32 WM_F32 WM_F32 WM_F32 WM_F32 WM_F32 WM_F32 WM_PR WM_PR
+        WM_COMMON_SP_RG WM_RP7 WM_RF WM_RF WM_RF WM_RF WM_RF WM_RF WM_RP
         .Attr<int32_t>("init_steps").Attr<int32_t>("rollout_steps").Attr<int32_t>("allow_injection")
         .Attr<float>("dyn_dt").Attr<float>("dyn_max_accel").Attr<float>("dyn_max_steering")
         .Attr<int32_t>("dyn_norm")
@@ -5559,27 +4752,19 @@ ffi::Error WaymaxEvalRolloutMetricsCpuImpl(
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     WaymaxEvalRolloutMetricsCpuFfi, WaymaxEvalRolloutMetricsCpuImpl,
     ffi::Ffi::Bind()
-        .Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>()
-        .Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>()
-        .Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::PRED>>()
-        .Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::PRED>>()
-        .Arg<ffi::Buffer<ffi::PRED>>()
-        .Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>()
-        .Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>()
-        .Arg<ffi::Buffer<ffi::S32>>().Arg<ffi::Buffer<ffi::S32>>().Arg<ffi::Buffer<ffi::PRED>>()
-        .Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>()
-        .Arg<ffi::Buffer<ffi::PRED>>().Arg<ffi::Buffer<ffi::PRED>>().Arg<ffi::Buffer<ffi::S32>>()
-        .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::PRED>>()
-        .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::PRED>>()
-        .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::PRED>>()
-        .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::PRED>>()
-        .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::PRED>>()
-        .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::PRED>>()
-        .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::PRED>>()
+        WM_F32 WM_F32 WM_F32 WM_F32 WM_F32 WM_F32 WM_F32 WM_F32 WM_PR WM_F32 WM_F32 WM_PR WM_PR
+        WM_COMMON_SP_RG WM_RP7
         .Attr<int32_t>("start_step").Attr<int32_t>("rollout_steps").Attr<int32_t>("init_steps")
         .Attr<int32_t>("metric_mask").Attr<int32_t>("has_sdc_paths")
         .Attr<float>("kim_dt").Attr<float>("kim_max_acc").Attr<float>("kim_max_steer")
         .Attr<int32_t>("math_exact"));
+#undef WM_F32
+#undef WM_S32
+#undef WM_PR
+#undef WM_RF
+#undef WM_RP
+#undef WM_RP7
+#undef WM_COMMON_SP_RG
 
 #endif  // WAYMAX_HAVE_XLA_FFI
 

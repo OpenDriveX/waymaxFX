@@ -117,8 +117,18 @@ def can_use_cpu_ffi(*arrays: Any) -> bool:
   return not _ck._has_ad_tracer(arrays)
 
 
-def _as_dtype(arr: jax.Array, dtype: Any) -> jax.Array:
-  return arr if arr.dtype == dtype else arr.astype(dtype)
+def _call_cpu_ffi(
+    target: str,
+    out_specs: Any,
+    args: tuple[Any, ...],
+    dtypes: tuple[Any, ...],
+    **attrs: Any,
+) -> Any:
+  is_available()
+  casted = (_ck._as_dtype(a, dt) for a, dt in zip(args, dtypes, strict=True))
+  return ffi.ffi_call(target, out_specs, has_side_effect=False, vmap_method='broadcast_all')(
+      *casted, **attrs
+  )
 
 
 def eval_expert_all7_cpu(
@@ -160,55 +170,21 @@ def eval_expert_all7_cpu(
     math_exact: bool = False,
 ) -> tuple[jax.Array, ...]:
   """Fused whole-episode expert rollout + all-7 metrics via XLA CPU FFI."""
-  is_available()
   batch_shape = log_x.shape[:-2]
-  step_shape = (*batch_shape, int(rollout_steps))
   out_specs = (
-      *(
-          jax.ShapeDtypeStruct(
-              step_shape, jnp.float32 if (i % 2 == 0) else jnp.bool_
-          )
-          for i in range(14)
-      ),
-      jax.ShapeDtypeStruct(batch_shape, jnp.float32),
-      jax.ShapeDtypeStruct(batch_shape, jnp.float32),
-      jax.ShapeDtypeStruct(batch_shape, jnp.float32),
-      jax.ShapeDtypeStruct(batch_shape, jnp.float32),
-      jax.ShapeDtypeStruct(batch_shape, jnp.float32),
-      jax.ShapeDtypeStruct(batch_shape, jnp.float32),
-      jax.ShapeDtypeStruct(batch_shape, jnp.bool_),
+      *_ck._metric14_specs((*batch_shape, int(rollout_steps))),
+      *_ck._specs(batch_shape, (jnp.float32,) * 6 + (jnp.bool_,)),
   )
-  call = ffi.ffi_call(
+  args = (
+      log_x, log_y, log_z, log_vx, log_vy, log_yaw, log_l, log_w, log_v, is_sdc,
+      rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+      sp_x, sp_y, sp_arc, sp_valid, sp_on_route, sp_ids,
+  )
+  raw = _call_cpu_ffi(
       'waymax_eval_expert_all7_cpu',
       out_specs,
-      has_side_effect=False,
-      vmap_method='broadcast_all',
-  )
-  raw = call(
-      _as_dtype(log_x, jnp.float32),
-      _as_dtype(log_y, jnp.float32),
-      _as_dtype(log_z, jnp.float32),
-      _as_dtype(log_vx, jnp.float32),
-      _as_dtype(log_vy, jnp.float32),
-      _as_dtype(log_yaw, jnp.float32),
-      _as_dtype(log_l, jnp.float32),
-      _as_dtype(log_w, jnp.float32),
-      _as_dtype(log_v, jnp.bool_),
-      _as_dtype(is_sdc, jnp.bool_),
-      _as_dtype(rg_x, jnp.float32),
-      _as_dtype(rg_y, jnp.float32),
-      _as_dtype(rg_z, jnp.float32),
-      _as_dtype(rg_dx, jnp.float32),
-      _as_dtype(rg_dy, jnp.float32),
-      _as_dtype(rg_ids, jnp.int32),
-      _as_dtype(rg_types, jnp.int32),
-      _as_dtype(rg_valid, jnp.bool_),
-      _as_dtype(sp_x, jnp.float32),
-      _as_dtype(sp_y, jnp.float32),
-      _as_dtype(sp_arc, jnp.float32),
-      _as_dtype(sp_valid, jnp.bool_),
-      _as_dtype(sp_on_route, jnp.bool_),
-      _as_dtype(sp_ids, jnp.int32),
+      args,
+      _ck._SIM9_DTYPES + (jnp.bool_,) + _ck._RG8_DTYPES + _ck._SP5_DTYPES + (jnp.int32,),
       init_steps=np.int32(init_steps),
       rollout_steps=np.int32(rollout_steps),
       allow_injection=np.int32(1 if allow_injection else 0),
@@ -263,55 +239,21 @@ def eval_rollout_metrics_sdc_cpu(
     math_exact: bool = False,
 ) -> tuple[jax.Array, ...]:
   """Model-agnostic whole-episode fused SDC metrics via XLA CPU FFI."""
-  is_available()
   batch_shape = sim_x.shape[:-2]
-  step_shape = (*batch_shape, int(rollout_steps))
-  out_specs = tuple(
-      jax.ShapeDtypeStruct(step_shape, jnp.float32 if (i % 2 == 0) else jnp.bool_)
-      for i in range(14)
+  has_sp, sp_args = _ck._dummy_sp5(batch_shape, sp_x, sp_y, sp_arc, sp_valid, sp_on_route)
+  sp_ids_arg = sp_ids if has_sp else jnp.zeros((*batch_shape, 1, 1), dtype=jnp.int32)
+  args = (
+      sim_x, sim_y, sim_z, sim_vx, sim_vy, sim_yaw, sim_l, sim_w, sim_v,
+      log_x, log_y, log_v, is_sdc,
+      rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+      *sp_args, sp_ids_arg,
   )
-  has_sp = sp_x is not None
-  if not has_sp:
-    sp_x = jnp.zeros((*batch_shape, 1, 1), dtype=jnp.float32)
-    sp_y = sp_x
-    sp_arc = sp_x
-    sp_valid = jnp.zeros((*batch_shape, 1, 1), dtype=jnp.bool_)
-    sp_on_route = jnp.zeros((*batch_shape, 1, 1), dtype=jnp.bool_)
-    sp_ids = jnp.zeros((*batch_shape, 1, 1), dtype=jnp.int32)
-  call = ffi.ffi_call(
+  dtypes = _ck._SIM9_DTYPES + (jnp.float32, jnp.float32, jnp.bool_, jnp.bool_) + _ck._RG8_DTYPES + _ck._SP5_DTYPES + (jnp.int32,)
+  raw = _call_cpu_ffi(
       'waymax_eval_rollout_metrics_cpu',
-      out_specs,
-      has_side_effect=False,
-      vmap_method='broadcast_all',
-  )
-  raw = call(
-      _as_dtype(sim_x, jnp.float32),
-      _as_dtype(sim_y, jnp.float32),
-      _as_dtype(sim_z, jnp.float32),
-      _as_dtype(sim_vx, jnp.float32),
-      _as_dtype(sim_vy, jnp.float32),
-      _as_dtype(sim_yaw, jnp.float32),
-      _as_dtype(sim_l, jnp.float32),
-      _as_dtype(sim_w, jnp.float32),
-      _as_dtype(sim_v, jnp.bool_),
-      _as_dtype(log_x, jnp.float32),
-      _as_dtype(log_y, jnp.float32),
-      _as_dtype(log_v, jnp.bool_),
-      _as_dtype(is_sdc, jnp.bool_),
-      _as_dtype(rg_x, jnp.float32),
-      _as_dtype(rg_y, jnp.float32),
-      _as_dtype(rg_z, jnp.float32),
-      _as_dtype(rg_dx, jnp.float32),
-      _as_dtype(rg_dy, jnp.float32),
-      _as_dtype(rg_ids, jnp.int32),
-      _as_dtype(rg_types, jnp.int32),
-      _as_dtype(rg_valid, jnp.bool_),
-      _as_dtype(sp_x, jnp.float32),
-      _as_dtype(sp_y, jnp.float32),  # type: ignore[arg-type]
-      _as_dtype(sp_arc, jnp.float32),  # type: ignore[arg-type]
-      _as_dtype(sp_valid, jnp.bool_),  # type: ignore[arg-type]
-      _as_dtype(sp_on_route, jnp.bool_),  # type: ignore[arg-type]
-      _as_dtype(sp_ids, jnp.int32),  # type: ignore[arg-type]
+      _ck._metric14_specs((*batch_shape, int(rollout_steps))),
+      args,
+      dtypes,
       start_step=np.int32(start_step),
       rollout_steps=np.int32(rollout_steps),
       init_steps=np.int32(init_steps),

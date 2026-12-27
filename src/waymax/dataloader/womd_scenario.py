@@ -49,13 +49,10 @@ import numpy as np
 from waymax import _cuda_kernels as _ck
 from waymax import config as _config
 from waymax import hardware as _hardware
-from waymax.dataloader import _pinned_host, dataloader_utils, tfrecord
+from waymax.dataloader import _pinned_host, dataloader_utils, tfrecord, womd_factories
 from waymax.datatypes import (
     object_state,
-    roadgraph,
-    route,
     simulator_state,
-    traffic_lights,
 )
 
 try:
@@ -262,6 +259,14 @@ def _ts_sec_to_i32_us(sec: float) -> np.int32:
   return np.int32(np.uint32(v & 0xFFFFFFFF))
 
 
+_OBJ_STATE_FIELDS = {
+    2: (0, 1, '<d', 8), 3: (1, 1, '<d', 8), 4: (2, 1, '<d', 8),
+    5: (3, 5, '<f', 4), 6: (4, 5, '<f', 4), 7: (5, 5, '<f', 4),
+    8: (6, 5, '<f', 4), 9: (7, 5, '<f', 4), 10: (8, 5, '<f', 4),
+}
+_STATIC_MAP_WM = {7: 17, 8: 18, 9: 19, 10: 20}
+
+
 def _decode_scenario_py(
     buf: bytes | memoryview,
     max_obj: int,
@@ -309,14 +314,7 @@ def _decode_scenario_py(
           mend = min(sp + mln, sub_end)
           mp = sp
           subtype = 0
-          if sfn == 7:
-            wm_type = 17
-          elif sfn == 8:
-            wm_type = 18
-          elif sfn == 9:
-            wm_type = 19
-          elif sfn == 10:
-            wm_type = 20
+          wm_type = _STATIC_MAP_WM.get(sfn, wm_type)
           while mp < mend:
             mtag, mp = _read_varint(buf, mp, mend)
             mfn, mwt = mtag >> 3, mtag & 7
@@ -397,45 +395,24 @@ def _decode_scenario_py(
           send = min(sp + sln, sub_end)
           if t_idx < _MAX_T:
             op = sp
-            cx = cy = cz = 0.0
-            ol = ow = oh = oy = ovx = ovy = 0.0
+            vals = [0.0] * 9
             ok = False
             while op < send:
               otag, op = _read_varint(buf, op, send)
               ofn, owt = otag >> 3, otag & 7
-              if ofn == 2 and owt == 1 and op + 8 <= send:
-                cx = struct.unpack_from('<d', buf, op)[0]; op += 8
-              elif ofn == 3 and owt == 1 and op + 8 <= send:
-                cy = struct.unpack_from('<d', buf, op)[0]; op += 8
-              elif ofn == 4 and owt == 1 and op + 8 <= send:
-                cz = struct.unpack_from('<d', buf, op)[0]; op += 8
-              elif ofn == 5 and owt == 5 and op + 4 <= send:
-                ol = struct.unpack_from('<f', buf, op)[0]; op += 4
-              elif ofn == 6 and owt == 5 and op + 4 <= send:
-                ow = struct.unpack_from('<f', buf, op)[0]; op += 4
-              elif ofn == 7 and owt == 5 and op + 4 <= send:
-                oh = struct.unpack_from('<f', buf, op)[0]; op += 4
-              elif ofn == 8 and owt == 5 and op + 4 <= send:
-                oy = struct.unpack_from('<f', buf, op)[0]; op += 4
-              elif ofn == 9 and owt == 5 and op + 4 <= send:
-                ovx = struct.unpack_from('<f', buf, op)[0]; op += 4
-              elif ofn == 10 and owt == 5 and op + 4 <= send:
-                ovy = struct.unpack_from('<f', buf, op)[0]; op += 4
+              spec = _OBJ_STATE_FIELDS.get(ofn)
+              if spec is not None and owt == spec[1] and op + spec[3] <= send:
+                vals[spec[0]] = struct.unpack_from(spec[2], buf, op)[0]
+                op += spec[3]
               elif ofn == 11 and owt == 0:
                 v, op = _read_varint(buf, op, send)
                 ok = v != 0
               else:
                 op = _skip_wire_field(buf, op, send, owt)
             if ok:
-              tr['x'][t_idx] = np.float32(cx)
-              tr['y'][t_idx] = np.float32(cy)
-              tr['z'][t_idx] = np.float32(cz)
-              tr['len'][t_idx] = np.float32(ol)
-              tr['wid'][t_idx] = np.float32(ow)
-              tr['hgt'][t_idx] = np.float32(oh)
-              tr['yaw'][t_idx] = np.float32(_wrap_pi_f32(oy))
-              tr['vx'][t_idx] = np.float32(ovx)
-              tr['vy'][t_idx] = np.float32(ovy)
+              vals[6] = _wrap_pi_f32(vals[6])
+              for idx_v, attr in enumerate(('x', 'y', 'z', 'len', 'wid', 'hgt', 'yaw', 'vx', 'vy')):
+                tr[attr][t_idx] = np.float32(vals[idx_v])
               tr['valid'][t_idx] = True
               tr['any_valid'] = True
           t_idx += 1
@@ -674,17 +651,13 @@ def _decode_scenario_py(
     rg_id[sl] = f['id']
     rg_valid[sl] = True
     if w >= 2:
-      ddx = sub_x[1:] - sub_x[:-1]
-      ddy = sub_y[1:] - sub_y[:-1]
-      ddz = sub_z[1:] - sub_z[:-1]
+      ddx, ddy, ddz = sub_x[1:] - sub_x[:-1], sub_y[1:] - sub_y[:-1], sub_z[1:] - sub_z[:-1]
       nrm = np.sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
       ok = nrm > np.float32(1e-6)
-      rg_dx[rg_cur : rg_cur + w - 1] = np.where(ok, ddx / np.where(ok, nrm, np.float32(1.0)), np.float32(0.0))
-      rg_dy[rg_cur : rg_cur + w - 1] = np.where(ok, ddy / np.where(ok, nrm, np.float32(1.0)), np.float32(0.0))
-      rg_dz[rg_cur : rg_cur + w - 1] = np.where(ok, ddz / np.where(ok, nrm, np.float32(1.0)), np.float32(0.0))
-      rg_dx[rg_cur + w - 1] = rg_dx[rg_cur + w - 2]
-      rg_dy[rg_cur + w - 1] = rg_dy[rg_cur + w - 2]
-      rg_dz[rg_cur + w - 1] = rg_dz[rg_cur + w - 2]
+      denom = np.where(ok, nrm, np.float32(1.0))
+      for dst_d, dd in zip((rg_dx, rg_dy, rg_dz), (ddx, ddy, ddz)):
+        dst_d[rg_cur : rg_cur + w - 1] = np.where(ok, dd / denom, np.float32(0.0))
+        dst_d[rg_cur + w - 1] = dst_d[rg_cur + w - 2]
     rg_cur += w
 
   tl_x = np.zeros((max_tl, _MAX_T), dtype=np.float32)
@@ -810,97 +783,28 @@ def _make_gpu_unpack_fn(
       slab_f32: jax.Array, slab_i32: jax.Array, slab_u8: jax.Array
   ) -> simulator_state.SimulatorState:
     arrs = _ck.unpack_scenario_batch_cuda(
-        slab_f32,
-        slab_i32,
-        slab_u8,
-        batch_shape=batch_shape,
-        max_obj=max_obj,
-        max_rg=max_rg,
-        max_tl=max_tl,
-        num_paths=eff_np,
-        pts_per_path=eff_pp,
+        slab_f32, slab_i32, slab_u8,
+        batch_shape=batch_shape, max_obj=max_obj, max_rg=max_rg,
+        max_tl=max_tl, num_paths=eff_np, pts_per_path=eff_pp,
     )
     log_traj = object_state.Trajectory(
-        x=arrs[0],
-        y=arrs[1],
-        z=arrs[2],
-        vel_x=arrs[3],
-        vel_y=arrs[4],
-        yaw=arrs[5],
-        length=arrs[6],
-        width=arrs[7],
-        height=arrs[8],
-        valid=arrs[9],
-        timestamp_micros=arrs[10],
+        x=arrs[0], y=arrs[1], z=arrs[2], vel_x=arrs[3], vel_y=arrs[4], yaw=arrs[5],
+        length=arrs[6], width=arrs[7], height=arrs[8], valid=arrs[9], timestamp_micros=arrs[10],
     )
     sim_arrs = _ck.reset_sim_traj_cuda(
         arrs[0], arrs[1], arrs[2], arrs[3], arrs[4], arrs[5],
         arrs[9], arrs[10], arrs[6], arrs[7], arrs[8],
-        init_steps=1,
-        zero_fill=True,
+        init_steps=1, zero_fill=True,
     )
-    sim_traj = object_state.Trajectory(
-        x=sim_arrs[0],
-        y=sim_arrs[1],
-        z=sim_arrs[2],
-        vel_x=sim_arrs[3],
-        vel_y=sim_arrs[4],
-        yaw=sim_arrs[5],
-        valid=sim_arrs[6],
-        timestamp_micros=sim_arrs[7],
-        length=sim_arrs[8],
-        width=sim_arrs[9],
-        height=sim_arrs[10],
-    )
-    meta = object_state.ObjectMetadata(
-        ids=arrs[11],
-        object_types=arrs[12],
-        is_sdc=arrs[13],
-        is_modeled=arrs[14],
-        is_valid=arrs[15],
-        objects_of_interest=arrs[16],
-        is_controlled=jnp.zeros_like(arrs[13]),
-    )
-    rg = roadgraph.RoadgraphPoints(
-        x=arrs[17],
-        y=arrs[18],
-        z=arrs[19],
-        dir_x=arrs[20],
-        dir_y=arrs[21],
-        dir_z=arrs[22],
-        types=arrs[23],
-        ids=arrs[24],
-        valid=arrs[25],
-    )
-    tl = traffic_lights.TrafficLights(
-        x=arrs[26],
-        y=arrs[27],
-        z=arrs[28],
-        state=arrs[29],
-        lane_ids=arrs[30],
-        valid=arrs[31],
-    )
-    paths = (
-        route.Paths(
-            x=arrs[32],
-            y=arrs[33],
-            z=arrs[34],
-            ids=arrs[35],
-            valid=arrs[36],
-            arc_length=arrs[37],
-            on_route=arrs[38],
-        )
-        if include_sdc_paths
-        else None
-    )
-    return simulator_state.SimulatorState(
-        timestep=jnp.zeros(batch_shape, dtype=jnp.int32),
-        roadgraph_points=rg,
-        sim_trajectory=sim_traj,
-        log_trajectory=log_traj,
-        log_traffic_light=tl,
-        object_metadata=meta,
-        sdc_paths=paths,
+    sim_traj = womd_factories._traj_from_soa(*sim_arrs[:8], *sim_arrs[8:11])
+    return womd_factories._pack_sim_state(
+        jnp.zeros(batch_shape, dtype=jnp.int32),
+        arrs[17:26],
+        arrs[26:32],
+        log_traj,
+        sim_traj,
+        (arrs[11], arrs[12], arrs[15], arrs[14], arrs[13], arrs[16], jnp.zeros_like(arrs[13])),
+        arrs[32:39] if include_sdc_paths else None,
     )
 
   return _unpack
@@ -977,97 +881,45 @@ def _build_sim_state_from_dense_host(
   if is_cpu_dev:
     cpu_dl_dev = device if device is not None else jax.devices('cpu')[0]
 
-  def _rs(arr: np.ndarray, tail: tuple[int, ...]) -> jax.Array:
-    return _wrap_host_array_for_device(
-        arr.reshape((*batch_shape, *tail)), device, is_cpu_dev, cpu_dl_dev
+  def _wrap_slice(start: int, stop: int, tail: tuple[int, ...]) -> tuple[jax.Array, ...]:
+    return tuple(
+        _wrap_host_array_for_device(bufs[i].reshape((*batch_shape, *tail)), device, is_cpu_dev, cpu_dl_dev)  # type: ignore[union-attr]
+        for i in range(start, stop)
     )
 
-  obj_tail = bufs[0].shape[1:]  # type: ignore[union-attr]
-  m_tail = bufs[11].shape[1:]   # type: ignore[union-attr]
-  rg_tail = bufs[17].shape[1:]  # type: ignore[union-attr]
-  tl_tail = bufs[26].shape[1:]  # type: ignore[union-attr]
-
+  obj_tail, m_tail = bufs[0].shape[1:], bufs[11].shape[1:]  # type: ignore[union-attr]
+  rg_tail, tl_tail = bufs[17].shape[1:], bufs[26].shape[1:]  # type: ignore[union-attr]
+  log_w = _wrap_slice(0, 11, obj_tail)
   log_traj = object_state.Trajectory(
-      x=_rs(bufs[0], obj_tail),     # type: ignore[arg-type]
-      y=_rs(bufs[1], obj_tail),     # type: ignore[arg-type]
-      z=_rs(bufs[2], obj_tail),     # type: ignore[arg-type]
-      vel_x=_rs(bufs[3], obj_tail), # type: ignore[arg-type]
-      vel_y=_rs(bufs[4], obj_tail), # type: ignore[arg-type]
-      yaw=_rs(bufs[5], obj_tail),   # type: ignore[arg-type]
-      length=_rs(bufs[6], obj_tail),# type: ignore[arg-type]
-      width=_rs(bufs[7], obj_tail), # type: ignore[arg-type]
-      height=_rs(bufs[8], obj_tail),# type: ignore[arg-type]
-      valid=_rs(bufs[9], obj_tail), # type: ignore[arg-type]
-      timestamp_micros=_rs(bufs[10], obj_tail),  # type: ignore[arg-type]
+      x=log_w[0], y=log_w[1], z=log_w[2], vel_x=log_w[3], vel_y=log_w[4], yaw=log_w[5],
+      length=log_w[6], width=log_w[7], height=log_w[8], valid=log_w[9], timestamp_micros=log_w[10],
   )
   if len(bufs) >= 50 and bufs[39] is not None:
+    sim_w = _wrap_slice(39, 50, obj_tail)
     sim_traj = object_state.Trajectory(
-        x=_rs(bufs[39], obj_tail),     # type: ignore[arg-type]
-        y=_rs(bufs[40], obj_tail),     # type: ignore[arg-type]
-        z=_rs(bufs[41], obj_tail),     # type: ignore[arg-type]
-        vel_x=_rs(bufs[42], obj_tail), # type: ignore[arg-type]
-        vel_y=_rs(bufs[43], obj_tail), # type: ignore[arg-type]
-        yaw=_rs(bufs[44], obj_tail),   # type: ignore[arg-type]
-        length=_rs(bufs[45], obj_tail),# type: ignore[arg-type]
-        width=_rs(bufs[46], obj_tail), # type: ignore[arg-type]
-        height=_rs(bufs[47], obj_tail),# type: ignore[arg-type]
-        valid=_rs(bufs[48], obj_tail), # type: ignore[arg-type]
-        timestamp_micros=_rs(bufs[49], obj_tail),  # type: ignore[arg-type]
+        x=sim_w[0], y=sim_w[1], z=sim_w[2], vel_x=sim_w[3], vel_y=sim_w[4], yaw=sim_w[5],
+        length=sim_w[6], width=sim_w[7], height=sim_w[8], valid=sim_w[9], timestamp_micros=sim_w[10],
     )
   else:
-    sim_traj = jax.tree.map(
-        lambda x: jnp.zeros_like(x).at[..., 0:1].set(x[..., 0:1]),
-        log_traj,
-    )
-  meta = object_state.ObjectMetadata(
-      ids=_rs(bufs[11], m_tail),                # type: ignore[arg-type]
-      object_types=_rs(bufs[12], m_tail),       # type: ignore[arg-type]
-      is_sdc=_rs(bufs[13], m_tail),             # type: ignore[arg-type]
-      is_modeled=_rs(bufs[14], m_tail),         # type: ignore[arg-type]
-      is_valid=_rs(bufs[15], m_tail),           # type: ignore[arg-type]
-      objects_of_interest=_rs(bufs[16], m_tail),# type: ignore[arg-type]
-      is_controlled=_get_static_zeros((*batch_shape, *m_tail), jnp.bool_, device),
+    sim_traj = jax.tree.map(lambda x: jnp.zeros_like(x).at[..., 0:1].set(x[..., 0:1]), log_traj)
+
+  m_w = _wrap_slice(11, 17, m_tail)
+  meta7 = (
+      m_w[0], m_w[1], m_w[4], m_w[3], m_w[2], m_w[5],
+      _get_static_zeros((*batch_shape, *m_tail), jnp.bool_, device),
   )
-  rg = roadgraph.RoadgraphPoints(
-      x=_rs(bufs[17], rg_tail),     # type: ignore[arg-type]
-      y=_rs(bufs[18], rg_tail),     # type: ignore[arg-type]
-      z=_rs(bufs[19], rg_tail),     # type: ignore[arg-type]
-      dir_x=_rs(bufs[20], rg_tail), # type: ignore[arg-type]
-      dir_y=_rs(bufs[21], rg_tail), # type: ignore[arg-type]
-      dir_z=_rs(bufs[22], rg_tail), # type: ignore[arg-type]
-      types=_rs(bufs[23], rg_tail), # type: ignore[arg-type]
-      ids=_rs(bufs[24], rg_tail),   # type: ignore[arg-type]
-      valid=_rs(bufs[25], rg_tail), # type: ignore[arg-type]
-  )
-  tl = traffic_lights.TrafficLights(
-      x=_rs(bufs[26], tl_tail),     # type: ignore[arg-type]
-      y=_rs(bufs[27], tl_tail),     # type: ignore[arg-type]
-      z=_rs(bufs[28], tl_tail),     # type: ignore[arg-type]
-      state=_rs(bufs[29], tl_tail), # type: ignore[arg-type]
-      lane_ids=_rs(bufs[30], tl_tail), # type: ignore[arg-type]
-      valid=_rs(bufs[31], tl_tail), # type: ignore[arg-type]
-  )
-  paths = None
+  paths7 = None
   if include_sdc_paths and bufs[32] is not None:
-    p_tail = bufs[32].shape[1:]
-    pr_tail = bufs[38].shape[1:]  # type: ignore[union-attr]
-    paths = route.Paths(
-        x=_rs(bufs[32], p_tail),     # type: ignore[arg-type]
-        y=_rs(bufs[33], p_tail),     # type: ignore[arg-type]
-        z=_rs(bufs[34], p_tail),     # type: ignore[arg-type]
-        ids=_rs(bufs[35], p_tail),   # type: ignore[arg-type]
-        valid=_rs(bufs[36], p_tail), # type: ignore[arg-type]
-        arc_length=_rs(bufs[37], p_tail),  # type: ignore[arg-type]
-        on_route=_rs(bufs[38], pr_tail),   # type: ignore[arg-type]
-    )
-  return simulator_state.SimulatorState(
-      timestep=_get_static_zeros(batch_shape, jnp.int32, device),
-      roadgraph_points=rg,
-      sim_trajectory=sim_traj,
-      log_trajectory=log_traj,
-      log_traffic_light=tl,
-      object_metadata=meta,
-      sdc_paths=paths,
+    p_tail, pr_tail = bufs[32].shape[1:], bufs[38].shape[1:]  # type: ignore[union-attr]
+    paths7 = (*_wrap_slice(32, 38, p_tail), _wrap_host_array_for_device(bufs[38].reshape((*batch_shape, *pr_tail)), device, is_cpu_dev, cpu_dl_dev))  # type: ignore[union-attr]
+  return womd_factories._pack_sim_state(
+      _get_static_zeros(batch_shape, jnp.int32, device),
+      _wrap_slice(17, 26, rg_tail),
+      _wrap_slice(26, 32, tl_tail),
+      log_traj,
+      sim_traj,
+      meta7,
+      paths7,
   )
 
 
@@ -1115,6 +967,55 @@ def _resolve_scenario_workers(
   return max(1, min(16, cores))
 
 
+_Q_FULL = queue.Full
+_Q_EMPTY = queue.Empty
+
+
+def _queue_put(q: queue.Queue[Any], val: Any, stop_ev: threading.Event) -> bool:
+  while not stop_ev.is_set():
+    try:
+      q.put(val, timeout=0.05)
+      return True
+    except _Q_FULL:
+      continue
+  return False
+
+
+def _queue_get(q: queue.Queue[Any], stop_ev: threading.Event, sentinel: Any) -> Any:
+  while not stop_ev.is_set():
+    try:
+      return q.get(timeout=0.05)
+    except _Q_EMPTY:
+      continue
+  return sentinel
+
+
+def _drain_queues(*qs: queue.Queue[Any]) -> None:
+  for q in qs:
+    while True:
+      try:
+        q.get_nowait()
+      except _Q_EMPTY:
+        break
+
+
+def _open_scenario_reader(
+    paths: Sequence[str],
+    max_obj: int,
+    max_rg: int,
+    max_tl: int,
+    eff_np: int,
+    eff_pp: int,
+    num_workers: int,
+    max_scenarios: int | None,
+) -> Any:
+  return _womd_scenario_c.ScenarioReader(
+      list(paths), int(max_obj), int(max_rg), int(max_tl),
+      int(eff_np), int(eff_pp), int(num_workers),
+      -1 if max_scenarios is None else int(max_scenarios),
+  )
+
+
 def _iter_compact_gpu_batches(
     paths: Sequence[str],
     *,
@@ -1159,44 +1060,18 @@ def _iter_compact_gpu_batches(
 
   q_decoded: queue.Queue[Any] = queue.Queue(maxsize=max(1, n_slots - 1))
   q_gpu: queue.Queue[Any] = queue.Queue(maxsize=1)
-  q_empty_exc = queue.Empty
-  q_full_exc = queue.Full
   stop_ev = threading.Event()
   sentinel = object()
   errors: list[BaseException] = []
 
-  def _put_or_stop(q: queue.Queue[Any], val: Any) -> bool:
-    while not stop_ev.is_set():
-      try:
-        q.put(val, timeout=0.05)
-        return True
-      except q_full_exc:
-        continue
-    return False
-
-  def _get_or_stop(q: queue.Queue[Any]) -> Any:
-    while not stop_ev.is_set():
-      try:
-        return q.get(timeout=0.05)
-      except q_empty_exc:
-        continue
-    return sentinel
-
   def _decode_worker() -> None:
     reader = None
     try:
-      reader = _womd_scenario_c.ScenarioReader(
-          list(paths),
-          int(max_obj),
-          int(max_rg),
-          int(max_tl),
-          int(eff_np),
-          int(eff_pp),
-          int(num_workers),
-          -1 if max_scenarios is None else int(max_scenarios),
+      reader = _open_scenario_reader(
+          paths, max_obj, max_rg, max_tl, eff_np, eff_pp, num_workers, max_scenarios
       )
       while not stop_ev.is_set():
-        slabs = _get_or_stop(slot_pool)
+        slabs = _queue_get(slot_pool, stop_ev, sentinel)
         if slabs is sentinel or stop_ev.is_set():
           break
         sf, si, su = slabs
@@ -1208,8 +1083,7 @@ def _iter_compact_gpu_batches(
           msg = str(exc)
           if not msg.startswith('SLAB_TOO_SMALL:'):
             raise
-          parts = [int(x) for x in msg.split(':', 1)[1].split(',')]
-          vc, need_f, need_i, need_u = parts[0], parts[1], parts[2], parts[3]
+          vc, need_f, need_i, need_u = (int(x) for x in msg.split(':', 1)[1].split(','))
           new_f = max(sf.shape[0], _round_up_bucket(int(need_f * 1.15) + 1024, f32_step))
           new_i = max(si.shape[0], _round_up_bucket(int(need_i * 1.15) + 1024, i32_step))
           new_u = max(su.shape[0], _round_up_bucket(int(need_u * 1.15) + 1024, u8_step))
@@ -1218,13 +1092,10 @@ def _iter_compact_gpu_batches(
           slabs = (sf, si, su)
           uf, ui, uu = reader.repack_compact(sf, si, su)
           sids = reader.last_sids(vc) if return_scenario_ids else None
-        if vc == 0:
+        if vc == 0 or (drop_remainder and vc < flat_b):
           break
-        if drop_remainder and vc < flat_b:
-          break
-        if not _put_or_stop(
-            q_decoded,
-            (slabs, vc, uf, ui, uu, tuple(sids) if sids is not None else None),
+        if not _queue_put(
+            q_decoded, (slabs, vc, uf, ui, uu, tuple(sids) if sids is not None else None), stop_ev
         ):
           break
     except BaseException as exc:  # noqa: BLE001
@@ -1233,68 +1104,48 @@ def _iter_compact_gpu_batches(
     finally:
       if reader is not None:
         reader.close()
-      _put_or_stop(q_decoded, sentinel)
+      _queue_put(q_decoded, sentinel, stop_ev)
 
   def _h2d_unpack_worker() -> None:
     try:
       while not stop_ev.is_set():
-        item = _get_or_stop(q_decoded)
+        item = _queue_get(q_decoded, stop_ev, sentinel)
         if item is sentinel or stop_ev.is_set():
           break
         slabs, vc, uf, ui, uu, sids = item
         sf, si, su = slabs
-        bf = min(sf.shape[0], _round_up_bucket(uf, f32_step))
-        bi = min(si.shape[0], _round_up_bucket(ui, i32_step))
-        bu = min(su.shape[0], _round_up_bucket(uu, u8_step))
-        # Async DMA from pinned slabs -> GPU, then immediately enqueue GPU
-        # unpack so unpack overlaps with host sync; synchronize only the 3
-        # compact device buffers before recycling the pinned host slab.
-        df = jax.device_put(sf[:bf], device)
-        di = jax.device_put(si[:bi], device)
-        du = jax.device_put(su[:bu], device)
+        df = jax.device_put(sf[: min(sf.shape[0], _round_up_bucket(uf, f32_step))], device)
+        di = jax.device_put(si[: min(si.shape[0], _round_up_bucket(ui, i32_step))], device)
+        du = jax.device_put(su[: min(su.shape[0], _round_up_bucket(uu, u8_step))], device)
         if pad_last_batch or vc == flat_b:
           state = unpack_fn(df, di, du)
         else:
-          tail_shape = _tail_batch_shape(batch_shape, vc)
-          tail_unpack = _make_gpu_unpack_fn(
-              tail_shape, max_obj, max_rg, max_tl, include_sdc_paths, eff_np, eff_pp
-          )
-          state = tail_unpack(df, di, du)
-        df.block_until_ready()
-        di.block_until_ready()
-        du.block_until_ready()
+          state = _make_gpu_unpack_fn(
+              _tail_batch_shape(batch_shape, vc),
+              max_obj, max_rg, max_tl, include_sdc_paths, eff_np, eff_pp,
+          )(df, di, du)
+        df.block_until_ready(); di.block_until_ready(); du.block_until_ready()
         del df, di, du
-        if not _put_or_stop(slot_pool, slabs):
-          break
-        if not _put_or_stop(q_gpu, (state, vc, sids)):
+        if not _queue_put(slot_pool, slabs, stop_ev) or not _queue_put(q_gpu, (state, vc, sids), stop_ev):
           break
     except BaseException as exc:  # noqa: BLE001
       errors.append(exc)
       stop_ev.set()
     finally:
-      _put_or_stop(q_gpu, sentinel)
+      _queue_put(q_gpu, sentinel, stop_ev)
 
   t_dec = threading.Thread(target=_decode_worker, daemon=True)
   t_h2d = threading.Thread(target=_h2d_unpack_worker, daemon=True)
   t_dec.start()
   t_h2d.start()
   try:
-    while True:
-      item = _get_or_stop(q_gpu)
-      if item is sentinel:
-        break
+    while (item := _queue_get(q_gpu, stop_ev, sentinel)) is not sentinel:
       yield item
     if errors:
       raise errors[0]
   finally:
     stop_ev.set()
-    # Unblock threads immediately if consumer exited early (e.g., break / close).
-    for q in (q_gpu, q_decoded):
-      while True:
-        try:
-          q.get_nowait()
-        except q_empty_exc:
-          break
+    _drain_queues(q_gpu, q_decoded)
     t_dec.join(timeout=5.0)
     t_h2d.join(timeout=5.0)
 
@@ -1511,106 +1362,47 @@ def _iter_dense_c_batches(
   )
 
   if not use_prefetch:
-    reader = _womd_scenario_c.ScenarioReader(
-        list(paths),
-        int(max_obj),
-        int(max_rg),
-        int(max_tl),
-        int(eff_np),
-        int(eff_pp),
-        int(num_workers),
-        -1 if max_scenarios is None else int(max_scenarios),
+    reader = _open_scenario_reader(
+        paths, max_obj, max_rg, max_tl, eff_np, eff_pp, num_workers, max_scenarios
     )
     try:
       while True:
         bufs = _alloc_dense_host_buffers(
-            flat_b,
-            max_obj,
-            max_rg,
-            max_tl,
-            include_sdc_paths,
-            eff_np,
-            eff_pp,
+            flat_b, max_obj, max_rg, max_tl, include_sdc_paths, eff_np, eff_pp,
             include_sim_traj=has_aligned_slab,
         )
-        vc, sids = reader.next_batch_dense(
-            flat_b, bufs, bool(pad_last_batch), bool(return_scenario_ids)
-        )
-        if vc == 0:
+        vc, sids = reader.next_batch_dense(flat_b, bufs, bool(pad_last_batch), bool(return_scenario_ids))
+        if vc == 0 or (drop_remainder and vc < flat_b):
           break
-        if drop_remainder and vc < flat_b:
-          break
-        if pad_last_batch or vc == flat_b:
-          use_bufs = bufs
-          out_shape = batch_shape
-        else:
-          use_bufs = [b[:vc] if b is not None else None for b in bufs]
-          out_shape = _tail_batch_shape(batch_shape, vc)
-        state = _build_sim_state_from_dense_host(
-            use_bufs, out_shape, include_sdc_paths, device=device
+        use_bufs = bufs if (pad_last_batch or vc == flat_b) else [b[:vc] if b is not None else None for b in bufs]
+        out_shape = batch_shape if (pad_last_batch or vc == flat_b) else _tail_batch_shape(batch_shape, vc)
+        yield (
+            _build_sim_state_from_dense_host(use_bufs, out_shape, include_sdc_paths, device=device),
+            vc, tuple(sids) if sids is not None else None,
         )
-        yield state, vc, tuple(sids) if sids is not None else None
     finally:
       reader.close()
     return
 
   q_ready: queue.Queue[Any] = queue.Queue(maxsize=2)
-  q_empty_exc = queue.Empty
-  q_full_exc = queue.Full
   stop_ev = threading.Event()
   sentinel = object()
   errors: list[BaseException] = []
 
-  def _put_or_stop(val: Any) -> bool:
-    while not stop_ev.is_set():
-      try:
-        q_ready.put(val, timeout=0.05)
-        return True
-      except q_full_exc:
-        continue
-    return False
-
-  def _get_or_stop() -> Any:
-    while not stop_ev.is_set():
-      try:
-        return q_ready.get(timeout=0.05)
-      except q_empty_exc:
-        continue
-    return sentinel
-
   def _producer() -> None:
     reader = None
     try:
-      reader = _womd_scenario_c.ScenarioReader(
-          list(paths),
-          int(max_obj),
-          int(max_rg),
-          int(max_tl),
-          int(eff_np),
-          int(eff_pp),
-          int(num_workers),
-          -1 if max_scenarios is None else int(max_scenarios),
+      reader = _open_scenario_reader(
+          paths, max_obj, max_rg, max_tl, eff_np, eff_pp, num_workers, max_scenarios
       )
       pad_c = bool(pad_last_batch and target_super == flat_b)
       while not stop_ev.is_set():
         bufs = _alloc_dense_host_buffers(
-            target_super,
-            max_obj,
-            max_rg,
-            max_tl,
-            include_sdc_paths,
-            eff_np,
-            eff_pp,
+            target_super, max_obj, max_rg, max_tl, include_sdc_paths, eff_np, eff_pp,
             include_sim_traj=has_aligned_slab,
         )
-        vc, sids = reader.next_batch_dense(
-            target_super, bufs, pad_c, bool(return_scenario_ids)
-        )
-        if vc == 0:
-          break
-        if not _put_or_stop((bufs, vc, sids, pad_c)):
-          break
-        if vc < target_super:
+        vc, sids = reader.next_batch_dense(target_super, bufs, pad_c, bool(return_scenario_ids))
+        if vc == 0 or not _queue_put(q_ready, (bufs, vc, sids, pad_c), stop_ev) or vc < target_super:
           break
     except BaseException as exc:  # noqa: BLE001
       errors.append(exc)
@@ -1618,29 +1410,22 @@ def _iter_dense_c_batches(
     finally:
       if reader is not None:
         reader.close()
-      _put_or_stop(sentinel)
+      _queue_put(q_ready, sentinel, stop_ev)
 
   t_prod = threading.Thread(target=_producer, daemon=True)
   t_prod.start()
   try:
-    while True:
-      item = _get_or_stop()
-      if item is sentinel:
-        break
+    while (item := _queue_get(q_ready, stop_ev, sentinel)) is not sentinel:
       bufs, vc, sids, was_padded = item
       if target_super == flat_b:
         if drop_remainder and vc < flat_b:
           break
-        if was_padded or vc == flat_b:
-          use_bufs = bufs
-          out_shape = batch_shape
-        else:
-          use_bufs = [b[:vc] if b is not None else None for b in bufs]
-          out_shape = _tail_batch_shape(batch_shape, vc)
-        state = _build_sim_state_from_dense_host(
-            use_bufs, out_shape, include_sdc_paths, device=device
+        use_bufs = bufs if (was_padded or vc == flat_b) else [b[:vc] if b is not None else None for b in bufs]
+        out_shape = batch_shape if (was_padded or vc == flat_b) else _tail_batch_shape(batch_shape, vc)
+        yield (
+            _build_sim_state_from_dense_host(use_bufs, out_shape, include_sdc_paths, device=device),
+            vc, tuple(sids) if sids is not None else None,
         )
-        yield state, vc, tuple(sids) if sids is not None else None
         continue
 
       off = 0
@@ -1649,35 +1434,24 @@ def _iter_dense_c_batches(
         if drop_remainder and sub_vc < flat_b:
           break
         if sub_vc == flat_b:
-          use_bufs = [
-              b[off : off + flat_b] if b is not None else None for b in bufs
-          ]
+          use_bufs = [b[off : off + flat_b] if b is not None else None for b in bufs]
           out_shape = batch_shape
         elif pad_last_batch:
           use_bufs = _pad_tail_dense_bufs(bufs, off, sub_vc, flat_b)
           out_shape = batch_shape
         else:
-          use_bufs = [
-              b[off : off + sub_vc] if b is not None else None for b in bufs
-          ]
+          use_bufs = [b[off : off + sub_vc] if b is not None else None for b in bufs]
           out_shape = _tail_batch_shape(batch_shape, sub_vc)
-        sub_sids = (
-            tuple(sids[off : off + sub_vc]) if sids is not None else None
+        yield (
+            _build_sim_state_from_dense_host(use_bufs, out_shape, include_sdc_paths, device=device),
+            sub_vc, tuple(sids[off : off + sub_vc]) if sids is not None else None,
         )
-        state = _build_sim_state_from_dense_host(
-            use_bufs, out_shape, include_sdc_paths, device=device
-        )
-        yield state, sub_vc, sub_sids
         off += sub_vc
     if errors:
       raise errors[0]
   finally:
     stop_ev.set()
-    while True:
-      try:
-        q_ready.get_nowait()
-      except q_empty_exc:
-        break
+    _drain_queues(q_ready)
     t_prod.join(timeout=5.0)
 
 
@@ -1847,70 +1621,33 @@ def iter_scenario_batches(
       prefetch_size, hardware=hw, batch_dims=resolved_batch_dims
   )
 
+  loader = (
+      _iter_compact_gpu_batches
+      if (HAS_C_SCENARIO_DECODER and is_cuda and active_dev is not None)
+      else (_iter_dense_c_batches if HAS_C_SCENARIO_DECODER else _iter_python_fallback_batches)
+  )
+  common_kw: dict[str, Any] = {
+      'batch_shape': resolved_batch_dims, 'flat_b': flat_b, 'max_obj': max_num_objects,
+      'max_rg': max_num_rg_points, 'max_tl': max_num_tls, 'include_sdc_paths': include_sdc_paths,
+      'num_paths': num_paths, 'pts_per_path': num_points_per_path, 'pad_last_batch': pad_last_batch,
+      'drop_remainder': drop_remainder, 'return_scenario_ids': return_scenario_ids,
+  }
+  if loader is _iter_compact_gpu_batches:
+    extra_kw: dict[str, Any] = {'num_workers': eff_workers, 'prefetch_size': eff_prefetch, 'device': active_dev}
+  elif loader is _iter_dense_c_batches:
+    extra_kw = {'num_workers': eff_workers, 'device': active_dev if not distributed else None}
+  else:
+    extra_kw = {'device': active_dev if not distributed else None}
+
   n_repeats = None if repeat is None else max(0, int(repeat))
-  ep = 0
-  total_emitted = 0
+  ep, total_emitted = 0, 0
   while n_repeats is None or ep < n_repeats:
     rem_max = None if max_scenarios is None else max(0, max_scenarios - total_emitted)
     if rem_max == 0:
       break
     ep += 1
-    if HAS_C_SCENARIO_DECODER and is_cuda and active_dev is not None:
-      gen = _iter_compact_gpu_batches(
-          paths,
-          batch_shape=resolved_batch_dims,
-          flat_b=flat_b,
-          max_obj=max_num_objects,
-          max_rg=max_num_rg_points,
-          max_tl=max_num_tls,
-          include_sdc_paths=include_sdc_paths,
-          num_paths=num_paths,
-          pts_per_path=num_points_per_path,
-          pad_last_batch=pad_last_batch,
-          drop_remainder=drop_remainder,
-          return_scenario_ids=return_scenario_ids,
-          max_scenarios=rem_max,
-          num_workers=eff_workers,
-          prefetch_size=eff_prefetch,
-          device=active_dev,
-      )
-    elif HAS_C_SCENARIO_DECODER:
-      gen = _iter_dense_c_batches(
-          paths,
-          batch_shape=resolved_batch_dims,
-          flat_b=flat_b,
-          max_obj=max_num_objects,
-          max_rg=max_num_rg_points,
-          max_tl=max_num_tls,
-          include_sdc_paths=include_sdc_paths,
-          num_paths=num_paths,
-          pts_per_path=num_points_per_path,
-          pad_last_batch=pad_last_batch,
-          drop_remainder=drop_remainder,
-          return_scenario_ids=return_scenario_ids,
-          max_scenarios=rem_max,
-          num_workers=eff_workers,
-          device=active_dev if not distributed else None,
-      )
-    else:
-      gen = _iter_python_fallback_batches(
-          paths,
-          batch_shape=resolved_batch_dims,
-          flat_b=flat_b,
-          max_obj=max_num_objects,
-          max_rg=max_num_rg_points,
-          max_tl=max_num_tls,
-          include_sdc_paths=include_sdc_paths,
-          num_paths=num_paths,
-          pts_per_path=num_points_per_path,
-          pad_last_batch=pad_last_batch,
-          drop_remainder=drop_remainder,
-          return_scenario_ids=return_scenario_ids,
-          max_scenarios=rem_max,
-          device=active_dev if not distributed else None,
-      )
     yielded_any = False
-    for item in gen:
+    for item in loader(paths, max_scenarios=rem_max, **common_kw, **extra_kw):
       yielded_any = True
       total_emitted += item[1]
       yield item
