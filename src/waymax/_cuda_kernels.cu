@@ -27,6 +27,15 @@ constexpr float kKimEpsilon = 1e-3f;
 constexpr float kReachedEndThresh = 5e-2f;
 constexpr float kDistToRefThresh = 5.0f;
 
+template <typename Dims>
+inline int32_t ffi_leading_batch(const Dims& dims, size_t trailing) {
+  int64_t b = 1;
+  for (size_t i = 0; i + trailing < dims.size(); ++i) {
+    b *= static_cast<int64_t>(dims[i]);
+  }
+  return static_cast<int32_t>(b);
+}
+
 __device__ __forceinline__ bool is_road_edge_type(int32_t t) {
   return (t == 15) | (t == 16);
 }
@@ -399,8 +408,11 @@ ffi::Error OffroadAlgoImpl(
   auto p_dims = p0x.dimensions();
   const int32_t Q = static_cast<int32_t>(q_dims.back());
   const int32_t P = static_cast<int32_t>(p_dims.back());
-  const int32_t B = (Q > 0) ? static_cast<int32_t>(qx.element_count() / Q) : 0;
-  if (B == 0 || Q == 0 || P <= 0) return ffi::Error::Success();
+  const int32_t B = ffi_leading_batch(q_dims, 1);
+  if (B == 0 || Q == 0) return ffi::Error::Success();
+  if (B < 0 || Q < 0 || P <= 0) {
+    return ffi::Error::InvalidArgument("OffroadAlgoImpl: invalid dimensions (require P > 0)");
+  }
   if (Q == 4) {
     offroad_algo_q4_kernel<<<B, 256, 0, stream>>>(
         qx.typed_data(), qy.typed_data(), qz.typed_data(),
@@ -618,8 +630,11 @@ ffi::Error ArgminMathImpl(
   auto p_dims = p0x.dimensions();
   const int32_t Q = static_cast<int32_t>(q_dims.back());
   const int32_t P = static_cast<int32_t>(p_dims.back());
-  const int32_t B = (Q > 0) ? static_cast<int32_t>(qx.element_count() / Q) : 0;
-  if (B == 0 || Q == 0 || P <= 1) return ffi::Error::Success();
+  const int32_t B = ffi_leading_batch(q_dims, 1);
+  if (B == 0 || Q == 0) return ffi::Error::Success();
+  if (B < 0 || Q < 0 || P <= 1) {
+    return ffi::Error::InvalidArgument("ArgminMathImpl: invalid dimensions (require P > 1)");
+  }
   const int32_t q_blocks = (Q + 3) >> 2;
   const int32_t threads = (Q == 4) ? 256 : 128;
   argmin_math_kernel<<<B * q_blocks, threads, 0, stream>>>(
@@ -1077,19 +1092,22 @@ ffi::Error MetricsAll7SdcAlgoImpl(
   auto sd = sim_x.dimensions();
   const int32_t T = static_cast<int32_t>(sd[sd.size() - 1]);
   const int32_t N = static_cast<int32_t>(sd[sd.size() - 2]);
-  const int32_t B = (N > 0 && T > 0) ? static_cast<int32_t>(sim_x.element_count() / (static_cast<int64_t>(N) * T)) : 0;
+  const int32_t B = ffi_leading_batch(sd, 2);
   const int32_t P = static_cast<int32_t>(rg_x.dimensions().back());
   auto spd = sp_x.dimensions();
   const int32_t L_pts = static_cast<int32_t>(spd[spd.size() - 1]);
   const int32_t M_paths = static_cast<int32_t>(spd[spd.size() - 2]);
+  if (B == 0) {
+    return ffi::Error::Success();
+  }
+  if (B < 0 || N <= 0 || T <= 0 || P <= 0 || M_paths <= 0 || L_pts <= 0) {
+    return ffi::Error::InvalidArgument("MetricsAll7SdcAlgoImpl: invalid dimensions");
+  }
   const int64_t ts_cnt = timestep.element_count();
   if (ts_cnt != 1 && ts_cnt != B) {
     return ffi::Error::InvalidArgument("timestep must be scalar or match batch size");
   }
   const int32_t ts_is_scalar = (ts_cnt == 1) ? 1 : 0;
-  if (B == 0 || N == 0 || T == 0 || P == 0 || M_paths == 0 || L_pts == 0) {
-    return ffi::Error::Success();
-  }
   metrics_all7_sdc_algo_kernel<<<B, 256, 0, stream>>>(
       sim_x.typed_data(), sim_y.typed_data(), sim_z.typed_data(),
       sim_vx.typed_data(), sim_vy.typed_data(), sim_yaw.typed_data(),
@@ -1142,7 +1160,7 @@ ffi::Error MetricsSdcSubsetAlgoImpl(
   auto sd = sim_x.dimensions();
   const int32_t T = static_cast<int32_t>(sd[sd.size() - 1]);
   const int32_t N = static_cast<int32_t>(sd[sd.size() - 2]);
-  const int32_t B = (N > 0 && T > 0) ? static_cast<int32_t>(sim_x.element_count() / (static_cast<int64_t>(N) * T)) : 0;
+  const int32_t B = ffi_leading_batch(sd, 2);
   const int32_t P = (rg_x.dimensions().size() > 0) ? static_cast<int32_t>(rg_x.dimensions().back()) : 0;
   int32_t M_paths = 0, L_pts = 0;
   if (has_sdc_paths && sp_x.dimensions().size() >= 2) {
@@ -1150,10 +1168,13 @@ ffi::Error MetricsSdcSubsetAlgoImpl(
     L_pts = static_cast<int32_t>(spd[spd.size() - 1]);
     M_paths = static_cast<int32_t>(spd[spd.size() - 2]);
   }
-  const int64_t ts_cnt = timestep.element_count();
-  if (B == 0 || N == 0 || T == 0) {
+  if (B == 0) {
     return ffi::Error::Success();
   }
+  if (B < 0 || N <= 0 || T <= 0) {
+    return ffi::Error::InvalidArgument("MetricsSdcSubsetAlgoImpl: invalid dimensions");
+  }
+  const int64_t ts_cnt = timestep.element_count();
   if (ts_cnt != 1 && ts_cnt != B) {
     return ffi::Error::InvalidArgument("timestep must be scalar or match batch size");
   }
@@ -1266,8 +1287,11 @@ ffi::Error OverlapSdcAlgoImpl(
   auto sd = sim_x.dimensions();
   const int32_t T = static_cast<int32_t>(sd[sd.size() - 1]);
   const int32_t N = static_cast<int32_t>(sd[sd.size() - 2]);
-  const int32_t B = (N > 0 && T > 0) ? static_cast<int32_t>(sim_x.element_count() / (static_cast<int64_t>(N) * T)) : 0;
-  if (B == 0 || N == 0 || T == 0) return ffi::Error::Success();
+  const int32_t B = ffi_leading_batch(sd, 2);
+  if (B == 0) return ffi::Error::Success();
+  if (B < 0 || N <= 0 || T <= 0) {
+    return ffi::Error::InvalidArgument("OverlapSdcAlgoImpl: invalid dimensions");
+  }
   const int64_t ts_cnt = timestep.element_count();
   if (ts_cnt != 1 && ts_cnt != B) {
     return ffi::Error::InvalidArgument("timestep must be scalar or match batch size");
@@ -1627,7 +1651,10 @@ ffi::Error ProjectTrajImpl(
   auto td = tx.dimensions();
   const int32_t T = static_cast<int32_t>(td.back());
   const int32_t BN = static_cast<int32_t>(qx.element_count());
-  if (BN == 0 || T == 0) return ffi::Error::Success();
+  if (BN == 0) return ffi::Error::Success();
+  if (BN < 0 || T <= 0) {
+    return ffi::Error::InvalidArgument("ProjectTrajImpl: invalid dimensions (require T > 0)");
+  }
   const int32_t blocks = (BN + 3) >> 2;
   project_traj_warp_kernel<<<blocks, 128, 0, stream>>>(
       qx.typed_data(), qy.typed_data(),
@@ -3028,15 +3055,15 @@ ffi::Error EvalExpertAll7Impl(
   auto ld = log_x.dimensions();
   const int32_t T = static_cast<int32_t>(ld[ld.size() - 1]);
   const int32_t N = static_cast<int32_t>(ld[ld.size() - 2]);
-  const int32_t B = (N > 0 && T > 0) ? static_cast<int32_t>(log_x.element_count() / (static_cast<int64_t>(N) * T)) : 0;
+  const int32_t B = ffi_leading_batch(ld, 2);
   const int32_t P = static_cast<int32_t>(rg_x.dimensions().back());
   auto spd = sp_x.dimensions();
   const int32_t L_pts = static_cast<int32_t>(spd[spd.size() - 1]);
   const int32_t M_paths = static_cast<int32_t>(spd[spd.size() - 2]);
-  if (B == 0 || N == 0 || T == 0 || rollout_steps == 0) {
+  if (B == 0 || rollout_steps == 0) {
     return ffi::Error::Success();
   }
-  if (B < 0 || N < 0 || T < 0 || P <= 0 || M_paths <= 0 || M_paths > 128 ||
+  if (B < 0 || N <= 0 || T <= 0 || P <= 0 || M_paths <= 0 || M_paths > 128 ||
       L_pts <= 0 || rollout_steps < 0 || rollout_steps > 128) {
     return ffi::Error::InvalidArgument("EvalExpertAll7Impl: invalid dimensions");
   }
@@ -3542,7 +3569,7 @@ ffi::Error EvalRolloutMetricsSdcAlgoImpl(
   auto sd = sim_x.dimensions();
   const int32_t T = static_cast<int32_t>(sd[sd.size() - 1]);
   const int32_t N = static_cast<int32_t>(sd[sd.size() - 2]);
-  const int32_t B = (N > 0 && T > 0) ? static_cast<int32_t>(sim_x.element_count() / (static_cast<int64_t>(N) * T)) : 0;
+  const int32_t B = ffi_leading_batch(sd, 2);
   const int32_t P = (rg_x.dimensions().size() > 0) ? static_cast<int32_t>(rg_x.dimensions().back()) : 0;
   int32_t M_paths = 0, L_pts = 0;
   if (has_sdc_paths && sp_x.dimensions().size() >= 2) {
@@ -3550,10 +3577,10 @@ ffi::Error EvalRolloutMetricsSdcAlgoImpl(
     L_pts = static_cast<int32_t>(spd[spd.size() - 1]);
     M_paths = static_cast<int32_t>(spd[spd.size() - 2]);
   }
-  if (B == 0 || N == 0 || T == 0 || rollout_steps == 0) {
+  if (B == 0 || rollout_steps == 0) {
     return ffi::Error::Success();
   }
-  if (B < 0 || N < 0 || T < 0 || rollout_steps < 0 || rollout_steps > 128) {
+  if (B < 0 || N <= 0 || T <= 0 || rollout_steps < 0 || rollout_steps > 128) {
     return ffi::Error::InvalidArgument("EvalRolloutMetricsSdcAlgoImpl: invalid rollout dimensions");
   }
   if (has_sdc_paths && M_paths > 128) {
@@ -3855,12 +3882,13 @@ ffi::Error RgTopkImpl(
     ffi::ResultBuffer<ffi::S32> out_types, ffi::ResultBuffer<ffi::S32> out_ids,
     ffi::ResultBuffer<ffi::PRED> out_valid,
     int32_t topk) {
-  const int32_t P = static_cast<int32_t>(rg_x.dimensions().back());
-  const int32_t B = (P > 0) ? static_cast<int32_t>(rg_x.element_count() / P) : 0;
-  if (B == 0 || P == 0 || topk == 0) {
+  auto rgd = rg_x.dimensions();
+  const int32_t P = static_cast<int32_t>(rgd.back());
+  const int32_t B = ffi_leading_batch(rgd, 1);
+  if (B == 0 || topk == 0) {
     return ffi::Error::Success();
   }
-  if (B < 0 || P < 0 || topk < 0 || topk > 2048 || topk > P) {
+  if (B < 0 || P <= 0 || topk < 0 || topk > 2048 || topk > P) {
     return ffi::Error::InvalidArgument("RgTopkImpl: invalid dimensions (require 1 <= topk <= min(2048, P))");
   }
   rg_topk_kernel<<<B, 256, 0, stream>>>(
@@ -3892,10 +3920,14 @@ ffi::Error RgTopkSdcImpl(
   auto sd = sim_x.dimensions();
   const int32_t T = static_cast<int32_t>(sd[sd.size() - 1]);
   const int32_t N = static_cast<int32_t>(sd[sd.size() - 2]);
-  const int32_t P = static_cast<int32_t>(rg_x.dimensions().back());
-  const int32_t B = (P > 0) ? static_cast<int32_t>(rg_x.element_count() / P) : 0;
-  if (B <= 0 || N <= 0 || T <= 0 || P <= 0 || topk <= 0 || topk > 2048 || topk > P) {
+  auto rgd = rg_x.dimensions();
+  const int32_t P = static_cast<int32_t>(rgd.back());
+  const int32_t B = ffi_leading_batch(rgd, 1);
+  if (B == 0 || topk == 0) {
     return ffi::Error::Success();
+  }
+  if (B < 0 || N <= 0 || T <= 0 || P <= 0 || topk < 0 || topk > 2048 || topk > P) {
+    return ffi::Error::InvalidArgument("RgTopkSdcImpl: invalid dimensions");
   }
   rg_topk_kernel<<<B, 256, 0, stream>>>(
       rg_x.typed_data(), rg_y.typed_data(), rg_z.typed_data(),
@@ -3958,8 +3990,11 @@ ffi::Error SliceWindowImpl(
   auto sd = sim_x.dimensions();
   const int32_t T = static_cast<int32_t>(sd[sd.size() - 1]);
   const int32_t N = static_cast<int32_t>(sd[sd.size() - 2]);
-  const int32_t B = (N > 0 && T > 0) ? static_cast<int32_t>(sim_x.element_count() / (static_cast<int64_t>(N) * T)) : 0;
-  if (B <= 0 || N <= 0 || T <= 0 || H <= 0) return ffi::Error::Success();
+  const int32_t B = ffi_leading_batch(sd, 2);
+  if (B == 0 || N == 0 || H == 0) return ffi::Error::Success();
+  if (B < 0 || N < 0 || T <= 0 || H < 0) {
+    return ffi::Error::InvalidArgument("SliceWindowImpl: invalid dimensions");
+  }
   const int64_t total = static_cast<int64_t>(B) * N * H;
   const int32_t grid = static_cast<int32_t>((total + 255) / 256);
   slice_sim_traj_window_kernel<<<grid, 256, 0, stream>>>(
@@ -4104,8 +4139,11 @@ ffi::Error ResetSimTrajPrefillNonsdcImpl(
   auto d = lx.dimensions();
   const int32_t T = static_cast<int32_t>(d[d.size() - 1]);
   const int32_t N = static_cast<int32_t>(d[d.size() - 2]);
-  const int32_t B = (N > 0 && T > 0) ? static_cast<int32_t>(lx.element_count() / (static_cast<int64_t>(N) * T)) : 0;
-  if (B <= 0 || N <= 0 || T <= 0) return ffi::Error::Success();
+  const int32_t B = ffi_leading_batch(d, 2);
+  if (B == 0) return ffi::Error::Success();
+  if (B < 0 || N <= 0 || T <= 0) {
+    return ffi::Error::InvalidArgument("ResetSimTrajPrefillNonsdcImpl: invalid dimensions");
+  }
   const int32_t BN = B * N;
   const int32_t threads = (T <= 96) ? 96 : 128;
   reset_sim_traj_prefill_nonsdc_kernel<<<BN, threads, 0, stream>>>(

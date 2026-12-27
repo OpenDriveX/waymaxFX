@@ -31,7 +31,7 @@ import pytest
 
 matplotlib.use("Agg")
 
-from waymax import agents, config, datatypes, dynamics, env, metrics, mode
+from waymax import agents, config, datatypes, dynamics, env, mode
 from waymax.dataloader import _proto_wire_c, dataloader_utils, proto_wire
 from waymax.env import base_environment, session
 from waymax.env.wrappers import dm_env_wrapper
@@ -441,10 +441,32 @@ def test_ce11_multi_sdc_parity():
   sim_x = st.log_trajectory.x.at[0].add(3.0).at[1].add(7.0)
   st = st.replace(sim_trajectory=st.sim_trajectory.replace(x=sim_x))
   st_b = jax.tree.map(lambda a: a[None, ...], st)
-  cpu_m = env.evaluate_rollout_metrics(st_b, env=None, metrics_to_run=("log_divergence",))
-  jax_m = metrics.LogDivergenceMetric().compute(st)
-  expected = float(datatypes.select_by_onehot(jax_m.value, st.object_metadata.is_sdc, keepdims=False))
-  assert float(cpu_m["log_divergence"].value[0, 10]) == pytest.approx(expected, abs=1e-5)
+  # Eager and jitted evaluate_rollout_metrics(env=None) must agree with each other
+  # AND with PlanningAgentEnvironment.metrics (first-True SDC selection = 3.0).
+  pae = env.PlanningAgentEnvironment(
+      dynamics.DeltaGlobal(),
+      config.EnvironmentConfig(
+          max_num_objects=2,
+          metrics=config.MetricsConfig(metrics_to_run=("log_divergence",)),
+          rewards=config.LinearCombinationRewardConfig(rewards={"log_divergence": -1.0}),
+      ),
+  )
+  eager_m = env.evaluate_rollout_metrics(st_b, env=None, metrics_to_run=("log_divergence",))
+  jit_m = jax.jit(
+      lambda s: env.evaluate_rollout_metrics(s, env=None, metrics_to_run=("log_divergence",))
+  )(st_b)
+  pae_m = pae.metrics(st)
+  assert float(pae_m["log_divergence"].value) == pytest.approx(3.0, abs=1e-5)
+  assert float(eager_m["log_divergence"].value[10, 0]) == pytest.approx(3.0, abs=1e-5)
+  assert float(jit_m["log_divergence"].value[10, 0]) == pytest.approx(3.0, abs=1e-5)
+
+  # Reward fast-path must match LinearCombinationReward.compute + select_by_onehot
+  # on multi-SDC in both eager and jax.jit (-3.0 + -7.0 = -10.0).
+  act = datatypes.Action(data=jnp.zeros((3,), dtype=jnp.float32), valid=jnp.ones((1,), dtype=jnp.bool_))
+  rew_eager = float(pae.reward(st, act))
+  rew_jit = float(jax.jit(pae.reward)(st, act))
+  assert rew_eager == pytest.approx(-10.0, abs=1e-5)
+  assert rew_jit == pytest.approx(-10.0, abs=1e-5)
 
 
 def test_ce12_discretizer_shape_mismatch_raises():
@@ -656,10 +678,38 @@ def test_ce28_closed_loop_session_base_env_raw_action():
 
 def test_ce29_and_ce30_no_memory_leaks():
   class _Box:
+    def __init__(self, bias: float = 1.0) -> None:
+      self.bias = bias
+
     @mode.mode_aware_jit
     def f(self, x):
-      return x + 1.0
+      return x + self.bias
 
+    @mode.mode_aware_jit(static_argnums=(1, -1))
+    def scale(self, k: int, x: jax.Array, add_bias: bool) -> jax.Array:
+      return x * k + (self.bias if add_bias else 0.0)
+
+    @mode.mode_aware_jit(static_argnames=('add_bias',))
+    def scale_kw(self, x: jax.Array, add_bias: bool = False) -> jax.Array:
+      return x + (self.bias if add_bias else 0.0)
+
+  # Temporary / chained instances and static_argnums=(-1,) / static_argnames must work.
+  assert float(_Box(2.5).f(jnp.array(1.0))) == pytest.approx(3.5)
+  assert float(_Box(2.5).scale(3, jnp.array(2.0), True)) == pytest.approx(8.5)
+  assert float(_Box(2.5).scale_kw(jnp.array(2.0), True)) == pytest.approx(4.5)
+
+  # Detached bound method must keep its instance alive until the bound method drops.
+  tmp = _Box(4.0)
+  tmp_ref = weakref.ref(tmp)
+  fn = tmp.f
+  del tmp
+  gc.collect()
+  assert float(fn(jnp.array(1.0))) == pytest.approx(5.0)
+  del fn
+  gc.collect()
+  assert tmp_ref() is None
+
+  # Instances whose bound methods are no longer held must be garbage-collected.
   refs = []
   for _ in range(4):
     obj = _Box()
@@ -757,18 +807,107 @@ def test_ce39_config_mutable_default_and_fork_safety():
   c2 = config.EnvironmentConfig()
   assert c1.rewards.rewards is not c2.rewards.rewards
 
-  # CpuThreadPool must not deadlock in child process after os.fork().
+  # CpuThreadPool must not deadlock in child process after os.fork() even when
+  # worker threads have already executed parallel_for in the parent process.
   code = (
-      "import os, jax, numpy as np\n"
-      "from waymax import _cpu_eval_c, datatypes\n"
-      "from waymax.env import rollout\n"
+      "import os\n"
+      "os.environ['JAX_PLATFORMS'] = 'cpu'\n"
+      "os.environ['CUDA_VISIBLE_DEVICES'] = ''\n"
+      "import jax, jax.numpy as jnp, numpy as np\n"
+      "from waymax import _cpu_eval_c, config, datatypes, dynamics, env\n"
       "_cpu_eval_c.set_num_threads(2)\n"
+      "B, N, T, P = 4, 2, 12, 8\n"
+      "z = jnp.zeros((B, N, T), dtype=jnp.float32)\n"
+      "o = jnp.ones((B, N, T), dtype=jnp.float32)\n"
+      "tr = datatypes.Trajectory(\n"
+      "    x=z, y=z, z=z, vel_x=o, vel_y=z, yaw=z,\n"
+      "    valid=jnp.ones((B, N, T), dtype=jnp.bool_),\n"
+      "    timestamp_micros=jnp.zeros((B, N, T), dtype=jnp.int32),\n"
+      "    length=jnp.full((B, N, T), 4.0, dtype=jnp.float32),\n"
+      "    width=jnp.full((B, N, T), 2.0, dtype=jnp.float32),\n"
+      "    height=jnp.full((B, N, T), 1.5, dtype=jnp.float32),\n"
+      ")\n"
+      "is_sdc = np.zeros((B, N), dtype=bool); is_sdc[:, 0] = True\n"
+      "meta = datatypes.ObjectMetadata(\n"
+      "    ids=jnp.broadcast_to(jnp.arange(N, dtype=jnp.int32), (B, N)),\n"
+      "    object_types=jnp.ones((B, N), dtype=jnp.int32),\n"
+      "    is_sdc=jnp.asarray(is_sdc), is_modeled=jnp.asarray(is_sdc),\n"
+      "    is_valid=jnp.ones((B, N), dtype=jnp.bool_),\n"
+      "    objects_of_interest=jnp.zeros((B, N), dtype=jnp.bool_),\n"
+      "    is_controlled=jnp.asarray(is_sdc),\n"
+      ")\n"
+      "rg = datatypes.RoadgraphPoints(\n"
+      "    x=jnp.broadcast_to(jnp.linspace(0.0, 10.0, P, dtype=jnp.float32), (B, P)),\n"
+      "    y=jnp.zeros((B, P), dtype=jnp.float32), z=jnp.zeros((B, P), dtype=jnp.float32),\n"
+      "    dir_x=jnp.ones((B, P), dtype=jnp.float32), dir_y=jnp.zeros((B, P), dtype=jnp.float32),\n"
+      "    dir_z=jnp.zeros((B, P), dtype=jnp.float32), types=jnp.full((B, P), 15, dtype=jnp.int32),\n"
+      "    ids=jnp.ones((B, P), dtype=jnp.int32), valid=jnp.ones((B, P), dtype=jnp.bool_),\n"
+      ")\n"
+      "tl = datatypes.TrafficLights(\n"
+      "    x=jnp.zeros((B, 1, T), dtype=jnp.float32), y=jnp.zeros((B, 1, T), dtype=jnp.float32),\n"
+      "    z=jnp.zeros((B, 1, T), dtype=jnp.float32), state=jnp.zeros((B, 1, T), dtype=jnp.int32),\n"
+      "    lane_ids=jnp.zeros((B, 1, T), dtype=jnp.int32), valid=jnp.zeros((B, 1, T), dtype=jnp.bool_),\n"
+      ")\n"
+      "st = datatypes.SimulatorState(\n"
+      "    sim_trajectory=tr, log_trajectory=tr, log_traffic_light=tl,\n"
+      "    object_metadata=meta, timestep=jnp.full((B,), 10, dtype=jnp.int32),\n"
+      "    roadgraph_points=rg,\n"
+      ")\n"
+      "m_parent = env.evaluate_rollout_metrics(st, env=None, metrics_to_run=('offroad', 'log_divergence'))\n"
+      "assert m_parent['offroad'].value.shape == (11, B)\n"
       "pid = os.fork()\n"
       "if pid == 0:\n"
-      "  _cpu_eval_c.set_num_threads(2)\n"
+      "  m_child = env.evaluate_rollout_metrics(st, env=None, metrics_to_run=('offroad', 'log_divergence'))\n"
+      "  assert m_child['offroad'].value.shape == (11, B)\n"
       "  os._exit(0)\n"
       "_, status = os.waitpid(pid, 0)\n"
       "assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0\n"
   )
-  res = subprocess.run([sys.executable, "-c", code], timeout=5.0, capture_output=True, text=True, check=False)
+  res = subprocess.run([sys.executable, "-c", code], timeout=20.0, capture_output=True, text=True, check=False)
   assert res.returncode == 0, res.stderr
+
+
+def test_proto_wire_skips_unknown_fields_in_lists():
+  import struct
+
+  def _varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+      b = n & 0x7F
+      n >>= 7
+      if n:
+        out.append(b | 0x80)
+      else:
+        out.append(b)
+        break
+    return bytes(out)
+
+  def _ld(field_num: int, payload: bytes) -> bytes:
+    return _varint((field_num << 3) | 2) + _varint(len(payload)) + payload
+
+  # FloatList containing an unknown field #2 (wire type 2) + real field #1 (packed float32).
+  unknown_f2 = _ld(2, b"\x00\x00\x80\x3f")
+  fl_payload = unknown_f2 + _ld(1, struct.pack("<2f", 1.5, 2.5)) + unknown_f2
+  feat_fl = _ld(2, fl_payload)
+  entry_fl = _ld(1, b"f") + _ld(2, feat_fl)
+
+  # Int64List containing an unknown field #3 (wire type 0) + real field #1 (packed int64).
+  unknown_i3 = _varint((3 << 3) | 0) + _varint(999)
+  il_payload = unknown_i3 + _ld(1, _varint(7) + _varint(8)) + unknown_i3
+  feat_il = _ld(3, il_payload)
+  entry_il = _ld(1, b"i") + _ld(2, feat_il)
+
+  example_bytes = _ld(1, _ld(1, entry_fl) + _ld(1, entry_il))
+  specs = {
+      "f": proto_wire.FixedLenFeature(shape=(2,), dtype=np.float32),
+      "i": proto_wire.FixedLenFeature(shape=(2,), dtype=np.int64),
+  }
+  parsed_py = proto_wire._parse_example_py(example_bytes, specs)
+  np.testing.assert_allclose(parsed_py["f"], np.array([1.5, 2.5], dtype=np.float32))
+  np.testing.assert_array_equal(parsed_py["i"], np.array([7, 8], dtype=np.int64))
+
+  # Verify C extension fast path matches Python reference on the exact same wire bytes.
+  assert proto_wire.HAS_C_ACCELERATOR
+  parsed_c = proto_wire.parse_example(example_bytes, specs)
+  np.testing.assert_allclose(parsed_c["f"], np.array([1.5, 2.5], dtype=np.float32))
+  np.testing.assert_array_equal(parsed_c["i"], np.array([7, 8], dtype=np.int64))

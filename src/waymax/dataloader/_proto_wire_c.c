@@ -1361,8 +1361,9 @@ static inline int parse_single_record(
             } else {
               uint64_t ltag;
               if (read_varint(raw, vend, &lpos, &ltag) < 0) return ERR_CORRUPT;
+              uint64_t lfield = ltag >> 3;
               uint64_t lwire = ltag & 7;
-              if (lwire == 2) {  /* packed float32 */
+              if (lfield == 1 && lwire == 2) {  /* packed float32 */
                 uint64_t plen;
                 if (read_varint(raw, vend, &lpos, &plen) < 0) return ERR_CORRUPT;
                 if (plen > (uint64_t)(vend - lpos)) return ERR_CORRUPT;
@@ -1448,14 +1449,15 @@ static inline int parse_single_record(
                 while (lpos < vend) {
                   uint64_t ctag;
                   if (read_varint(raw, vend, &lpos, &ctag) < 0) return ERR_CORRUPT;
+                  uint64_t cfield = ctag >> 3;
                   uint64_t cwire = ctag & 7;
                   Py_ssize_t n_in_chunk = 0;
-                  if (cwire == 2) {
+                  if (cfield == 1 && cwire == 2) {
                     uint64_t cplen;
                     if (read_varint(raw, vend, &lpos, &cplen) < 0) return ERR_CORRUPT;
                     if (cplen > (uint64_t)(vend - lpos) || (cplen & 3ULL) != 0) return ERR_CORRUPT;
                     n_in_chunk = (Py_ssize_t)(cplen >> 2);
-                  } else if (cwire == 5) {
+                  } else if (cfield == 1 && cwire == 5) {
                     if (vend - lpos < 4) return ERR_CORRUPT;
                     n_in_chunk = 1;
                   } else {
@@ -1514,8 +1516,9 @@ static inline int parse_single_record(
             } else {
               uint64_t ltag;
               if (read_varint(raw, vend, &lpos, &ltag) < 0) return ERR_CORRUPT;
+              uint64_t lfield = ltag >> 3;
               uint64_t lwire = ltag & 7;
-              if (lwire == 2) {  /* packed varint int64 */
+              if (lfield == 1 && lwire == 2) {  /* packed varint int64 */
                 uint64_t plen;
                 if (read_varint(raw, vend, &lpos, &plen) < 0) return ERR_CORRUPT;
                 if (plen > (uint64_t)(vend - lpos)) return ERR_CORRUPT;
@@ -1613,8 +1616,9 @@ static inline int parse_single_record(
                 while (lpos < vend) {
                   uint64_t ctag;
                   if (read_varint(raw, vend, &lpos, &ctag) < 0) return ERR_CORRUPT;
+                  uint64_t cfield = ctag >> 3;
                   uint64_t cwire = ctag & 7;
-                  if (cwire == 2) {
+                  if (cfield == 1 && cwire == 2) {
                     uint64_t cplen;
                     if (read_varint(raw, vend, &lpos, &cplen) < 0) return ERR_CORRUPT;
                     if (cplen > (uint64_t)(vend - lpos)) return ERR_CORRUPT;
@@ -1646,7 +1650,7 @@ static inline int parse_single_record(
                       }
                       idx++;
                     }
-                  } else if (cwire == 0) {
+                  } else if (cfield == 1 && cwire == 0) {
                     uint64_t val;
                     if (read_varint(raw, vend, &lpos, &val) < 0) return ERR_CORRUPT;
                     if (idx >= total_expected) return ERR_COUNT_MISMATCH;

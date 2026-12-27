@@ -950,33 +950,60 @@ def evaluate_rollout_metrics(
       if use_pae_subset:
         assert isinstance(env, _pae.PlanningAgentEnvironment)
         return None, env._compute_metrics_impl(st_t, metrics_to_run=req_metrics)
-      raw = _metric_factory.run_metrics(st_t, m_cfg)
       if not select_sdc:
-        return None, raw
+        return None, _metric_factory.run_metrics(st_t, m_cfg)
       sel: dict[str, _metrics.MetricResult] = {}
-      has_sdc = jnp.any(is_sdc, axis=-1)
-      sdc_idx = jnp.argmax(is_sdc, axis=-1)[..., jnp.newaxis]
-      for name, mres in raw.items():
-        if name == 'kinematic_infeasibility':
-          if mres.shape == (*state.shape, state.num_objects):
+      rem_names: list[str] = []
+      reg = _metric_factory._METRICS_REGISTRY
+      for name in req_metrics:
+        if name == 'offroad':
+          m_obj = reg.get('offroad')
+          if isinstance(m_obj, _metrics.OffroadMetric):
+            sel['offroad'] = m_obj.compute_sdc(st_t)
+            continue
+        elif name == 'overlap':
+          m_obj = reg.get('overlap')
+          if isinstance(m_obj, _metrics.OverlapMetric):
+            sel['overlap'] = m_obj.compute_sdc(st_t)
+            continue
+        rem_names.append(name)
+      if rem_names:
+        raw = _metric_factory.run_metrics(
+            st_t, _config.MetricsConfig(metrics_to_run=tuple(rem_names))
+        )
+        has_sdc = jnp.any(is_sdc, axis=-1)
+        sdc_idx = jnp.argmax(is_sdc, axis=-1)[..., jnp.newaxis]
+        for name, mres in raw.items():
+          if name == 'kinematic_infeasibility':
+            if mres.shape == (*state.shape, state.num_objects):
+              val = jnp.take_along_axis(mres.value, sdc_idx, axis=-1)[..., 0]
+              msk = jnp.take_along_axis(mres.valid, sdc_idx, axis=-1)[..., 0]
+              mres = _metrics.MetricResult.create_and_validate(
+                  jnp.where(has_sdc, val, jnp.float32(0.0)),
+                  msk & has_sdc,
+              )
+            after_init = ts > (eff_init_steps - 1)
+            mres = _metrics.MetricResult.create_and_validate(
+                jnp.where(after_init, mres.value, 0.0),
+                jnp.where(after_init, mres.valid, False),
+            )
+          elif (
+              name == 'log_divergence'
+              and mres.shape == (*state.shape, state.num_objects)
+          ):
             val = jnp.take_along_axis(mres.value, sdc_idx, axis=-1)[..., 0]
             msk = jnp.take_along_axis(mres.valid, sdc_idx, axis=-1)[..., 0]
             mres = _metrics.MetricResult.create_and_validate(
                 jnp.where(has_sdc, val, jnp.float32(0.0)),
                 msk & has_sdc,
             )
-          after_init = ts > (eff_init_steps - 1)
-          mres = _metrics.MetricResult.create_and_validate(
-              jnp.where(after_init, mres.value, 0.0),
-              jnp.where(after_init, mres.valid, False),
-          )
-        elif (
-            name in ('log_divergence', 'overlap', 'offroad')
-            and mres.shape == (*state.shape, state.num_objects)
-        ):
-          mres = datatypes.select_by_onehot(mres, is_sdc, keepdims=False)
-        sel[name] = mres
-      return None, sel
+          elif (
+              name in ('overlap', 'offroad')
+              and mres.shape == (*state.shape, state.num_objects)
+          ):
+            mres = datatypes.select_by_onehot(mres, is_sdc, keepdims=False)
+          sel[name] = mres
+      return None, {name: sel[name] for name in req_metrics}
 
     _, hist = jax.lax.scan(
         _fallback_step,

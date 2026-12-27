@@ -5643,17 +5643,19 @@ static struct PyModuleDef cpu_eval_module = {
 
 #if WM_CPU_HAVE_POSIX
 static std::once_flag g_atfork_once;
+// Lock in runtime acquisition order (g_ffi_scratch.mu -> g_pool.call_mu -> g_pool.mu)
+// to prevent AB-BA deadlocks when another thread runs FFI concurrently with fork().
 static void waymax_atfork_prepare() {
-  g_pool.atfork_prepare();
   g_ffi_scratch.lock();
+  g_pool.atfork_prepare();
 }
 static void waymax_atfork_parent() {
-  g_ffi_scratch.unlock();
   g_pool.atfork_parent();
+  g_ffi_scratch.unlock();
 }
 static void waymax_atfork_child() {
-  pthread_mutex_init(&g_ffi_scratch.mu, nullptr);
   g_pool.atfork_child();
+  pthread_mutex_init(&g_ffi_scratch.mu, nullptr);
 }
 #endif
 

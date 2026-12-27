@@ -31,6 +31,7 @@ import contextlib
 import contextvars
 import enum
 import functools
+import inspect
 import os
 import weakref
 from collections.abc import Callable, Iterator
@@ -138,6 +139,16 @@ def precision_mode(mode: PrecisionMode | str) -> Iterator[PrecisionMode]:
     _MODE_CTX.reset(token)
 
 
+def _bound_signature(fun: Callable[..., Any]) -> inspect.Signature | None:
+  """Returns ``fun``'s signature with the leading bound ``self`` removed."""
+  try:
+    sig = inspect.signature(fun)
+  except (TypeError, ValueError):
+    return None
+  params = list(sig.parameters.values())
+  return sig.replace(parameters=params[1:]) if params else sig
+
+
 def _shift_bound_compiler_kwargs(
     compiler_kwargs: dict[str, Any],
 ) -> dict[str, Any]:
@@ -169,6 +180,40 @@ def _shift_bound_compiler_kwargs(
       else:
         kwargs.pop('static_argnames')
   return kwargs
+
+
+class _BoundModeDispatch:
+  """Bound method proxy keeping ``instance`` alive without leaking it in cache."""
+
+  __slots__ = ('_compiled', '_instance')
+
+  def __init__(self, instance: Any, compiled: _ModeIsolatedCompiled) -> None:
+    self._instance = instance
+    self._compiled = compiled
+
+  def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    return self._compiled(*args, **kwargs)
+
+  def lower(self, *args: Any, **kwargs: Any) -> Any:
+    return self._compiled.lower(*args, **kwargs)
+
+  def clear_cache(self) -> None:
+    self._compiled.clear_cache()
+
+  @property
+  def cached_modes(self) -> tuple[PrecisionMode, ...]:
+    return self._compiled.cached_modes
+
+  def __eq__(self, other: object) -> bool:
+    if isinstance(other, _BoundModeDispatch):
+      return (
+          self._instance is other._instance
+          and self._compiled is other._compiled
+      )
+    return NotImplemented
+
+  def __getattr__(self, name: str) -> Any:
+    return getattr(self._compiled, name)
 
 
 class _ModeIsolatedCompiled:
@@ -214,9 +259,12 @@ class _ModeIsolatedCompiled:
         return fun(inst, *args, **kwargs)
 
       functools.update_wrapper(_weak_bound_fn, fun)
+      bound_sig = _bound_signature(fun)
+      if bound_sig is not None:
+        _weak_bound_fn.__signature__ = bound_sig  # type: ignore[attr-defined]
       bound = _ModeIsolatedCompiled(_weak_bound_fn, self._compiler, bound_kwargs)
       self._bound_cache[instance] = bound
-    return bound
+    return _BoundModeDispatch(instance, bound)
 
   def _get_compiled(self, mode: PrecisionMode | None = None) -> Any:
     active_mode = get_precision_mode(mode)

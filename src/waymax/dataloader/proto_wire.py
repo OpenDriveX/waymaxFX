@@ -502,8 +502,9 @@ def _parse_example_py(
               lpos = vpos
               if lpos < vend:
                 ltag, lpos = _decode_varint(raw, lpos)
+                lfield = ltag >> 3
                 lwire = ltag & 7
-                if lwire == 2:  # packed float32 (zero-copy view when single chunk)
+                if lfield == 1 and lwire == 2:  # packed float32 (zero-copy view when single chunk)
                   plen, lpos = _decode_varint(raw, lpos)
                   first = np.frombuffer(
                       mv, dtype='<f4', count=plen // 4, offset=lpos
@@ -515,8 +516,9 @@ def _parse_example_py(
                     chunks = [first]
                     while lpos < vend:
                       ctag, lpos = _decode_varint(raw, lpos)
+                      cfield = ctag >> 3
                       cwire = ctag & 7
-                      if cwire == 2:
+                      if cfield == 1 and cwire == 2:
                         cplen, lpos = _decode_varint(raw, lpos)
                         chunks.append(
                             np.frombuffer(
@@ -524,7 +526,7 @@ def _parse_example_py(
                             )
                         )
                         lpos += cplen
-                      elif cwire == 5:
+                      elif cfield == 1 and cwire == 5:
                         chunks.append(
                             np.array(
                                 [struct.unpack_from('<f', mv, lpos)[0]],
@@ -535,13 +537,14 @@ def _parse_example_py(
                       else:
                         lpos = _skip_field(raw, lpos, cwire)
                     parsed_arr = np.concatenate(chunks)
-                elif lwire == 5:  # unpacked float32 (may mix with packed chunks)
+                else:  # unpacked float32 or leading unknown field (may mix packed/unpacked)
                   chunks_u = []
                   lpos = vpos
                   while lpos < vend:
                     ctag, lpos = _decode_varint(raw, lpos)
+                    cfield = ctag >> 3
                     cwire = ctag & 7
-                    if cwire == 5:
+                    if cfield == 1 and cwire == 5:
                       chunks_u.append(
                           np.array(
                               [struct.unpack_from('<f', mv, lpos)[0]],
@@ -549,7 +552,7 @@ def _parse_example_py(
                           )
                       )
                       lpos += 4
-                    elif cwire == 2:
+                    elif cfield == 1 and cwire == 2:
                       cplen, lpos = _decode_varint(raw, lpos)
                       chunks_u.append(
                           np.frombuffer(
@@ -570,8 +573,9 @@ def _parse_example_py(
               lpos = vpos
               if lpos < vend:
                 ltag, lpos = _decode_varint(raw, lpos)
+                lfield = ltag >> 3
                 lwire = ltag & 7
-                if lwire == 2:  # packed varint int64
+                if lfield == 1 and lwire == 2:  # packed varint int64
                   plen, lpos = _decode_varint(raw, lpos)
                   first_i = _decode_packed_int64(mv, lpos, lpos + plen)
                   lpos += plen
@@ -581,14 +585,15 @@ def _parse_example_py(
                     chunks_i = [first_i]
                     while lpos < vend:
                       ctag, lpos = _decode_varint(raw, lpos)
+                      cfield = ctag >> 3
                       cwire = ctag & 7
-                      if cwire == 2:
+                      if cfield == 1 and cwire == 2:
                         cplen, lpos = _decode_varint(raw, lpos)
                         chunks_i.append(
                             _decode_packed_int64(mv, lpos, lpos + cplen)
                         )
                         lpos += cplen
-                      elif cwire == 0:
+                      elif cfield == 1 and cwire == 0:
                         v, lpos = _decode_varint(raw, lpos)
                         chunks_i.append(
                             np.array(
@@ -599,13 +604,14 @@ def _parse_example_py(
                       else:
                         lpos = _skip_field(raw, lpos, cwire)
                     parsed_arr = np.concatenate(chunks_i)
-                elif lwire == 0:  # unpacked varint int64 (may mix with packed chunks)
+                else:  # unpacked varint int64 or leading unknown field
                   chunks_i2 = []
                   lpos = vpos
                   while lpos < vend:
                     ctag, lpos = _decode_varint(raw, lpos)
+                    cfield = ctag >> 3
                     cwire = ctag & 7
-                    if cwire == 0:
+                    if cfield == 1 and cwire == 0:
                       v, lpos = _decode_varint(raw, lpos)
                       chunks_i2.append(
                           np.array(
@@ -613,7 +619,7 @@ def _parse_example_py(
                               dtype=np.int64,
                           )
                       )
-                    elif cwire == 2:
+                    elif cfield == 1 and cwire == 2:
                       cplen, lpos = _decode_varint(raw, lpos)
                       chunks_i2.append(
                           _decode_packed_int64(mv, lpos, lpos + cplen)
@@ -633,6 +639,9 @@ def _parse_example_py(
               lpos = vpos
               while lpos < vend:
                 ltag, lpos = _decode_varint(raw, lpos)
+                if (ltag >> 3) != 1 or (ltag & 7) != 2:
+                  lpos = _skip_field(raw, lpos, ltag & 7)
+                  continue
                 blen, lpos = _decode_varint(raw, lpos)
                 vals_b.append(
                     raw[lpos : lpos + blen].tobytes()

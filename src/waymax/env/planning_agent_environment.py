@@ -18,7 +18,6 @@ from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from dm_env import specs
 
 from waymax import _cpu_kernels as _cpuk
@@ -71,11 +70,6 @@ def _check_fused_sdc_cuda_eligibility(
       or state.sim_trajectory.num_objects <= 0
       or state.sim_trajectory.num_timesteps < 1
       or state.timestep.shape not in ((), state.shape)
-  ):
-    return False, 0, (), 0.1, 10.4, 0.3
-  is_sdc = state.object_metadata.is_sdc
-  if not isinstance(is_sdc, jax.core.Tracer) and bool(
-      np.any(np.sum(np.asarray(is_sdc), axis=-1) > 1)
   ):
     return False, 0, (), 0.1, 10.4, 0.3
 
@@ -195,11 +189,6 @@ def _check_fused_sdc_cpu_eligibility(
       state.sim_trajectory.num_objects <= 0
       or state.sim_trajectory.num_timesteps < 1
       or state.timestep.shape not in ((), state.shape)
-  ):
-    return False, 0, (), 0.1, 10.4, 0.3
-  is_sdc = state.object_metadata.is_sdc
-  if not isinstance(is_sdc, jax.core.Tracer) and bool(
-      np.any(np.sum(np.asarray(is_sdc), axis=-1) > 1)
   ):
     return False, 0, (), 0.1, 10.4, 0.3
 
