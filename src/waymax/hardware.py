@@ -199,11 +199,16 @@ def _validate_positive_int(name: str, value: Any) -> int:
   return value
 
 
-def _floor_power_of_2(value: float, min_val: int = 1, max_val: int = 512) -> int:
-  if value < min_val:
-    return min_val
+def _clamp_batch_target(value: float, min_val: int, max_val: int) -> int | None:
+  if not math.isfinite(value) or value < min_val:
+    return None
   capped = min(int(value), max_val)
-  if capped < min_val:
+  return None if capped < min_val else capped
+
+
+def _floor_power_of_2(value: float, min_val: int = 1, max_val: int = 512) -> int:
+  capped = _clamp_batch_target(value, min_val, max_val)
+  if capped is None:
     return min_val
   return 1 << (capped.bit_length() - 1)
 
@@ -217,10 +222,8 @@ def _align_batch_size(
   ``>= 8`` a clean multiple of 8 (16/32/64 at larger sizes) for warp alignment
   and predictable XLA compilation shapes.
   """
-  if not math.isfinite(value) or value < min_val:
-    return min_val
-  capped = min(int(value), max_val)
-  if capped < min_val:
+  capped = _clamp_batch_target(value, min_val, max_val)
+  if capped is None:
     return min_val
   if capped >= 256:
     step = 64
