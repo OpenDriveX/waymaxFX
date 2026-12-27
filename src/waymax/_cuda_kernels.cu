@@ -204,6 +204,28 @@ __device__ __forceinline__ void corner_from_box(
 // 1. Offroad algo_exact (3-level early-exit: uint4 valid -> types -> xyz)
 // ============================================================================
 
+__device__ __forceinline__ void update_corner_argmin(
+    int32_t cnt,
+    const float* __restrict__ sx,
+    const float* __restrict__ sy,
+    const float* __restrict__ sz_or_dz2,
+    const int32_t* __restrict__ sidx,
+    bool has_z,
+    float qx,
+    float qy,
+    float qz,
+    float& bsq,
+    int32_t& bidx) {
+  for (int32_t k = 0; k < cnt; ++k) {
+    const float dx = sx[k] - qx;
+    const float dy = sy[k] - qy;
+    const float dz2 = has_z ? ([&] { const float dz = (sz_or_dz2[k] - qz) * 2.0f; return dz * dz; }()) : sz_or_dz2[k];
+    const float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + dz2);
+    const int32_t pidx = sidx[k];
+    if (argmin_better(sq, pidx, bsq, bidx)) { bsq = sq; bidx = pidx; }
+  }
+}
+
 __global__ void offroad_algo_q4_kernel(
     const float* __restrict__ qx,
     const float* __restrict__ qy,
@@ -838,25 +860,14 @@ __global__ void metrics_all7_sdc_algo_kernel(
       if (is_re) {
         const float x = px_row[idx], y = py_row[idx], dz = (pz_row[idx] - qz) * z_stretch;
         const float dz2 = dz * dz;
-        {
-          float dx = x - qx0, dy = y - qy0;
+        const float qxs[4] = {qx0, qx1, qx2, qx3}, qys[4] = {qy0, qy1, qy2, qy3};
+        float* bsqs[4] = {&bsq0, &bsq1, &bsq2, &bsq3};
+        int32_t* bidxs[4] = {&bidx0, &bidx1, &bidx2, &bidx3};
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          float dx = x - qxs[c], dy = y - qys[c];
           float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + dz2);
-          if (argmin_better(sq, idx, bsq0, bidx0)) { bsq0 = sq; bidx0 = idx; }
-        }
-        {
-          float dx = x - qx1, dy = y - qy1;
-          float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + dz2);
-          if (argmin_better(sq, idx, bsq1, bidx1)) { bsq1 = sq; bidx1 = idx; }
-        }
-        {
-          float dx = x - qx2, dy = y - qy2;
-          float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + dz2);
-          if (argmin_better(sq, idx, bsq2, bidx2)) { bsq2 = sq; bidx2 = idx; }
-        }
-        {
-          float dx = x - qx3, dy = y - qy3;
-          float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + dz2);
-          if (argmin_better(sq, idx, bsq3, bidx3)) { bsq3 = sq; bidx3 = idx; }
+          if (argmin_better(sq, idx, *bsqs[c], *bidxs[c])) { *bsqs[c] = sq; *bidxs[c] = idx; }
         }
       }
     }
@@ -2223,6 +2234,19 @@ __device__ __forceinline__ void bicycle_forward_algo(
                  __fmul_rn(__fmul_rn(half_acc, sinf(yaw)), dt2));
 }
 
+__device__ __forceinline__ void write_traj11_step(
+    float* __restrict__ sim_x, float* __restrict__ sim_y, float* __restrict__ sim_z,
+    float* __restrict__ sim_vx, float* __restrict__ sim_vy, float* __restrict__ sim_yaw,
+    uint8_t* __restrict__ sim_v, int32_t* __restrict__ sim_ts,
+    float* __restrict__ sim_l, float* __restrict__ sim_w, float* __restrict__ sim_h,
+    const int32_t* __restrict__ log_ts, int64_t c_idx, int64_t n_idx,
+    float nx, float ny, float nvx, float nvy, float nyaw, bool next_v) {
+  sim_x[n_idx] = nx; sim_y[n_idx] = ny; sim_z[n_idx] = sim_z[c_idx];
+  sim_vx[n_idx] = nvx; sim_vy[n_idx] = nvy; sim_yaw[n_idx] = nyaw;
+  sim_v[n_idx] = next_v ? 1 : 0; sim_ts[n_idx] = log_ts[n_idx];
+  sim_l[n_idx] = sim_l[c_idx]; sim_w[n_idx] = sim_w[c_idx]; sim_h[n_idx] = sim_h[c_idx];
+}
+
 __global__ void bicycle_step_sdc_inplace_kernel(
     float* __restrict__ sim_x, float* __restrict__ sim_y, float* __restrict__ sim_z,
     float* __restrict__ sim_vx, float* __restrict__ sim_vy, float* __restrict__ sim_yaw,
@@ -2273,17 +2297,8 @@ __global__ void bicycle_step_sdc_inplace_kernel(
   const bool exist_ctrl = ctrl & cur_v;
   const bool next_v = allow_injection ? (exist_ctrl ? cur_v : def_v)
                                       : (exist_ctrl ? cur_v : (cur_v & def_v));
-
-  const float cz = sim_z[c_idx];
-  const float cl = sim_l[c_idx];
-  const float cw = sim_w[c_idx];
-  const float ch = sim_h[c_idx];
-  const int32_t nts = log_ts[n_idx];
-
-  sim_x[n_idx] = nx; sim_y[n_idx] = ny; sim_z[n_idx] = cz;
-  sim_vx[n_idx] = nvx; sim_vy[n_idx] = nvy; sim_yaw[n_idx] = nyaw;
-  sim_v[n_idx] = next_v ? 1 : 0; sim_ts[n_idx] = nts;
-  sim_l[n_idx] = cl; sim_w[n_idx] = cw; sim_h[n_idx] = ch;
+  write_traj11_step(sim_x, sim_y, sim_z, sim_vx, sim_vy, sim_yaw, sim_v, sim_ts,
+                    sim_l, sim_w, sim_h, log_ts, c_idx, n_idx, nx, ny, nvx, nvy, nyaw, next_v);
 }
 
 ffi::Error BicycleStepSdcInplaceImpl(
@@ -2388,17 +2403,8 @@ __global__ void state_step_sdc_inplace_kernel(
   const bool exist_ctrl = ctrl & cur_v;
   const bool next_v = allow_injection ? (exist_ctrl ? cur_v : def_v)
                                       : (exist_ctrl ? cur_v : (cur_v & def_v));
-
-  const float cz = sim_z[c_idx];
-  const float cl = sim_l[c_idx];
-  const float cw = sim_w[c_idx];
-  const float ch = sim_h[c_idx];
-  const int32_t nts = log_ts[n_idx];
-
-  sim_x[n_idx] = nx; sim_y[n_idx] = ny; sim_z[n_idx] = cz;
-  sim_vx[n_idx] = nvx; sim_vy[n_idx] = nvy; sim_yaw[n_idx] = nyaw;
-  sim_v[n_idx] = next_v ? 1 : 0; sim_ts[n_idx] = nts;
-  sim_l[n_idx] = cl; sim_w[n_idx] = cw; sim_h[n_idx] = ch;
+  write_traj11_step(sim_x, sim_y, sim_z, sim_vx, sim_vy, sim_yaw, sim_v, sim_ts,
+                    sim_l, sim_w, sim_h, log_ts, c_idx, n_idx, nx, ny, nvx, nvy, nyaw, next_v);
 }
 
 ffi::Error StateStepSdcInplaceImpl(
@@ -2876,24 +2882,8 @@ __global__ void eval_expert_all7_kernel(
 
       const int32_t cnt = smem.re.cnt;
       if (cnt > 0) {
-        if (has0) {
-          for (int32_t k = 0; k < cnt; ++k) {
-            const float dx = smem.re.x[k] - qx0;
-            const float dy = smem.re.y[k] - qy0;
-            const float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + smem.re.dz2[k]);
-            const int32_t pidx = smem.re.idx[k];
-            if (argmin_better(sq, pidx, bsq0, bidx0)) { bsq0 = sq; bidx0 = pidx; }
-          }
-        }
-        if (has1) {
-          for (int32_t k = 0; k < cnt; ++k) {
-            const float dx = smem.re.x[k] - qx1;
-            const float dy = smem.re.y[k] - qy1;
-            const float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + smem.re.dz2[k]);
-            const int32_t pidx = smem.re.idx[k];
-            if (argmin_better(sq, pidx, bsq1, bidx1)) { bsq1 = sq; bidx1 = pidx; }
-          }
-        }
+        if (has0) update_corner_argmin(cnt, smem.re.x, smem.re.y, smem.re.dz2, smem.re.idx, false, qx0, qy0, 0.0f, bsq0, bidx0);
+        if (has1) update_corner_argmin(cnt, smem.re.x, smem.re.y, smem.re.dz2, smem.re.idx, false, qx1, qy1, 0.0f, bsq1, bidx1);
         __syncthreads();
         if (tid == 0) smem.re.cnt = 0;
       }
@@ -3262,26 +3252,8 @@ __global__ void eval_rollout_metrics_sdc_algo_kernel(
 
       const int32_t cnt = smem.re.cnt;
       if (cnt > 0) {
-        if (has0) {
-          for (int32_t k = 0; k < cnt; ++k) {
-            const float dx = smem.re.x[k] - qx0;
-            const float dy = smem.re.y[k] - qy0;
-            const float dz = (smem.re.z[k] - qz0) * 2.0f;
-            const float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + dz * dz);
-            const int32_t pidx = smem.re.idx[k];
-            if (argmin_better(sq, pidx, bsq0, bidx0)) { bsq0 = sq; bidx0 = pidx; }
-          }
-        }
-        if (has1) {
-          for (int32_t k = 0; k < cnt; ++k) {
-            const float dx = smem.re.x[k] - qx1;
-            const float dy = smem.re.y[k] - qy1;
-            const float dz = (smem.re.z[k] - qz1) * 2.0f;
-            const float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + dz * dz);
-            const int32_t pidx = smem.re.idx[k];
-            if (argmin_better(sq, pidx, bsq1, bidx1)) { bsq1 = sq; bidx1 = pidx; }
-          }
-        }
+        if (has0) update_corner_argmin(cnt, smem.re.x, smem.re.y, smem.re.z, smem.re.idx, true, qx0, qy0, qz0, bsq0, bidx0);
+        if (has1) update_corner_argmin(cnt, smem.re.x, smem.re.y, smem.re.z, smem.re.idx, true, qx1, qy1, qz1, bsq1, bidx1);
         __syncthreads();
         if (tid == 0) smem.re.cnt = 0;
       }
@@ -3991,11 +3963,8 @@ __global__ void bicycle_step_sdc_only_kernel(
   const bool cur_v = (sim_v[c_idx] != 0);
   const bool def_v = (log_v[n_idx] != 0);
   const bool next_v = allow_injection ? (cur_v ? true : def_v) : cur_v;
-
-  sim_x[n_idx] = nx; sim_y[n_idx] = ny; sim_z[n_idx] = sim_z[c_idx];
-  sim_vx[n_idx] = nvx; sim_vy[n_idx] = nvy; sim_yaw[n_idx] = nyaw;
-  sim_v[n_idx] = next_v ? 1 : 0; sim_ts[n_idx] = log_ts[n_idx];
-  sim_l[n_idx] = sim_l[c_idx]; sim_w[n_idx] = sim_w[c_idx]; sim_h[n_idx] = sim_h[c_idx];
+  write_traj11_step(sim_x, sim_y, sim_z, sim_vx, sim_vy, sim_yaw, sim_v, sim_ts,
+                    sim_l, sim_w, sim_h, log_ts, c_idx, n_idx, nx, ny, nvx, nvy, nyaw, next_v);
 }
 
 ffi::Error BicycleStepSdcOnlyImpl(
@@ -4057,18 +4026,10 @@ __global__ void state_step_sdc_only_kernel(
   const bool cur_v = (sim_v[c_idx] != 0);
   const bool def_v = (log_v[n_idx] != 0);
   const bool next_v = allow_injection ? (cur_v ? true : def_v) : cur_v;
-
-  sim_x[n_idx] = act_data[aoff + 0];
-  sim_y[n_idx] = act_data[aoff + 1];
-  sim_yaw[n_idx] = act_data[aoff + 2];
-  sim_vx[n_idx] = act_data[aoff + 3];
-  sim_vy[n_idx] = act_data[aoff + 4];
-  sim_z[n_idx] = sim_z[c_idx];
-  sim_v[n_idx] = next_v ? 1 : 0;
-  sim_ts[n_idx] = log_ts[n_idx];
-  sim_l[n_idx] = sim_l[c_idx];
-  sim_w[n_idx] = sim_w[c_idx];
-  sim_h[n_idx] = sim_h[c_idx];
+  write_traj11_step(sim_x, sim_y, sim_z, sim_vx, sim_vy, sim_yaw, sim_v, sim_ts,
+                    sim_l, sim_w, sim_h, log_ts, c_idx, n_idx,
+                    act_data[aoff + 0], act_data[aoff + 1], act_data[aoff + 3],
+                    act_data[aoff + 4], act_data[aoff + 2], next_v);
 }
 
 ffi::Error StateStepSdcOnlyImpl(
@@ -4152,6 +4113,11 @@ struct ScopedCudaDevice {
 // (Called directly on PyTorch's or JAX's active CUDA stream; zero PyTree churn!)
 // ============================================================================
 
+#define WM_DIRECT_GUARD()                                                          \
+  ScopedCudaDevice dev_guard(device_id);                                           \
+  if (dev_guard.err != cudaSuccess) return static_cast<int32_t>(dev_guard.err);    \
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr)
+
 extern "C" {
 
 int32_t WaymaxDirectBicycleStepSdc(
@@ -4169,19 +4135,13 @@ int32_t WaymaxDirectBicycleStepSdc(
     float dt, float max_accel, float max_steering,
     int32_t normalize_actions, int32_t allow_injection) {
   if (B <= 0 || N <= 0 || T <= 0) return 0;
-  ScopedCudaDevice dev_guard(device_id);
-  if (dev_guard.err != cudaSuccess) return static_cast<int32_t>(dev_guard.err);
-  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  WM_DIRECT_GUARD();
   const float dt2 = static_cast<float>(static_cast<double>(dt) * static_cast<double>(dt));
-  const int64_t total_bn = static_cast<int64_t>(B) * N;
-  const int32_t grid = static_cast<int32_t>((total_bn + 255) / 256);
+  const int32_t grid = static_cast<int32_t>((static_cast<int64_t>(B) * N + 255) / 256);
   bicycle_step_sdc_inplace_kernel<<<grid, 256, 0, stream>>>(
-      sim_x, sim_y, sim_z, sim_vx, sim_vy, sim_yaw, sim_v, sim_ts,
-      sim_l, sim_w, sim_h,
-      log_x, log_y, log_vx, log_vy, log_yaw, log_v, log_ts,
-      act_data, is_sdc, nullptr,
-      B, N, T, 1, t_cur, dt, dt2, max_accel, max_steering,
-      normalize_actions, allow_injection);
+      sim_x, sim_y, sim_z, sim_vx, sim_vy, sim_yaw, sim_v, sim_ts, sim_l, sim_w, sim_h,
+      log_x, log_y, log_vx, log_vy, log_yaw, log_v, log_ts, act_data, is_sdc, nullptr,
+      B, N, T, 1, t_cur, dt, dt2, max_accel, max_steering, normalize_actions, allow_injection);
   return static_cast<int32_t>(cudaGetLastError());
 }
 
@@ -4199,16 +4159,11 @@ int32_t WaymaxDirectStateStepSdc(
     int32_t B, int32_t N, int32_t T, int32_t t_cur,
     int32_t allow_injection) {
   if (B <= 0 || N <= 0 || T <= 0) return 0;
-  ScopedCudaDevice dev_guard(device_id);
-  if (dev_guard.err != cudaSuccess) return static_cast<int32_t>(dev_guard.err);
-  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-  const int64_t total_bn = static_cast<int64_t>(B) * N;
-  const int32_t grid = static_cast<int32_t>((total_bn + 255) / 256);
+  WM_DIRECT_GUARD();
+  const int32_t grid = static_cast<int32_t>((static_cast<int64_t>(B) * N + 255) / 256);
   state_step_sdc_inplace_kernel<<<grid, 256, 0, stream>>>(
-      sim_x, sim_y, sim_z, sim_vx, sim_vy, sim_yaw, sim_v, sim_ts,
-      sim_l, sim_w, sim_h,
-      log_x, log_y, log_vx, log_vy, log_yaw, log_v, log_ts,
-      act_data, is_sdc, nullptr,
+      sim_x, sim_y, sim_z, sim_vx, sim_vy, sim_yaw, sim_v, sim_ts, sim_l, sim_w, sim_h,
+      log_x, log_y, log_vx, log_vy, log_yaw, log_v, log_ts, act_data, is_sdc, nullptr,
       B, N, T, 1, t_cur, allow_injection);
   return static_cast<int32_t>(cudaGetLastError());
 }
@@ -4222,11 +4177,8 @@ int32_t WaymaxDirectSliceWindow(
     float* out_vals, uint8_t* out_valid,
     int32_t B, int32_t N, int32_t T, int32_t H, int32_t w_start) {
   if (B <= 0 || N <= 0 || T <= 0 || H <= 0) return 0;
-  ScopedCudaDevice dev_guard(device_id);
-  if (dev_guard.err != cudaSuccess) return static_cast<int32_t>(dev_guard.err);
-  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-  const int64_t total = static_cast<int64_t>(B) * N * H;
-  const int32_t grid = static_cast<int32_t>((total + 255) / 256);
+  WM_DIRECT_GUARD();
+  const int32_t grid = static_cast<int32_t>((static_cast<int64_t>(B) * N * H + 255) / 256);
   slice_sim_traj_window_kernel<<<grid, 256, 0, stream>>>(
       sim_x, sim_y, sim_yaw, sim_vx, sim_vy, sim_l, sim_v,
       out_vals, out_valid, B, N, T, H, w_start, nullptr);
@@ -4259,27 +4211,21 @@ int32_t WaymaxDirectEvalRolloutMetricsSdc(
     int32_t metric_mask, int32_t has_sdc_paths) {
   if (B <= 0 || N <= 0 || T <= 0 || S <= 0 || S > 128) return 0;
   if (has_sdc_paths && M_paths > 128) return 0;
-  ScopedCudaDevice dev_guard(device_id);
-  if (dev_guard.err != cudaSuccess) return static_cast<int32_t>(dev_guard.err);
-  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  WM_DIRECT_GUARD();
   const float kim_dt2 = static_cast<float>(static_cast<double>(kim_dt) * static_cast<double>(kim_dt));
   eval_rollout_metrics_sdc_algo_kernel<<<B, 256, 0, stream>>>(
       sim_x, sim_y, sim_z, sim_vx, sim_vy, sim_yaw, sim_l, sim_w, sim_v,
-      log_x, log_y, log_v, is_sdc,
-      rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+      log_x, log_y, log_v, is_sdc, rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
       sp_x, sp_y, sp_arc, sp_valid, sp_on_route,
-      out_offroad_v, out_offroad_m, out_overlap_v, out_overlap_m,
-      out_logdiv_v, out_logdiv_m, out_kim_v, out_kim_m,
-      out_ww_v, out_ww_m, out_prog_v, out_prog_m, out_offroute_v, out_offroute_m,
+      out_offroad_v, out_offroad_m, out_overlap_v, out_overlap_m, out_logdiv_v, out_logdiv_m,
+      out_kim_v, out_kim_m, out_ww_v, out_ww_m, out_prog_v, out_prog_m, out_offroute_v, out_offroute_m,
       B, N, T, P, M_paths, L_pts, start_step, S, init_steps,
       kim_dt, kim_dt2, kim_max_acc, kim_max_steer, metric_mask, has_sdc_paths);
   return static_cast<int32_t>(cudaGetLastError());
 }
 
 int32_t WaymaxDirectStreamSync(int32_t device_id, void* stream_ptr) {
-  ScopedCudaDevice dev_guard(device_id);
-  if (dev_guard.err != cudaSuccess) return static_cast<int32_t>(dev_guard.err);
-  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  WM_DIRECT_GUARD();
   return static_cast<int32_t>(cudaStreamSynchronize(stream));
 }
 
@@ -4296,15 +4242,12 @@ int32_t WaymaxDirectBicycleStepSdcOnly(
     float dt, float max_accel, float max_steering,
     int32_t normalize_actions, int32_t allow_injection) {
   if (B <= 0 || N <= 0 || T <= 0) return 0;
-  ScopedCudaDevice dev_guard(device_id);
-  if (dev_guard.err != cudaSuccess) return static_cast<int32_t>(dev_guard.err);
-  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  WM_DIRECT_GUARD();
   const float dt2 = static_cast<float>(static_cast<double>(dt) * static_cast<double>(dt));
   bicycle_step_sdc_only_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
       sim_x, sim_y, sim_z, sim_vx, sim_vy, sim_yaw, sim_v, sim_ts,
       sim_l, sim_w, sim_h, log_v, log_ts, act_data, sdc_idx,
-      B, N, T, t_cur, nullptr, dt, dt2, max_accel, max_steering,
-      normalize_actions, allow_injection);
+      B, N, T, t_cur, nullptr, dt, dt2, max_accel, max_steering, normalize_actions, allow_injection);
   return static_cast<int32_t>(cudaGetLastError());
 }
 
@@ -4320,9 +4263,7 @@ int32_t WaymaxDirectStateStepSdcOnly(
     int32_t B, int32_t N, int32_t T, int32_t t_cur,
     int32_t allow_injection) {
   if (B <= 0 || N <= 0 || T <= 0) return 0;
-  ScopedCudaDevice dev_guard(device_id);
-  if (dev_guard.err != cudaSuccess) return static_cast<int32_t>(dev_guard.err);
-  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  WM_DIRECT_GUARD();
   state_step_sdc_only_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
       sim_x, sim_y, sim_z, sim_vx, sim_vy, sim_yaw, sim_v, sim_ts,
       sim_l, sim_w, sim_h, log_v, log_ts, act_data, sdc_idx,
@@ -4336,11 +4277,8 @@ int32_t WaymaxDirectGatherSdcXy(
     const float* sim_x, const float* sim_y, const int32_t* sdc_idx,
     float* out_xy, int32_t B, int32_t N, int32_t T, int32_t t_cur) {
   if (B <= 0 || N <= 0 || T <= 0) return 0;
-  ScopedCudaDevice dev_guard(device_id);
-  if (dev_guard.err != cudaSuccess) return static_cast<int32_t>(dev_guard.err);
-  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-  gather_sdc_xy_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
-      sim_x, sim_y, sdc_idx, out_xy, B, N, T, t_cur);
+  WM_DIRECT_GUARD();
+  gather_sdc_xy_kernel<<<(B + 255) / 256, 256, 0, stream>>>(sim_x, sim_y, sdc_idx, out_xy, B, N, T, t_cur);
   return static_cast<int32_t>(cudaGetLastError());
 }
 
@@ -4356,18 +4294,16 @@ int32_t WaymaxDirectRgTopk(
     int32_t* out_types, int32_t* out_ids, uint8_t* out_valid,
     int32_t B, int32_t P, int32_t topk) {
   if (B <= 0 || P <= 0 || topk <= 0 || topk > 2048 || topk > P) return 0;
-  ScopedCudaDevice dev_guard(device_id);
-  if (dev_guard.err != cudaSuccess) return static_cast<int32_t>(dev_guard.err);
-  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  WM_DIRECT_GUARD();
   rg_topk_kernel<<<B, 256, 0, stream>>>(
       rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_dz, rg_types, rg_ids, rg_valid,
       ref_xy, nullptr, nullptr, nullptr, nullptr, 0, 0,
-      out_x, out_y, out_z, out_dx, out_dy, out_dz,
-      out_types, out_ids, out_valid, B, P, topk);
+      out_x, out_y, out_z, out_dx, out_dy, out_dz, out_types, out_ids, out_valid, B, P, topk);
   return static_cast<int32_t>(cudaGetLastError());
 }
 
 }  // extern "C"
+#undef WM_DIRECT_GUARD
 
 // ============================================================================
 // XLA FFI Symbol Exports

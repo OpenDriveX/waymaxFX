@@ -396,6 +396,54 @@ def compile_feature_lookup(
   return _CompiledFeatureLookup(raw_lookup, _build_c_single_schema(features))
 
 
+def _read_numeric_list(
+    raw: bytes | memoryview, mv: memoryview, vpos: int, vend: int, *, is_float: bool
+) -> np.ndarray:
+  empty_dt = np.float32 if is_float else np.int64
+  if vpos >= vend:
+    return np.empty(0, dtype=empty_dt)
+  s_wire = 5 if is_float else 0
+
+  def _decode_chunk(cs: int, ce: int) -> np.ndarray:
+    return (
+        np.frombuffer(mv, dtype='<f4', count=(ce - cs) // 4, offset=cs)
+        if is_float
+        else _decode_packed_int64(mv, cs, ce)
+    )
+
+  def _decode_scalar(p: int) -> tuple[np.ndarray, int]:
+    if is_float:
+      return np.array([struct.unpack_from('<f', mv, p)[0]], dtype=np.float32), p + 4
+    v, np_pos = _decode_varint(raw, p)
+    return np.array([v - (1 << 64) if v >= (1 << 63) else v], dtype=np.int64), np_pos
+
+  lpos = vpos
+  ltag, lpos = _decode_varint(raw, lpos)
+  if (ltag >> 3) == 1 and (ltag & 7) == 2:
+    plen, lpos = _decode_varint(raw, lpos)
+    first = _decode_chunk(lpos, lpos + plen)
+    lpos += plen
+    if lpos == vend:
+      return first
+    chunks = [first]
+  else:
+    chunks = []
+    lpos = vpos
+  while lpos < vend:
+    ctag, lpos = _decode_varint(raw, lpos)
+    cfn, cwt = ctag >> 3, ctag & 7
+    if cfn == 1 and cwt == 2:
+      cplen, lpos = _decode_varint(raw, lpos)
+      chunks.append(_decode_chunk(lpos, lpos + cplen))
+      lpos += cplen
+    elif cfn == 1 and cwt == s_wire:
+      arr_s, lpos = _decode_scalar(lpos)
+      chunks.append(arr_s)
+    else:
+      lpos = _skip_field(raw, lpos, cwt)
+  return np.concatenate(chunks) if chunks else np.empty(0, dtype=empty_dt)
+
+
 def _parse_example_c(
     serialized: bytes | bytearray | memoryview,
     c_schema: _CSingleSchema,
@@ -498,142 +546,8 @@ def _parse_example_py(
               continue
             vlen, vpos = _decode_varint(raw, vpos)
             vend = vpos + vlen
-            if vfield == 2:  # FloatList
-              lpos = vpos
-              if lpos < vend:
-                ltag, lpos = _decode_varint(raw, lpos)
-                lfield = ltag >> 3
-                lwire = ltag & 7
-                if lfield == 1 and lwire == 2:  # packed float32 (zero-copy view when single chunk)
-                  plen, lpos = _decode_varint(raw, lpos)
-                  first = np.frombuffer(
-                      mv, dtype='<f4', count=plen // 4, offset=lpos
-                  )
-                  lpos += plen
-                  if lpos == vend:
-                    parsed_arr = first
-                  else:
-                    chunks = [first]
-                    while lpos < vend:
-                      ctag, lpos = _decode_varint(raw, lpos)
-                      cfield = ctag >> 3
-                      cwire = ctag & 7
-                      if cfield == 1 and cwire == 2:
-                        cplen, lpos = _decode_varint(raw, lpos)
-                        chunks.append(
-                            np.frombuffer(
-                                mv, dtype='<f4', count=cplen // 4, offset=lpos
-                            )
-                        )
-                        lpos += cplen
-                      elif cfield == 1 and cwire == 5:
-                        chunks.append(
-                            np.array(
-                                [struct.unpack_from('<f', mv, lpos)[0]],
-                                dtype=np.float32,
-                            )
-                        )
-                        lpos += 4
-                      else:
-                        lpos = _skip_field(raw, lpos, cwire)
-                    parsed_arr = np.concatenate(chunks)
-                else:  # unpacked float32 or leading unknown field (may mix packed/unpacked)
-                  chunks_u = []
-                  lpos = vpos
-                  while lpos < vend:
-                    ctag, lpos = _decode_varint(raw, lpos)
-                    cfield = ctag >> 3
-                    cwire = ctag & 7
-                    if cfield == 1 and cwire == 5:
-                      chunks_u.append(
-                          np.array(
-                              [struct.unpack_from('<f', mv, lpos)[0]],
-                              dtype=np.float32,
-                          )
-                      )
-                      lpos += 4
-                    elif cfield == 1 and cwire == 2:
-                      cplen, lpos = _decode_varint(raw, lpos)
-                      chunks_u.append(
-                          np.frombuffer(
-                              mv, dtype='<f4', count=cplen // 4, offset=lpos
-                          )
-                      )
-                      lpos += cplen
-                    else:
-                      lpos = _skip_field(raw, lpos, cwire)
-                  parsed_arr = (
-                      np.concatenate(chunks_u)
-                      if chunks_u
-                      else np.empty(0, dtype=np.float32)
-                  )
-              else:
-                parsed_arr = np.empty(0, dtype=np.float32)
-            elif vfield == 3:  # Int64List
-              lpos = vpos
-              if lpos < vend:
-                ltag, lpos = _decode_varint(raw, lpos)
-                lfield = ltag >> 3
-                lwire = ltag & 7
-                if lfield == 1 and lwire == 2:  # packed varint int64
-                  plen, lpos = _decode_varint(raw, lpos)
-                  first_i = _decode_packed_int64(mv, lpos, lpos + plen)
-                  lpos += plen
-                  if lpos == vend:
-                    parsed_arr = first_i
-                  else:
-                    chunks_i = [first_i]
-                    while lpos < vend:
-                      ctag, lpos = _decode_varint(raw, lpos)
-                      cfield = ctag >> 3
-                      cwire = ctag & 7
-                      if cfield == 1 and cwire == 2:
-                        cplen, lpos = _decode_varint(raw, lpos)
-                        chunks_i.append(
-                            _decode_packed_int64(mv, lpos, lpos + cplen)
-                        )
-                        lpos += cplen
-                      elif cfield == 1 and cwire == 0:
-                        v, lpos = _decode_varint(raw, lpos)
-                        chunks_i.append(
-                            np.array(
-                                [v - (1 << 64) if v >= (1 << 63) else v],
-                                dtype=np.int64,
-                            )
-                        )
-                      else:
-                        lpos = _skip_field(raw, lpos, cwire)
-                    parsed_arr = np.concatenate(chunks_i)
-                else:  # unpacked varint int64 or leading unknown field
-                  chunks_i2 = []
-                  lpos = vpos
-                  while lpos < vend:
-                    ctag, lpos = _decode_varint(raw, lpos)
-                    cfield = ctag >> 3
-                    cwire = ctag & 7
-                    if cfield == 1 and cwire == 0:
-                      v, lpos = _decode_varint(raw, lpos)
-                      chunks_i2.append(
-                          np.array(
-                              [v - (1 << 64) if v >= (1 << 63) else v],
-                              dtype=np.int64,
-                          )
-                      )
-                    elif cfield == 1 and cwire == 2:
-                      cplen, lpos = _decode_varint(raw, lpos)
-                      chunks_i2.append(
-                          _decode_packed_int64(mv, lpos, lpos + cplen)
-                      )
-                      lpos += cplen
-                    else:
-                      lpos = _skip_field(raw, lpos, cwire)
-                  parsed_arr = (
-                      np.concatenate(chunks_i2)
-                      if chunks_i2
-                      else np.empty(0, dtype=np.int64)
-                  )
-              else:
-                parsed_arr = np.empty(0, dtype=np.int64)
+            if vfield in (2, 3):  # FloatList (2) or Int64List (3)
+              parsed_arr = _read_numeric_list(raw, mv, vpos, vend, is_float=(vfield == 2))
             elif vfield == 1:  # BytesList
               vals_b = []
               lpos = vpos
