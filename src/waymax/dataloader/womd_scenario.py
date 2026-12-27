@@ -253,6 +253,15 @@ def _decode_map_point_py(buf: bytes | memoryview, pos: int, end: int) -> tuple[f
   return float(np.float32(x)), float(np.float32(y)), float(np.float32(z))
 
 
+def _ts_sec_to_i32_us(sec: float) -> np.int32:
+  """Converts seconds float64 to signed 32-bit microseconds matching C."""
+  us = sec * 1e6
+  if not math.isfinite(us) or us < -9.0e18 or us > 9.0e18:
+    return np.int32(0)
+  v = math.floor(us + 0.5) if us >= 0.0 else math.ceil(us - 0.5)
+  return np.int32(np.uint32(v & 0xFFFFFFFF))
+
+
 def _decode_scenario_py(
     buf: bytes | memoryview,
     max_obj: int,
@@ -492,7 +501,7 @@ def _decode_scenario_py(
       pos = sub_end
     elif fn == 1 and wt == 1 and pos + 8 <= end:
       if n_ts < _MAX_T:
-        ts_us[n_ts] = np.int32(round(struct.unpack_from('<d', buf, pos)[0] * 1e6))
+        ts_us[n_ts] = _ts_sec_to_i32_us(struct.unpack_from('<d', buf, pos)[0])
         n_ts += 1
       pos += 8
     elif fn == 1 and wt == 2:
@@ -500,7 +509,7 @@ def _decode_scenario_py(
       sub_end = min(pos + ln, end)
       while pos + 8 <= sub_end:
         if n_ts < _MAX_T:
-          ts_us[n_ts] = np.int32(round(struct.unpack_from('<d', buf, pos)[0] * 1e6))
+          ts_us[n_ts] = _ts_sec_to_i32_us(struct.unpack_from('<d', buf, pos)[0])
           n_ts += 1
         pos += 8
       pos = sub_end
@@ -557,7 +566,9 @@ def _decode_scenario_py(
           sdc_y0 = tracks[sdc_idx]['y'][t]
           break
 
-  if n_tracks <= max_obj:
+  if max_obj <= 0:
+    chosen = []
+  elif n_tracks <= max_obj:
     chosen = list(range(n_tracks))
   else:
     ord_list: list[tuple[float, int]] = []
@@ -583,7 +594,9 @@ def _decode_scenario_py(
   for f in feats:
     dx = f['px'] - sdc_x0
     dy = f['py'] - sdc_y0
-    f['min_dist2'] = float(np.min(dx * dx + dy * dy))
+    d2 = dx * dx + dy * dy
+    not_nan = ~np.isnan(d2)
+    f['min_dist2'] = float(np.min(d2[not_nan])) if np.any(not_nan) else float('inf')
   feats.sort(key=lambda f: (f['prio'], f['min_dist2'], f['order']))
 
   o_x = np.full((max_obj, _MAX_T), -1.0, dtype=np.float32)
@@ -713,7 +726,13 @@ def _decode_scenario_py(
           dy = np.float32(cy - py_prev)
           dz = np.float32(cz - pz_prev)
           seg = np.float32(math.sqrt(float(np.float32(dx * dx + dy * dy))))
-          n_sub = max(1, min(8, math.ceil(float(np.float32(seg / np.float32(0.5))))))
+          seg_f = float(seg)
+          if math.isnan(seg_f):
+            n_sub = 1
+          elif seg_f > 3.5:
+            n_sub = 8
+          else:
+            n_sub = max(1, min(8, math.ceil(float(np.float32(seg / np.float32(0.5))))))
           step_arc = np.float32(seg / np.float32(n_sub))
           for s_i in range(1, n_sub + 1):
             if p_cur >= pts_per_path:
@@ -1830,7 +1849,11 @@ def iter_scenario_batches(
 
   n_repeats = None if repeat is None else max(0, int(repeat))
   ep = 0
+  total_emitted = 0
   while n_repeats is None or ep < n_repeats:
+    rem_max = None if max_scenarios is None else max(0, max_scenarios - total_emitted)
+    if rem_max == 0:
+      break
     ep += 1
     if HAS_C_SCENARIO_DECODER and is_cuda and active_dev is not None:
       gen = _iter_compact_gpu_batches(
@@ -1846,7 +1869,7 @@ def iter_scenario_batches(
           pad_last_batch=pad_last_batch,
           drop_remainder=drop_remainder,
           return_scenario_ids=return_scenario_ids,
-          max_scenarios=max_scenarios,
+          max_scenarios=rem_max,
           num_workers=eff_workers,
           prefetch_size=eff_prefetch,
           device=active_dev,
@@ -1865,7 +1888,7 @@ def iter_scenario_batches(
           pad_last_batch=pad_last_batch,
           drop_remainder=drop_remainder,
           return_scenario_ids=return_scenario_ids,
-          max_scenarios=max_scenarios,
+          max_scenarios=rem_max,
           num_workers=eff_workers,
           device=active_dev if not distributed else None,
       )
@@ -1883,12 +1906,13 @@ def iter_scenario_batches(
           pad_last_batch=pad_last_batch,
           drop_remainder=drop_remainder,
           return_scenario_ids=return_scenario_ids,
-          max_scenarios=max_scenarios,
+          max_scenarios=rem_max,
           device=active_dev if not distributed else None,
       )
     yielded_any = False
     for item in gen:
       yielded_any = True
+      total_emitted += item[1]
       yield item
     if not yielded_any:
       break

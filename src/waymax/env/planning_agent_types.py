@@ -14,6 +14,7 @@ from dm_env import specs
 from waymax import _cuda_kernels as _ck
 from waymax import datatypes
 from waymax import dynamics as _dynamics
+from waymax import mode as _mode
 from waymax.agents import actor_core
 from waymax.datatypes import dataclass as _wm_dc
 from waymax.utils import geometry
@@ -87,7 +88,7 @@ class PlanningAgentDynamics(_dynamics.DynamicsModel):
         action.data[..., jnp.newaxis, :], trajectory.num_objects, axis=-2
     )
     tiled_valid = jnp.repeat(
-        action.valid[..., jnp.newaxis], trajectory.num_objects, axis=-1
+        action.valid[..., jnp.newaxis, :], trajectory.num_objects, axis=-2
     )
     tiled_action = datatypes.Action(data=tiled_action_data, valid=tiled_valid)
     tiled_action.validate()
@@ -97,6 +98,7 @@ class PlanningAgentDynamics(_dynamics.DynamicsModel):
         log_trajectory,
         is_controlled,
         timestep,
+        allow_object_injection=allow_new_objects,
     )
 
   def inverse(
@@ -164,7 +166,8 @@ def _initialized_overlap(log_trajectory: datatypes.Trajectory) -> jax.Array:
   x = log_trajectory.x[..., 0]
   y = log_trajectory.y[..., 0]
   if (
-      log_trajectory.num_objects <= 256
+      not _mode.is_math_exact()
+      and log_trajectory.num_objects <= 256
       and all(
           a.dtype == jnp.float32
           for a in (
@@ -191,25 +194,40 @@ def _initialized_overlap(log_trajectory: datatypes.Trajectory) -> jax.Array:
         log_trajectory.yaw[..., 0],
         jnp.ones(x.shape, dtype=jnp.bool_),
     )
-  hl = 0.5 * jnp.abs(log_trajectory.length[..., 0])
-  hw = 0.5 * jnp.abs(log_trajectory.width[..., 0])
-  yaw = log_trajectory.yaw[..., 0]
-  c = jnp.cos(yaw)
-  s = jnp.sin(yaw)
-  overlaps = geometry._sat_overlap_from_precomputed(
-      x[..., :, jnp.newaxis],
-      y[..., :, jnp.newaxis],
-      hl[..., :, jnp.newaxis],
-      hw[..., :, jnp.newaxis],
-      c[..., :, jnp.newaxis],
-      s[..., :, jnp.newaxis],
-      x[..., jnp.newaxis, :],
-      y[..., jnp.newaxis, :],
-      hl[..., jnp.newaxis, :],
-      hw[..., jnp.newaxis, :],
-      c[..., jnp.newaxis, :],
-      s[..., jnp.newaxis, :],
-  )
+  if not _mode.is_math_exact():
+    bboxes = jnp.stack(
+        (
+            x,
+            y,
+            log_trajectory.length[..., 0],
+            log_trajectory.width[..., 0],
+            log_trajectory.yaw[..., 0],
+        ),
+        axis=-1,
+    )
+    overlaps = geometry._upstream_4corner_overlap(
+        bboxes[..., :, jnp.newaxis, :], bboxes[..., jnp.newaxis, :, :]
+    )
+  else:
+    hl = 0.5 * jnp.abs(log_trajectory.length[..., 0])
+    hw = 0.5 * jnp.abs(log_trajectory.width[..., 0])
+    yaw = log_trajectory.yaw[..., 0]
+    c = jnp.cos(yaw)
+    s = jnp.sin(yaw)
+    overlaps = geometry._sat_overlap_from_precomputed(
+        x[..., :, jnp.newaxis],
+        y[..., :, jnp.newaxis],
+        hl[..., :, jnp.newaxis],
+        hw[..., :, jnp.newaxis],
+        c[..., :, jnp.newaxis],
+        s[..., :, jnp.newaxis],
+        x[..., jnp.newaxis, :],
+        y[..., jnp.newaxis, :],
+        hl[..., jnp.newaxis, :],
+        hw[..., jnp.newaxis, :],
+        c[..., jnp.newaxis, :],
+        s[..., jnp.newaxis, :],
+    )
   self_mask = jnp.eye(log_trajectory.num_objects, dtype=jnp.bool_)
   pairwise_overlaps = jnp.where(self_mask, False, overlaps)
   # Shape: (..., num_objects).

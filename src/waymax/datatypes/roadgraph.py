@@ -221,11 +221,21 @@ def _topk_smallest_indices(
       desc_key = jnp.where(jnp.isnan(valid_distances), sign_bit, -ord_asc)
       _, top_idx = jax.lax.top_k(desc_key, topk)
       return top_idx
-    # Fallback for other dtypes (e.g. float16/bfloat16).
+    if valid_distances.dtype in (jnp.float16, jnp.bfloat16):
+      bits = jax.lax.bitcast_convert_type(valid_distances, jnp.int16)
+      sign_bit = jnp.asarray(np.int16(-32768))
+      bits = jnp.where(bits == sign_bit, jnp.int16(0), bits)
+      ord_asc = jnp.where(
+          bits < 0, jnp.bitwise_xor(bits, jnp.int16(0x7FFF)), bits
+      )
+      desc_key = jnp.where(jnp.isnan(valid_distances), sign_bit, -ord_asc)
+      _, top_idx = jax.lax.top_k(desc_key, topk)
+      return top_idx
+    # Fallback for other dtypes.
     canon_dist = jnp.where(
         jnp.isnan(valid_distances),
         jnp.asarray(jnp.nan, dtype=valid_distances.dtype),
-        valid_distances,
+        valid_distances + jnp.asarray(0.0, dtype=valid_distances.dtype),
     )
     _, top_idx = jax.lax.top_k(-canon_dist, topk)
     return top_idx

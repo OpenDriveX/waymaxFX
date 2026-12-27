@@ -825,16 +825,14 @@ def _argmin_math_1d(
   p0y_a = p0y[:-1]
   p0z_a = p0z_raw[:-1] * z_stretch
   em_a = edge_mask[:-1]
-  sx = p0x[1:] - p0x_a
-  sy = p0y[1:] - p0y_a
-  sz = p0z_raw[1:] * z_stretch - p0z_a
+  pair_valid = em_a & edge_mask[1:] & (ids[:-1] == ids[1:])
+  sx = jnp.where(pair_valid, p0x[1:] - p0x_a, 0.0)
+  sy = jnp.where(pair_valid, p0y[1:] - p0y_a, 0.0)
   seg_xy_len_sq = sx * sx + sy * sy
-  seg_valid = (
-      em_a
-      & edge_mask[1:]
-      & (ids[:-1] == ids[1:])
-      & (seg_xy_len_sq > geometry.EPS)
-  )
+  seg_valid = pair_valid & (seg_xy_len_sq > geometry.EPS)
+  sx = jnp.where(seg_valid, sx, 0.0)
+  sy = jnp.where(seg_valid, sy, 0.0)
+  sz = jnp.where(seg_valid, p0z_raw[1:] * z_stretch - p0z_a, 0.0)
   prev_seg_valid = jnp.concatenate([jnp.array([False]), seg_valid[:-1]])
   cand_valid = seg_valid | (em_a & (~prev_seg_valid))
   seg_s_len_sq = seg_xy_len_sq + sz * sz
@@ -994,11 +992,14 @@ def _signed_dist_block_math_exact(
   id_n = ids[next_end]
 
   nl_b = best_idx < (num_pts - 1)
-  sx_b = jnp.where(nl_b, px_1 - px_b, 0.0)
-  sy_b = jnp.where(nl_b, py_1 - py_b, 0.0)
+  pair_b = nl_b & em_b & em_1 & (id_b == id_1)
+  sx_b = jnp.where(pair_b, px_1 - px_b, 0.0)
+  sy_b = jnp.where(pair_b, py_1 - py_b, 0.0)
   xy_sq_b = sx_b * sx_b + sy_b * sy_b
-  is_seg_winner = nl_b & em_b & em_1 & (id_b == id_1) & (xy_sq_b > geometry.EPS)
-  sz_b = jnp.where(nl_b, pz_1 - pz_b, 0.0)
+  is_seg_winner = pair_b & (xy_sq_b > geometry.EPS)
+  sx_b = jnp.where(is_seg_winner, sx_b, 0.0)
+  sy_b = jnp.where(is_seg_winner, sy_b, 0.0)
+  sz_b = jnp.where(is_seg_winner, pz_1 - pz_b, 0.0)
   s_sq_b = xy_sq_b + sz_b * sz_b
   inv_b = jnp.where(
       is_seg_winner, 1.0 / jnp.where(is_seg_winner, s_sq_b, 1.0), 0.0
@@ -1021,29 +1022,27 @@ def _signed_dist_block_math_exact(
   # Previous contiguous segment [prev_cont, best_idx] validity (also serves as
   # prev_b_sv for isolated-vertex validity since prev_cont + 1 == best_idx).
   has_prev_idx = best_idx > 0
-  sx_p = jnp.where(has_prev_idx, px_b - px_p, 0.0)
-  sy_p = jnp.where(has_prev_idx, py_b - py_p, 0.0)
-  xy_sq_p = sx_p * sx_p + sy_p * sy_p
   prev_same_id = has_prev_idx & em_p & (id_p == id_b)
+  sx_p = jnp.where(prev_same_id & em_b, px_b - px_p, 0.0)
+  sy_p = jnp.where(prev_same_id & em_b, py_b - py_p, 0.0)
+  xy_sq_p = sx_p * sx_p + sy_p * sy_p
   has_prev_cont = prev_same_id & em_b & (xy_sq_p > geometry.EPS)
 
   # O(Q) check of final vertex P-1 if it is an isolated valid road edge.
   best_is_valid = is_seg_winner | (em_b & (~has_prev_cont))
   best_sq = jnp.where(best_is_valid, vx * vx + vy * vy + vz * vz, jnp.inf)
-  lsx = p0x[-1] - p0x[-2]
-  lsy = p0y[-1] - p0y[-2]
-  last_sv = (
-      edge_mask[-2]
-      & edge_mask[-1]
-      & (ids[-2] == ids[-1])
-      & (lsx * lsx + lsy * lsy > geometry.EPS)
-  )
+  last_pair = edge_mask[-2] & edge_mask[-1] & (ids[-2] == ids[-1])
+  lsx = jnp.where(last_pair, p0x[-1] - p0x[-2], 0.0)
+  lsy = jnp.where(last_pair, p0y[-1] - p0y[-2], 0.0)
+  last_sv = last_pair & (lsx * lsx + lsy * lsy > geometry.EPS)
   last_iso = edge_mask[-1] & (~last_sv)
   vlx = qx - p0x[-1]
   vly = qy - p0y[-1]
   vlz = qz - p0z_raw[-1] * z_stretch
   last_sq = jnp.where(last_iso, vlx * vlx + vly * vly + vlz * vlz, jnp.inf)
-  take_last = last_iso & (last_sq < best_sq)
+  take_last = (
+      last_iso & (~jnp.isnan(best_sq)) & (jnp.isnan(last_sq) | (last_sq < best_sq))
+  )
   best_idx_final = jnp.where(take_last, jnp.int32(num_pts - 1), best_idx)
   is_seg_winner = jnp.where(take_last, False, is_seg_winner)
   vx = jnp.where(take_last, vlx, vx)
@@ -1184,16 +1183,14 @@ def _argmin_math_batched(
   p0y_a = p0y[:, :-1]
   p0z_a = p0z_raw[:, :-1] * z_stretch
   em_a = edge_mask[:, :-1]
-  sx = p0x[:, 1:] - p0x_a
-  sy = p0y[:, 1:] - p0y_a
-  sz = p0z_raw[:, 1:] * z_stretch - p0z_a
+  pair_valid = em_a & edge_mask[:, 1:] & (ids[:, :-1] == ids[:, 1:])
+  sx = jnp.where(pair_valid, p0x[:, 1:] - p0x_a, 0.0)
+  sy = jnp.where(pair_valid, p0y[:, 1:] - p0y_a, 0.0)
   seg_xy_len_sq = sx * sx + sy * sy
-  seg_valid = (
-      em_a
-      & edge_mask[:, 1:]
-      & (ids[:, :-1] == ids[:, 1:])
-      & (seg_xy_len_sq > geometry.EPS)
-  )
+  seg_valid = pair_valid & (seg_xy_len_sq > geometry.EPS)
+  sx = jnp.where(seg_valid, sx, 0.0)
+  sy = jnp.where(seg_valid, sy, 0.0)
+  sz = jnp.where(seg_valid, p0z_raw[:, 1:] * z_stretch - p0z_a, 0.0)
   prev_seg_valid = jnp.concatenate(
       [jnp.zeros((batch_size, 1), dtype=jnp.bool_), seg_valid[:, :-1]], axis=-1
   )
@@ -1378,11 +1375,14 @@ def _signed_dist_batched_math_exact(
   id_n = ids[b_idx, next_end]
 
   nl_b = best_idx < (num_pts - 1)
-  sx_b = jnp.where(nl_b, px_1 - px_b, 0.0)
-  sy_b = jnp.where(nl_b, py_1 - py_b, 0.0)
+  pair_b = nl_b & em_b & em_1 & (id_b == id_1)
+  sx_b = jnp.where(pair_b, px_1 - px_b, 0.0)
+  sy_b = jnp.where(pair_b, py_1 - py_b, 0.0)
   xy_sq_b = sx_b * sx_b + sy_b * sy_b
-  is_seg_winner = nl_b & em_b & em_1 & (id_b == id_1) & (xy_sq_b > geometry.EPS)
-  sz_b = jnp.where(nl_b, pz_1 - pz_b, 0.0)
+  is_seg_winner = pair_b & (xy_sq_b > geometry.EPS)
+  sx_b = jnp.where(is_seg_winner, sx_b, 0.0)
+  sy_b = jnp.where(is_seg_winner, sy_b, 0.0)
+  sz_b = jnp.where(is_seg_winner, pz_1 - pz_b, 0.0)
   s_sq_b = xy_sq_b + sz_b * sz_b
   inv_b = jnp.where(
       is_seg_winner, 1.0 / jnp.where(is_seg_winner, s_sq_b, 1.0), 0.0
@@ -1403,29 +1403,27 @@ def _signed_dist_batched_math_exact(
   # Previous contiguous segment [prev_cont, best_idx] validity (also serves as
   # prev_b_sv for isolated-vertex validity since prev_cont + 1 == best_idx).
   has_prev_idx = best_idx > 0
-  sx_p = jnp.where(has_prev_idx, px_b - px_p, 0.0)
-  sy_p = jnp.where(has_prev_idx, py_b - py_p, 0.0)
-  xy_sq_p = sx_p * sx_p + sy_p * sy_p
   prev_same_id = has_prev_idx & em_p & (id_p == id_b)
+  sx_p = jnp.where(prev_same_id & em_b, px_b - px_p, 0.0)
+  sy_p = jnp.where(prev_same_id & em_b, py_b - py_p, 0.0)
+  xy_sq_p = sx_p * sx_p + sy_p * sy_p
   has_prev_cont = prev_same_id & em_b & (xy_sq_p > geometry.EPS)
 
   # O(B*Q) check of final vertex P-1 if it is an isolated valid road edge.
   best_is_valid = is_seg_winner | (em_b & (~has_prev_cont))
   best_sq = jnp.where(best_is_valid, vx * vx + vy * vy + vz * vz, jnp.inf)
-  lsx = p0x[:, -1] - p0x[:, -2]
-  lsy = p0y[:, -1] - p0y[:, -2]
-  last_sv = (
-      edge_mask[:, -2]
-      & edge_mask[:, -1]
-      & (ids[:, -2] == ids[:, -1])
-      & (lsx * lsx + lsy * lsy > geometry.EPS)
-  )
+  last_pair = edge_mask[:, -2] & edge_mask[:, -1] & (ids[:, -2] == ids[:, -1])
+  lsx = jnp.where(last_pair, p0x[:, -1] - p0x[:, -2], 0.0)
+  lsy = jnp.where(last_pair, p0y[:, -1] - p0y[:, -2], 0.0)
+  last_sv = last_pair & (lsx * lsx + lsy * lsy > geometry.EPS)
   last_iso = (edge_mask[:, -1] & (~last_sv))[:, jnp.newaxis]
   vlx = qx - p0x[:, -1:]
   vly = qy - p0y[:, -1:]
   vlz = qz - p0z_raw[:, -1:] * z_stretch
   last_sq = jnp.where(last_iso, vlx * vlx + vly * vly + vlz * vlz, jnp.inf)
-  take_last = last_iso & (last_sq < best_sq)
+  take_last = (
+      last_iso & (~jnp.isnan(best_sq)) & (jnp.isnan(last_sq) | (last_sq < best_sq))
+  )
   best_idx_final = jnp.where(take_last, jnp.int32(num_pts - 1), best_idx)
   is_seg_winner = jnp.where(take_last, False, is_seg_winner)
   vx = jnp.where(take_last, vlx, vx)

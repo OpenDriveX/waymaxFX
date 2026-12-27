@@ -64,16 +64,16 @@ def _compute_sdc_paths_min_sq_and_idx(
   dx = sdc_paths.x - jnp.expand_dims(sdc_x, axis=(-1, -2))
   dy = sdc_paths.y - jnp.expand_dims(sdc_y, axis=(-1, -2))
   sq = jnp.where(sdc_paths.valid, dx * dx + dy * dy, jnp.inf)
-  if jax.default_backend() == 'cpu' or _ck._has_ad_tracer(
-      (sdc_x, sdc_y, sdc_paths.x, sdc_paths.y)
-  ):
-    return jnp.min(sq, axis=-1), None
   num_pts = sq.shape[-1]
   if num_pts == 0:
     return (
         jnp.full(sq.shape[:-1], jnp.inf, dtype=sq.dtype),
         jnp.zeros(sq.shape[:-1], dtype=jnp.int32),
     )
+  if jax.default_backend() == 'cpu' or _ck._has_ad_tracer(
+      (sdc_x, sdc_y, sdc_paths.x, sdc_paths.y)
+  ):
+    return jnp.min(sq, axis=-1), None
   idx_i = jnp.broadcast_to(jnp.arange(num_pts, dtype=jnp.int32), sq.shape)
   min_sq, argmin_idx = jax.lax.reduce(
       (sq, idx_i),
@@ -97,6 +97,8 @@ def _compute_sdc_paths_min_sq(
     return geometry._polyline_min_sq_xy(
         qx, qy, sdc_paths.x, sdc_paths.y, sdc_paths.valid, sdc_paths.ids
     )
+  if sdc_paths.x.shape[-1] == 0:
+    return jnp.full(sdc_paths.x.shape[:-1], jnp.inf, dtype=sdc_paths.x.dtype)
   dx = sdc_paths.x - jnp.expand_dims(sdc_x, axis=(-1, -2))
   dy = sdc_paths.y - jnp.expand_dims(sdc_y, axis=(-1, -2))
   return jnp.min(jnp.where(sdc_paths.valid, dx * dx + dy * dy, jnp.inf), axis=-1)

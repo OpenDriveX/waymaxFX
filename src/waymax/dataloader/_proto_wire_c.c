@@ -1265,9 +1265,8 @@ static inline int parse_single_record(
     uint8_t * const *out_ptrs,
     uint8_t *found_flags) {
   Py_ssize_t pos = 0;
-  Py_ssize_t remaining = sc->n_slots;
 
-  while (pos < n_raw && remaining > 0) {
+  while (pos < n_raw) {
     uint64_t tag;
     if (read_varint(raw, n_raw, &pos, &tag) < 0) return ERR_CORRUPT;
     uint64_t fnum = tag >> 3;
@@ -1278,7 +1277,7 @@ static inline int parse_single_record(
       if (flen > (uint64_t)(n_raw - pos)) return ERR_CORRUPT;
       Py_ssize_t f_end = pos + (Py_ssize_t)flen;
 
-      while (pos < f_end && remaining > 0) {
+      while (pos < f_end) {
         uint64_t etag;
         if (read_varint(raw, f_end, &pos, &etag) < 0) return ERR_CORRUPT;
         uint64_t ewire = etag & 7;
@@ -1367,123 +1366,140 @@ static inline int parse_single_record(
                 uint64_t plen;
                 if (read_varint(raw, vend, &lpos, &plen) < 0) return ERR_CORRUPT;
                 if (plen > (uint64_t)(vend - lpos)) return ERR_CORRUPT;
-                if (plen != (uint64_t)total_expected * 4ULL) return ERR_COUNT_MISMATCH;
-                if (sl->flags & SLOT_FLAG_DEINTERLEAVE_3) {
-                  Py_ssize_t n_triples = (sl->copy_rows * sl->row_len) / 3;
-                  float *d0 = (float *)(out_ptrs[sl->out_idx + 0] + sl->base_elem_offset * 4);
-                  float *d1 = (float *)(out_ptrs[sl->out_idx + 1] + sl->base_elem_offset * 4);
-                  float *d2 = (float *)(out_ptrs[sl->out_idx + 2] + sl->base_elem_offset * 4);
-                  deinterleave_3_f32(raw + lpos, d0, d1, d2, n_triples);
-                } else if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
-                  Py_ssize_t rlen = sl->row_len;
-                  Py_ssize_t rstride = sl->row_stride;
-                  Py_ssize_t coff = sl->col_offset;
-                  if (sl->dtype_code == DT_FLOAT32) {
-                    float *fout = (float *)dst_base;
-                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
-                      const uint8_t *srow = raw + lpos + r * rlen * 4;
-                      for (Py_ssize_t c = 0; c < rlen; c++) {
-                        float fv;
-                        memcpy(&fv, srow + c * 4, 4);
-                        fout[c * rstride + coff + r] = fv;
-                      }
-                    }
-                  } else {
-                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
-                      const uint8_t *srow = raw + lpos + r * rlen * 4;
-                      for (Py_ssize_t c = 0; c < rlen; c++) {
-                        float fv;
-                        memcpy(&fv, srow + c * 4, 4);
-                        store_float_at(dst_base, sl->dtype_code,
-                                       c * rstride + coff + r, fv);
-                      }
-                    }
-                  }
-                } else if (is_contig) {
-                  Py_ssize_t n_copy = sl->copy_rows * sl->row_len;
-                  if (sl->dtype_code == DT_FLOAT32) {
-                    if (sl->flags & SLOT_FLAG_WRAP_YAW) {
-                      wrap_yaw_f32_array(raw + lpos, (float *)dst_base, n_copy);
-                    } else if (n_copy > 0) {
-                      memcpy(dst_base, raw + lpos, (size_t)n_copy * 4);
-                    }
-                  } else {
-                    for (Py_ssize_t i = 0; i < n_copy; i++) {
-                      float fv;
-                      memcpy(&fv, raw + lpos + i * 4, 4);
-                      store_float_at(dst_base, sl->dtype_code, i, fv);
-                    }
-                  }
-                } else {
-                  Py_ssize_t rlen = sl->row_len;
-                  Py_ssize_t rbytes = rlen * 4;
-                  if (sl->dtype_code == DT_FLOAT32 && (sl->flags & SLOT_FLAG_WRAP_YAW)) {
-                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
-                      const uint8_t *srow = raw + lpos + r * rbytes;
-                      float *drow = (float *)(dst_base + (r * sl->row_stride + sl->col_offset) * 4);
-                      wrap_yaw_f32_array(srow, drow, rlen);
-                    }
-                  } else {
-                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
-                      const uint8_t *srow = raw + lpos + r * rbytes;
-                      uint8_t *drow = dst_base + (r * sl->row_stride + sl->col_offset) * sl->item_sz;
-                      if (sl->dtype_code == DT_FLOAT32) {
-                        if (rbytes > 0) memcpy(drow, srow, (size_t)rbytes);
-                      } else {
+                if (lpos + (Py_ssize_t)plen == vend) {
+                  if (plen != (uint64_t)total_expected * 4ULL) return ERR_COUNT_MISMATCH;
+                  if (sl->flags & SLOT_FLAG_DEINTERLEAVE_3) {
+                    Py_ssize_t n_triples = (sl->copy_rows * sl->row_len) / 3;
+                    float *d0 = (float *)(out_ptrs[sl->out_idx + 0] + sl->base_elem_offset * 4);
+                    float *d1 = (float *)(out_ptrs[sl->out_idx + 1] + sl->base_elem_offset * 4);
+                    float *d2 = (float *)(out_ptrs[sl->out_idx + 2] + sl->base_elem_offset * 4);
+                    deinterleave_3_f32(raw + lpos, d0, d1, d2, n_triples);
+                  } else if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
+                    Py_ssize_t rlen = sl->row_len;
+                    Py_ssize_t rstride = sl->row_stride;
+                    Py_ssize_t coff = sl->col_offset;
+                    if (sl->dtype_code == DT_FLOAT32) {
+                      float *fout = (float *)dst_base;
+                      for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                        const uint8_t *srow = raw + lpos + r * rlen * 4;
                         for (Py_ssize_t c = 0; c < rlen; c++) {
                           float fv;
                           memcpy(&fv, srow + c * 4, 4);
-                          store_float_at(drow, sl->dtype_code, c, fv);
+                          fout[c * rstride + coff + r] = fv;
+                        }
+                      }
+                    } else {
+                      for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                        const uint8_t *srow = raw + lpos + r * rlen * 4;
+                        for (Py_ssize_t c = 0; c < rlen; c++) {
+                          float fv;
+                          memcpy(&fv, srow + c * 4, 4);
+                          store_float_at(dst_base, sl->dtype_code,
+                                         c * rstride + coff + r, fv);
+                        }
+                      }
+                    }
+                  } else if (is_contig) {
+                    Py_ssize_t n_copy = sl->copy_rows * sl->row_len;
+                    if (sl->dtype_code == DT_FLOAT32) {
+                      if (sl->flags & SLOT_FLAG_WRAP_YAW) {
+                        wrap_yaw_f32_array(raw + lpos, (float *)dst_base, n_copy);
+                      } else if (n_copy > 0) {
+                        memcpy(dst_base, raw + lpos, (size_t)n_copy * 4);
+                      }
+                    } else {
+                      for (Py_ssize_t i = 0; i < n_copy; i++) {
+                        float fv;
+                        memcpy(&fv, raw + lpos + i * 4, 4);
+                        store_float_at(dst_base, sl->dtype_code, i, fv);
+                      }
+                    }
+                  } else {
+                    Py_ssize_t rlen = sl->row_len;
+                    Py_ssize_t rbytes = rlen * 4;
+                    if (sl->dtype_code == DT_FLOAT32 && (sl->flags & SLOT_FLAG_WRAP_YAW)) {
+                      for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                        const uint8_t *srow = raw + lpos + r * rbytes;
+                        float *drow = (float *)(dst_base + (r * sl->row_stride + sl->col_offset) * 4);
+                        wrap_yaw_f32_array(srow, drow, rlen);
+                      }
+                    } else {
+                      for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                        const uint8_t *srow = raw + lpos + r * rbytes;
+                        uint8_t *drow = dst_base + (r * sl->row_stride + sl->col_offset) * sl->item_sz;
+                        if (sl->dtype_code == DT_FLOAT32) {
+                          if (rbytes > 0) memcpy(drow, srow, (size_t)rbytes);
+                        } else {
+                          for (Py_ssize_t c = 0; c < rlen; c++) {
+                            float fv;
+                            memcpy(&fv, srow + c * 4, 4);
+                            store_float_at(drow, sl->dtype_code, c, fv);
+                          }
                         }
                       }
                     }
                   }
+                  parsed_ok = 1;
                 }
-                parsed_ok = 1;
-              } else if (lwire == 5) {  /* unpacked float32 */
+              }
+              if (!parsed_ok) {  /* multi-chunk packed and/or unpacked float32 */
                 lpos = vpos;
                 Py_ssize_t idx = 0;
                 while (lpos < vend) {
-                  uint64_t dummy;
-                  if (read_varint(raw, vend, &lpos, &dummy) < 0 || vend - lpos < 4) {
-                    return ERR_CORRUPT;
+                  uint64_t ctag;
+                  if (read_varint(raw, vend, &lpos, &ctag) < 0) return ERR_CORRUPT;
+                  uint64_t cwire = ctag & 7;
+                  Py_ssize_t n_in_chunk = 0;
+                  if (cwire == 2) {
+                    uint64_t cplen;
+                    if (read_varint(raw, vend, &lpos, &cplen) < 0) return ERR_CORRUPT;
+                    if (cplen > (uint64_t)(vend - lpos) || (cplen & 3ULL) != 0) return ERR_CORRUPT;
+                    n_in_chunk = (Py_ssize_t)(cplen >> 2);
+                  } else if (cwire == 5) {
+                    if (vend - lpos < 4) return ERR_CORRUPT;
+                    n_in_chunk = 1;
+                  } else {
+                    if (skip_field(raw, vend, &lpos, cwire) < 0) return ERR_CORRUPT;
+                    continue;
                   }
-                  if (idx >= total_expected) return ERR_COUNT_MISMATCH;
-                  float fv;
-                  memcpy(&fv, raw + lpos, 4);
-                  lpos += 4;
-                  if (sl->dtype_code == DT_FLOAT32 && (sl->flags & SLOT_FLAG_WRAP_YAW)) {
-                    fv = wrap_yaw_f32(fv);
-                  }
-                  if (sl->flags & SLOT_FLAG_DEINTERLEAVE_3) {
-                    if (idx < sl->copy_rows * sl->row_len) {
-                      Py_ssize_t ch = idx % 3;
-                      Py_ssize_t ti = idx / 3;
-                      float *df = (float *)(out_ptrs[sl->out_idx + ch] + sl->base_elem_offset * 4);
-                      df[ti] = fv;
+                  for (Py_ssize_t k = 0; k < n_in_chunk; k++) {
+                    if (idx >= total_expected) return ERR_COUNT_MISMATCH;
+                    float fv;
+                    memcpy(&fv, raw + lpos, 4);
+                    lpos += 4;
+                    if (sl->dtype_code == DT_FLOAT32 && (sl->flags & SLOT_FLAG_WRAP_YAW)) {
+                      fv = wrap_yaw_f32(fv);
                     }
-                  } else if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
-                    if (sl->row_len > 0) {
+                    if (sl->flags & SLOT_FLAG_DEINTERLEAVE_3) {
+                      if (idx < sl->copy_rows * sl->row_len) {
+                        Py_ssize_t ch = idx % 3;
+                        Py_ssize_t ti = idx / 3;
+                        float *df = (float *)(out_ptrs[sl->out_idx + ch] + sl->base_elem_offset * 4);
+                        df[ti] = fv;
+                      }
+                    } else if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
+                      if (sl->row_len > 0) {
+                        Py_ssize_t r = idx / sl->row_len;
+                        Py_ssize_t c = idx % sl->row_len;
+                        if (r < sl->copy_rows) {
+                          store_float_at(dst_base, sl->dtype_code,
+                                         c * sl->row_stride + sl->col_offset + r, fv);
+                        }
+                      }
+                    } else if (is_contig) {
+                      if (idx < sl->copy_rows * sl->row_len) {
+                        store_float_at(dst_base, sl->dtype_code, idx, fv);
+                      }
+                    } else if (sl->row_len > 0) {
                       Py_ssize_t r = idx / sl->row_len;
                       Py_ssize_t c = idx % sl->row_len;
                       if (r < sl->copy_rows) {
                         store_float_at(dst_base, sl->dtype_code,
-                                       c * sl->row_stride + sl->col_offset + r, fv);
+                                       r * sl->row_stride + sl->col_offset + c, fv);
                       }
                     }
-                  } else if (is_contig) {
-                    if (idx < sl->copy_rows * sl->row_len) {
-                      store_float_at(dst_base, sl->dtype_code, idx, fv);
-                    }
-                  } else if (sl->row_len > 0) {
-                    Py_ssize_t r = idx / sl->row_len;
-                    Py_ssize_t c = idx % sl->row_len;
-                    if (r < sl->copy_rows) {
-                      store_float_at(dst_base, sl->dtype_code,
-                                     r * sl->row_stride + sl->col_offset + c, fv);
-                    }
+                    idx++;
                   }
-                  idx++;
                 }
                 if (idx != total_expected) return ERR_COUNT_MISMATCH;
                 parsed_ok = 1;
@@ -1504,120 +1520,161 @@ static inline int parse_single_record(
                 if (read_varint(raw, vend, &lpos, &plen) < 0) return ERR_CORRUPT;
                 if (plen > (uint64_t)(vend - lpos)) return ERR_CORRUPT;
                 Py_ssize_t pend = lpos + (Py_ssize_t)plen;
-                if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
-                  Py_ssize_t rlen = sl->row_len;
-                  Py_ssize_t rstride = sl->row_stride;
-                  Py_ssize_t coff = sl->col_offset;
-                  if (sl->dtype_code == DT_INT32) {
-                    int32_t *iout = (int32_t *)dst_base;
-                    int32_t row_buf[64];
-                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
-                      Py_ssize_t c = 0;
-                      while (c < rlen) {
-                        Py_ssize_t chunk = (rlen - c > 64) ? 64 : (rlen - c);
-                        int rc = decode_n_packed_int64(raw, &lpos, pend, row_buf, DT_INT32, chunk);
-                        if (rc < 0) return rc;
-                        for (Py_ssize_t j = 0; j < chunk; j++) {
-                          iout[(c + j) * rstride + coff + r] = row_buf[j];
+                if (pend == vend) {
+                  if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
+                    Py_ssize_t rlen = sl->row_len;
+                    Py_ssize_t rstride = sl->row_stride;
+                    Py_ssize_t coff = sl->col_offset;
+                    if (sl->dtype_code == DT_INT32) {
+                      int32_t *iout = (int32_t *)dst_base;
+                      int32_t row_buf[64];
+                      for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                        Py_ssize_t c = 0;
+                        while (c < rlen) {
+                          Py_ssize_t chunk = (rlen - c > 64) ? 64 : (rlen - c);
+                          int rc = decode_n_packed_int64(raw, &lpos, pend, row_buf, DT_INT32, chunk);
+                          if (rc < 0) return rc;
+                          for (Py_ssize_t j = 0; j < chunk; j++) {
+                            iout[(c + j) * rstride + coff + r] = row_buf[j];
+                          }
+                          c += chunk;
                         }
-                        c += chunk;
                       }
-                    }
-                  } else if (sl->dtype_code == DT_BOOL) {
-                    uint8_t *bout = (uint8_t *)dst_base;
-                    uint8_t row_buf[64];
-                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
-                      Py_ssize_t c = 0;
-                      while (c < rlen) {
-                        Py_ssize_t chunk = (rlen - c > 64) ? 64 : (rlen - c);
-                        int rc = decode_n_packed_int64(raw, &lpos, pend, row_buf, DT_BOOL, chunk);
-                        if (rc < 0) return rc;
-                        for (Py_ssize_t j = 0; j < chunk; j++) {
-                          bout[(c + j) * rstride + coff + r] = row_buf[j];
+                    } else if (sl->dtype_code == DT_BOOL) {
+                      uint8_t *bout = (uint8_t *)dst_base;
+                      uint8_t row_buf[64];
+                      for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                        Py_ssize_t c = 0;
+                        while (c < rlen) {
+                          Py_ssize_t chunk = (rlen - c > 64) ? 64 : (rlen - c);
+                          int rc = decode_n_packed_int64(raw, &lpos, pend, row_buf, DT_BOOL, chunk);
+                          if (rc < 0) return rc;
+                          for (Py_ssize_t j = 0; j < chunk; j++) {
+                            bout[(c + j) * rstride + coff + r] = row_buf[j];
+                          }
+                          c += chunk;
                         }
-                        c += chunk;
                       }
-                    }
-                  } else if (sl->dtype_code == DT_INT64) {
-                    int64_t *lout = (int64_t *)dst_base;
-                    int64_t row_buf[64];
-                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
-                      Py_ssize_t c = 0;
-                      while (c < rlen) {
-                        Py_ssize_t chunk = (rlen - c > 64) ? 64 : (rlen - c);
-                        int rc = decode_n_packed_int64(raw, &lpos, pend, row_buf, DT_INT64, chunk);
-                        if (rc < 0) return rc;
-                        for (Py_ssize_t j = 0; j < chunk; j++) {
-                          lout[(c + j) * rstride + coff + r] = row_buf[j];
+                    } else if (sl->dtype_code == DT_INT64) {
+                      int64_t *lout = (int64_t *)dst_base;
+                      int64_t row_buf[64];
+                      for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                        Py_ssize_t c = 0;
+                        while (c < rlen) {
+                          Py_ssize_t chunk = (rlen - c > 64) ? 64 : (rlen - c);
+                          int rc = decode_n_packed_int64(raw, &lpos, pend, row_buf, DT_INT64, chunk);
+                          if (rc < 0) return rc;
+                          for (Py_ssize_t j = 0; j < chunk; j++) {
+                            lout[(c + j) * rstride + coff + r] = row_buf[j];
+                          }
+                          c += chunk;
                         }
-                        c += chunk;
+                      }
+                    } else {
+                      for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                        for (Py_ssize_t c = 0; c < rlen; c++) {
+                          uint64_t v = 0;
+                          if (lpos >= pend) return ERR_COUNT_MISMATCH;
+                          if (read_varint(raw, pend, &lpos, &v) < 0) return ERR_CORRUPT;
+                          store_int_at(dst_base, sl->dtype_code,
+                                       c * rstride + coff + r, v);
+                        }
                       }
                     }
-                  } else {
-                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
-                      for (Py_ssize_t c = 0; c < rlen; c++) {
-                        uint64_t v = 0;
-                        if (lpos >= pend) return ERR_COUNT_MISMATCH;
-                        if (read_varint(raw, pend, &lpos, &v) < 0) return ERR_CORRUPT;
-                        store_int_at(dst_base, sl->dtype_code,
-                                     c * rstride + coff + r, v);
-                      }
-                    }
-                  }
-                  int rc = verify_remaining_varints(
-                      raw, lpos, pend, (sl->src_rows - sl->copy_rows) * rlen);
-                  if (rc < 0) return rc;
-                } else if (is_contig) {
-                  Py_ssize_t n_copy = sl->copy_rows * sl->row_len;
-                  int rc = decode_n_packed_int64(
-                      raw, &lpos, pend, dst_base, sl->dtype_code, n_copy);
-                  if (rc < 0) return rc;
-                  rc = verify_remaining_varints(
-                      raw, lpos, pend, total_expected - n_copy);
-                  if (rc < 0) return rc;
-                } else {
-                  Py_ssize_t rlen = sl->row_len;
-                  for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
-                    uint8_t *drow = dst_base + (r * sl->row_stride + sl->col_offset) * sl->item_sz;
+                    int rc = verify_remaining_varints(
+                        raw, lpos, pend, (sl->src_rows - sl->copy_rows) * rlen);
+                    if (rc < 0) return rc;
+                  } else if (is_contig) {
+                    Py_ssize_t n_copy = sl->copy_rows * sl->row_len;
                     int rc = decode_n_packed_int64(
-                        raw, &lpos, pend, drow, sl->dtype_code, rlen);
+                        raw, &lpos, pend, dst_base, sl->dtype_code, n_copy);
+                    if (rc < 0) return rc;
+                    rc = verify_remaining_varints(
+                        raw, lpos, pend, total_expected - n_copy);
+                    if (rc < 0) return rc;
+                  } else {
+                    Py_ssize_t rlen = sl->row_len;
+                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                      uint8_t *drow = dst_base + (r * sl->row_stride + sl->col_offset) * sl->item_sz;
+                      int rc = decode_n_packed_int64(
+                          raw, &lpos, pend, drow, sl->dtype_code, rlen);
+                      if (rc < 0) return rc;
+                    }
+                    int rc = verify_remaining_varints(
+                        raw, lpos, pend, (sl->src_rows - sl->copy_rows) * rlen);
                     if (rc < 0) return rc;
                   }
-                  int rc = verify_remaining_varints(
-                      raw, lpos, pend, (sl->src_rows - sl->copy_rows) * rlen);
-                  if (rc < 0) return rc;
+                  parsed_ok = 1;
                 }
-                parsed_ok = 1;
-              } else if (lwire == 0) {  /* unpacked varint int64 */
+              }
+              if (!parsed_ok) {  /* multi-chunk packed and/or unpacked varint int64 */
                 lpos = vpos;
                 Py_ssize_t idx = 0;
                 while (lpos < vend) {
-                  uint64_t dummy, val;
-                  if (read_varint(raw, vend, &lpos, &dummy) < 0) return ERR_CORRUPT;
-                  if (read_varint(raw, vend, &lpos, &val) < 0) return ERR_CORRUPT;
-                  if (idx >= total_expected) return ERR_COUNT_MISMATCH;
-                  if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
-                    if (sl->row_len > 0) {
+                  uint64_t ctag;
+                  if (read_varint(raw, vend, &lpos, &ctag) < 0) return ERR_CORRUPT;
+                  uint64_t cwire = ctag & 7;
+                  if (cwire == 2) {
+                    uint64_t cplen;
+                    if (read_varint(raw, vend, &lpos, &cplen) < 0) return ERR_CORRUPT;
+                    if (cplen > (uint64_t)(vend - lpos)) return ERR_CORRUPT;
+                    Py_ssize_t cend = lpos + (Py_ssize_t)cplen;
+                    while (lpos < cend) {
+                      uint64_t val;
+                      if (read_varint(raw, cend, &lpos, &val) < 0) return ERR_CORRUPT;
+                      if (idx >= total_expected) return ERR_COUNT_MISMATCH;
+                      if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
+                        if (sl->row_len > 0) {
+                          Py_ssize_t r = idx / sl->row_len;
+                          Py_ssize_t c = idx % sl->row_len;
+                          if (r < sl->copy_rows) {
+                            store_int_at(dst_base, sl->dtype_code,
+                                         c * sl->row_stride + sl->col_offset + r, val);
+                          }
+                        }
+                      } else if (is_contig) {
+                        if (idx < sl->copy_rows * sl->row_len) {
+                          store_int_at(dst_base, sl->dtype_code, idx, val);
+                        }
+                      } else if (sl->row_len > 0) {
+                        Py_ssize_t r = idx / sl->row_len;
+                        Py_ssize_t c = idx % sl->row_len;
+                        if (r < sl->copy_rows) {
+                          store_int_at(dst_base, sl->dtype_code,
+                                       r * sl->row_stride + sl->col_offset + c, val);
+                        }
+                      }
+                      idx++;
+                    }
+                  } else if (cwire == 0) {
+                    uint64_t val;
+                    if (read_varint(raw, vend, &lpos, &val) < 0) return ERR_CORRUPT;
+                    if (idx >= total_expected) return ERR_COUNT_MISMATCH;
+                    if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
+                      if (sl->row_len > 0) {
+                        Py_ssize_t r = idx / sl->row_len;
+                        Py_ssize_t c = idx % sl->row_len;
+                        if (r < sl->copy_rows) {
+                          store_int_at(dst_base, sl->dtype_code,
+                                       c * sl->row_stride + sl->col_offset + r, val);
+                        }
+                      }
+                    } else if (is_contig) {
+                      if (idx < sl->copy_rows * sl->row_len) {
+                        store_int_at(dst_base, sl->dtype_code, idx, val);
+                      }
+                    } else if (sl->row_len > 0) {
                       Py_ssize_t r = idx / sl->row_len;
                       Py_ssize_t c = idx % sl->row_len;
                       if (r < sl->copy_rows) {
                         store_int_at(dst_base, sl->dtype_code,
-                                     c * sl->row_stride + sl->col_offset + r, val);
+                                     r * sl->row_stride + sl->col_offset + c, val);
                       }
                     }
-                  } else if (is_contig) {
-                    if (idx < sl->copy_rows * sl->row_len) {
-                      store_int_at(dst_base, sl->dtype_code, idx, val);
-                    }
-                  } else if (sl->row_len > 0) {
-                    Py_ssize_t r = idx / sl->row_len;
-                    Py_ssize_t c = idx % sl->row_len;
-                    if (r < sl->copy_rows) {
-                      store_int_at(dst_base, sl->dtype_code,
-                                   r * sl->row_stride + sl->col_offset + c, val);
-                    }
+                    idx++;
+                  } else {
+                    if (skip_field(raw, vend, &lpos, cwire) < 0) return ERR_CORRUPT;
                   }
-                  idx++;
                 }
                 if (idx != total_expected) return ERR_COUNT_MISMATCH;
                 parsed_ok = 1;
@@ -1630,10 +1687,7 @@ static inline int parse_single_record(
         }
 
         if (parsed_ok) {
-          if (!found_flags[slot_i]) {
-            found_flags[slot_i] = 1;
-            remaining--;
-          }
+          found_flags[slot_i] = 1;
         }
       }
     } else {

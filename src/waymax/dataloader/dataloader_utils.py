@@ -73,7 +73,9 @@ def generate_sharded_filenames(path: str) -> Sequence[str]:
   total number of shards. These files are collectively referred to by a
   sharded path filename@YYYYY.
   """
-  base_name, num_shards = path.split('@')
+  if '@' not in os.path.basename(path):
+    return [path]
+  base_name, num_shards = path.rsplit('@', 1)
   num_shards = int(num_shards)
   shard_width = max(5, int(math.log10(num_shards) + 1))
   format_str = base_name + '-%0' + str(shard_width) + 'd-of-%05d'
@@ -113,7 +115,7 @@ def tf_examples_dataset(
       files_to_load = [raw_path]
   else:
     files_to_load = [os.fspath(p) for p in path]
-  if shuffle_seed:
+  if shuffle_seed is not None:
     rng = random.Random(shuffle_seed)
     rng.shuffle(files_to_load)
 

@@ -164,7 +164,15 @@ class OverlapMetric(abstract_metric.AbstractMetric):
           any_ov.astype(jnp.float32), valid[..., 0]
       )
     traj_5dof = current_traj.stack_fields(['x', 'y', 'length', 'width', 'yaw'])
-    pairwise_overlap = geometry.compute_pairwise_overlaps(traj_5dof[..., 0, :])
+    bboxes = traj_5dof[..., 0, :]
+    if not _mode.is_math_exact():
+      raw_ov = geometry._upstream_4corner_overlap(
+          bboxes[..., :, jnp.newaxis, :], bboxes[..., jnp.newaxis, :, :]
+      )
+      self_mask = jnp.eye(current_traj.num_objects, dtype=jnp.bool_)
+      pairwise_overlap = jnp.where(self_mask, False, raw_ov)
+    else:
+      pairwise_overlap = geometry.compute_pairwise_overlaps(bboxes)
 
     pairwise_overlap = jnp.logical_and(pairwise_overlap, valid)
     num_overlap = jnp.sum(pairwise_overlap, axis=-2)

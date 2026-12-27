@@ -273,7 +273,7 @@ class BaseEnvironment(abstract_environment.AbstractEnvironment):
           if missing:
             sub_cfg = _config.MetricsConfig(metrics_to_run=tuple(missing))
             metric_vals.update(metrics.run_metrics(state, sub_cfg))
-          reward = jnp.zeros_like(agent_mask)
+          reward = jnp.zeros(agent_mask.shape, dtype=jnp.float32)
           for name, weight in reward_cfg.items():
             reward = reward + (metric_vals[name].masked_value() * agent_mask) * weight
           return reward
@@ -322,6 +322,8 @@ def _get_control_mask(
       config.controlled_object == _config.ObjectType.VALID
       and not config.allow_new_objects_after_warmup
   ):
+    if config.init_steps <= 0:
+      return jnp.zeros_like(state.object_metadata.is_valid)
     return datatypes.dynamic_index(
         state.sim_trajectory.valid,
         index=config.init_steps - 1,

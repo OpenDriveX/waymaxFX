@@ -954,10 +954,17 @@ def evaluate_rollout_metrics(
       if not select_sdc:
         return None, raw
       sel: dict[str, _metrics.MetricResult] = {}
+      has_sdc = jnp.any(is_sdc, axis=-1)
+      sdc_idx = jnp.argmax(is_sdc, axis=-1)[..., jnp.newaxis]
       for name, mres in raw.items():
         if name == 'kinematic_infeasibility':
           if mres.shape == (*state.shape, state.num_objects):
-            mres = datatypes.select_by_onehot(mres, is_sdc, keepdims=False)
+            val = jnp.take_along_axis(mres.value, sdc_idx, axis=-1)[..., 0]
+            msk = jnp.take_along_axis(mres.valid, sdc_idx, axis=-1)[..., 0]
+            mres = _metrics.MetricResult.create_and_validate(
+                jnp.where(has_sdc, val, jnp.float32(0.0)),
+                msk & has_sdc,
+            )
           after_init = ts > (eff_init_steps - 1)
           mres = _metrics.MetricResult.create_and_validate(
               jnp.where(after_init, mres.value, 0.0),

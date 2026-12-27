@@ -298,7 +298,7 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
                 & (jnp.abs(dx * cb + dy * sb) < rb1)
                 & (jnp.abs(-dx * sb + dy * cb) < rb2)
             )
-            vel_k = jnp.where(ov, sp_b, jnp.inf)
+            vel_k = jnp.where(ov & jnp.isfinite(sp_b), sp_b, jnp.inf)
             if _ck._has_ad_tracer((vel_k,)):
               any_k = jnp.any(ov, axis=-1)
               min_v_k = jnp.min(vel_k, axis=-1)

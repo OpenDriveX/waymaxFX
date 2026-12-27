@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -635,7 +636,8 @@ constexpr double kPiD = 3.14159265358979323846;
 constexpr double kTwoPiD = 6.28318530717958647692;
 constexpr float kSpeedLimit = 0.6f;
 constexpr float kKimEpsilon = 1e-3f;
-constexpr float kEps = 1e-6f;
+constexpr float kEps = 1e-10f;
+constexpr double kEpsD = 1e-10;
 
 constexpr int32_t kGridG = 32;
 constexpr int32_t kGridCellsReg = kGridG * kGridG;  // 1024
@@ -650,6 +652,12 @@ constexpr float kGridFullSpan = 512.0f;
 
 static inline int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
   return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline int32_t safe_floor_clamp(double v, int32_t lo, int32_t hi) {
+  if (!(v > static_cast<double>(lo))) return lo;
+  if (v >= static_cast<double>(hi)) return hi;
+  return static_cast<int32_t>(std::floor(v));
 }
 
 static inline bool is_road_edge_type(int32_t t) {
@@ -725,9 +733,9 @@ static inline uint32_t rg_dist_key_u32(float rx, float ry, float px, float py, u
 }
 
 static inline int32_t classify_rg_cell(float px, float py, float pz, float ox, float oy) {
-  const float fx = (px - ox) * kGridInvCellSize;
-  const float fy = (py - oy) * kGridInvCellSize;
-  if (__builtin_expect((fx >= 0.0f) & (fx < 32.0f) & (fy >= 0.0f) & (fy < 32.0f) & (pz == pz), 1)) {
+  const double fx = (static_cast<double>(px) - static_cast<double>(ox)) * static_cast<double>(kGridInvCellSize);
+  const double fy = (static_cast<double>(py) - static_cast<double>(oy)) * static_cast<double>(kGridInvCellSize);
+  if (__builtin_expect((fx >= 0.0) & (fx < 32.0) & (fy >= 0.0) & (fy < 32.0) & (pz == pz), 1)) {
     return (static_cast<int32_t>(fy) << 5) | static_cast<int32_t>(fx);
   }
   if (std::isnan(px) || std::isnan(py) || std::isnan(pz)) return kCellNan;
@@ -740,42 +748,77 @@ static inline uint32_t range_mask_u32(int32_t lo, int32_t hi) {
   return ones << static_cast<uint32_t>(lo);
 }
 
-static inline float box_cell_min_sq_2d(
-    float qx_min, float qx_max, float qy_min, float qy_max,
-    float ox, float oy, int32_t gx, int32_t gy) {
-  const float x_lo = ox + static_cast<float>(gx) * kGridCellSize;
-  const float x_hi = x_lo + kGridCellSize;
-  const float y_lo = oy + static_cast<float>(gy) * kGridCellSize;
-  const float y_hi = y_lo + kGridCellSize;
-  const float dx = (qx_max < x_lo) ? (x_lo - qx_max) : ((qx_min > x_hi) ? (qx_min - x_hi) : 0.0f);
-  const float dy = (qy_max < y_lo) ? (y_lo - qy_max) : ((qy_min > y_hi) ? (qy_min - y_hi) : 0.0f);
+static inline double box_cell_min_sq_2d(
+    double qx_min, double qx_max, double qy_min, double qy_max,
+    double ox, double oy, int32_t gx, int32_t gy) {
+  const double rx_lo = qx_min - ox;
+  const double rx_hi = qx_max - ox;
+  const double ry_lo = qy_min - oy;
+  const double ry_hi = qy_max - oy;
+  if (!std::isfinite(rx_lo) || !std::isfinite(rx_hi) ||
+      !std::isfinite(ry_lo) || !std::isfinite(ry_hi)) {
+    return 0.0;
+  }
+  const double c_x_lo = static_cast<double>(gx) * static_cast<double>(kGridCellSize);
+  const double c_x_hi = c_x_lo + static_cast<double>(kGridCellSize);
+  const double c_y_lo = static_cast<double>(gy) * static_cast<double>(kGridCellSize);
+  const double c_y_hi = c_y_lo + static_cast<double>(kGridCellSize);
+  const double mx = 1e-4 + 1e-6 * std::max(std::fabs(rx_lo), std::fabs(rx_hi));
+  const double my = 1e-4 + 1e-6 * std::max(std::fabs(ry_lo), std::fabs(ry_hi));
+  const double dx_raw = (rx_hi < c_x_lo) ? (c_x_lo - rx_hi) : ((rx_lo > c_x_hi) ? (rx_lo - c_x_hi) : 0.0);
+  const double dy_raw = (ry_hi < c_y_lo) ? (c_y_lo - ry_hi) : ((ry_lo > c_y_hi) ? (ry_lo - c_y_hi) : 0.0);
+  const double dx = (dx_raw > mx) ? (dx_raw - mx) : 0.0;
+  const double dy = (dy_raw > my) ? (dy_raw - my) : 0.0;
   return dx * dx + dy * dy;
 }
 
-static inline float box_ring_lb_sq_2d(
-    float qx_min, float qx_max, float qy_min, float qy_max,
-    float ox, float oy, int32_t gcx, int32_t gcy, int32_t r_next) {
+static inline double box_ring_lb_sq_2d(
+    double qx_min, double qx_max, double qy_min, double qy_max,
+    double ox, double oy, int32_t gcx, int32_t gcy, int32_t r_next) {
+  const double rx_lo = qx_min - ox;
+  const double rx_hi = qx_max - ox;
+  const double ry_lo = qy_min - oy;
+  const double ry_hi = qy_max - oy;
+  if (!std::isfinite(rx_lo) || !std::isfinite(rx_hi) ||
+      !std::isfinite(ry_lo) || !std::isfinite(ry_hi)) {
+    return 0.0;
+  }
   const int32_t lo_x = std::max(0, gcx - (r_next - 1));
   const int32_t hi_x = std::min(kGridG, gcx + r_next);
   const int32_t lo_y = std::max(0, gcy - (r_next - 1));
   const int32_t hi_y = std::min(kGridG, gcy + r_next);
-  const float bx_lo = ox + static_cast<float>(lo_x) * kGridCellSize;
-  const float bx_hi = ox + static_cast<float>(hi_x) * kGridCellSize;
-  const float by_lo = oy + static_cast<float>(lo_y) * kGridCellSize;
-  const float by_hi = oy + static_cast<float>(hi_y) * kGridCellSize;
-  const float d = std::min(std::min(qx_min - bx_lo, bx_hi - qx_max),
-                           std::min(qy_min - by_lo, by_hi - qy_max));
-  if (!(d > 0.0f)) return 0.0f;
-  return d * d * 0.9995f;
+  const double bx_lo = static_cast<double>(lo_x) * static_cast<double>(kGridCellSize);
+  const double bx_hi = static_cast<double>(hi_x) * static_cast<double>(kGridCellSize);
+  const double by_lo = static_cast<double>(lo_y) * static_cast<double>(kGridCellSize);
+  const double by_hi = static_cast<double>(hi_y) * static_cast<double>(kGridCellSize);
+  const double d_raw = std::min(std::min(rx_lo - bx_lo, bx_hi - rx_hi),
+                                std::min(ry_lo - by_lo, by_hi - ry_hi));
+  const double m = 1e-4 + 1e-6 * std::max(std::max(std::fabs(rx_lo), std::fabs(rx_hi)),
+                                            std::max(std::fabs(ry_lo), std::fabs(ry_hi)));
+  const double d = d_raw - m;
+  if (!(d > 0.0)) return 0.0;
+  return d * d * 0.9995;
 }
 
-static inline float box_overflow_lb_sq_2d(
-    float qx_min, float qx_max, float qy_min, float qy_max, float ox, float oy) {
-  const float d = std::min(
-      std::min(qx_min - ox, (ox + kGridFullSpan) - qx_max),
-      std::min(qy_min - oy, (oy + kGridFullSpan) - qy_max));
-  if (!(d > 0.0f)) return 0.0f;
-  return d * d * 0.9995f;
+static inline double box_overflow_lb_sq_2d(
+    double qx_min, double qx_max, double qy_min, double qy_max, double ox, double oy) {
+  const double rx_lo = qx_min - ox;
+  const double rx_hi = qx_max - ox;
+  const double ry_lo = qy_min - oy;
+  const double ry_hi = qy_max - oy;
+  if (!std::isfinite(rx_lo) || !std::isfinite(rx_hi) ||
+      !std::isfinite(ry_lo) || !std::isfinite(ry_hi)) {
+    return 0.0;
+  }
+  const double span = static_cast<double>(kGridFullSpan);
+  const double d_raw = std::min(
+      std::min(rx_lo, span - rx_hi),
+      std::min(ry_lo, span - ry_hi));
+  const double m = 1e-4 + 1e-6 * std::max(std::max(std::fabs(rx_lo), std::fabs(rx_hi)),
+                                            std::max(std::fabs(ry_lo), std::fabs(ry_hi)));
+  const double d = d_raw - m;
+  if (!(d > 0.0)) return 0.0;
+  return d * d * 0.9995;
 }
 
 /* ---------------- Persistent Adaptive POSIX Thread Pool ---------------- */
@@ -790,7 +833,7 @@ struct ParallelTask {
 
 class CpuThreadPool {
  public:
-  int desired_threads = 1;
+  std::atomic<int> desired_threads{1};
 #if WM_CPU_HAVE_POSIX
   pthread_mutex_t call_mu = PTHREAD_MUTEX_INITIALIZER;
   pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -802,6 +845,29 @@ class CpuThreadPool {
   std::atomic<int> active{0};
   std::atomic<int> sleeping{0};
   std::atomic<bool> stopping{false};
+
+  void atfork_prepare() {
+    pthread_mutex_lock(&call_mu);
+    pthread_mutex_lock(&mu);
+  }
+
+  void atfork_parent() {
+    pthread_mutex_unlock(&mu);
+    pthread_mutex_unlock(&call_mu);
+  }
+
+  void atfork_child() {
+    pthread_mutex_init(&call_mu, nullptr);
+    pthread_mutex_init(&mu, nullptr);
+    pthread_cond_init(&cv_start, nullptr);
+    pthread_cond_init(&cv_done, nullptr);
+    workers.clear();
+    cur_task.store(nullptr, std::memory_order_relaxed);
+    gen.store(0, std::memory_order_relaxed);
+    active.store(0, std::memory_order_relaxed);
+    sleeping.store(0, std::memory_order_relaxed);
+    stopping.store(false, std::memory_order_relaxed);
+  }
 
   static inline void cpu_relax() {
 #if WM_CPU_HAVE_X86_SIMD
@@ -897,7 +963,7 @@ class CpuThreadPool {
 
   void parallel_for(int total, int chunk, void (*fn)(void*, int, int), void* ctx) {
     if (total <= 0) return;
-    int n_th = desired_threads;
+    int n_th = desired_threads.load(std::memory_order_relaxed);
     if (n_th <= 1 || total <= chunk) {
       fn(ctx, 0, total);
       return;
@@ -1148,40 +1214,52 @@ struct ScenarioGrid {
   }
 
   static inline int32_t classify_tk_cell(float px, float py, float ox, float oy) {
-    const float fx = (px - ox) * kTkInvCellSize;
-    const float fy = (py - oy) * kTkInvCellSize;
-    if (__builtin_expect((fx >= 0.0f) & (fx < 64.0f) & (fy >= 0.0f) & (fy < 64.0f), 1)) {
+    const double fx = (static_cast<double>(px) - static_cast<double>(ox)) * static_cast<double>(kTkInvCellSize);
+    const double fy = (static_cast<double>(py) - static_cast<double>(oy)) * static_cast<double>(kTkInvCellSize);
+    if (__builtin_expect((fx >= 0.0) & (fx < 64.0) & (fy >= 0.0) & (fy < 64.0), 1)) {
       return (static_cast<int32_t>(fy) << 6) | static_cast<int32_t>(fx);
     }
     if (std::isnan(px) || std::isnan(py)) return kTkNan;
     return kTkOverflow;
   }
 
-  static inline float tk_cell_min_sq_2d(
-      float qx, float qy, float ox, float oy, int32_t gx, int32_t gy) {
-    const float x_lo = ox + static_cast<float>(gx) * kTkCellSize;
-    const float x_hi = x_lo + kTkCellSize;
-    const float y_lo = oy + static_cast<float>(gy) * kTkCellSize;
-    const float y_hi = y_lo + kTkCellSize;
-    const float dx = (qx < x_lo) ? (x_lo - qx) : ((qx > x_hi) ? (qx - x_hi) : 0.0f);
-    const float dy = (qy < y_lo) ? (y_lo - qy) : ((qy > y_hi) ? (qy - y_hi) : 0.0f);
+  static inline double tk_cell_min_sq_2d(
+      double qx, double qy, double ox, double oy, int32_t gx, int32_t gy) {
+    const double rx = qx - ox;
+    const double ry = qy - oy;
+    if (!std::isfinite(rx) || !std::isfinite(ry)) return 0.0;
+    const double x_lo = static_cast<double>(gx) * static_cast<double>(kTkCellSize);
+    const double x_hi = x_lo + static_cast<double>(kTkCellSize);
+    const double y_lo = static_cast<double>(gy) * static_cast<double>(kTkCellSize);
+    const double y_hi = y_lo + static_cast<double>(kTkCellSize);
+    const double mx = 1e-4 + 1e-6 * std::fabs(rx);
+    const double my = 1e-4 + 1e-6 * std::fabs(ry);
+    const double dx_raw = (rx < x_lo) ? (x_lo - rx) : ((rx > x_hi) ? (rx - x_hi) : 0.0);
+    const double dy_raw = (ry < y_lo) ? (y_lo - ry) : ((ry > y_hi) ? (ry - y_hi) : 0.0);
+    const double dx = (dx_raw > mx) ? (dx_raw - mx) : 0.0;
+    const double dy = (dy_raw > my) ? (dy_raw - my) : 0.0;
     return dx * dx + dy * dy;
   }
 
-  static inline float tk_ring_lb_sq_2d(
-      float qx, float qy, float ox, float oy, int32_t gcx, int32_t gcy, int32_t r_next) {
+  static inline double tk_ring_lb_sq_2d(
+      double qx, double qy, double ox, double oy, int32_t gcx, int32_t gcy, int32_t r_next) {
+    const double rx = qx - ox;
+    const double ry = qy - oy;
+    if (!std::isfinite(rx) || !std::isfinite(ry)) return 0.0;
     const int32_t lo_x = std::max(0, gcx - (r_next - 1));
     const int32_t hi_x = std::min(kTkG, gcx + r_next);
     const int32_t lo_y = std::max(0, gcy - (r_next - 1));
     const int32_t hi_y = std::min(kTkG, gcy + r_next);
-    const float bx_lo = ox + static_cast<float>(lo_x) * kTkCellSize;
-    const float bx_hi = ox + static_cast<float>(hi_x) * kTkCellSize;
-    const float by_lo = oy + static_cast<float>(lo_y) * kTkCellSize;
-    const float by_hi = oy + static_cast<float>(hi_y) * kTkCellSize;
-    const float d = std::min(std::min(qx - bx_lo, bx_hi - qx),
-                             std::min(qy - by_lo, by_hi - qy));
-    if (!(d > 0.0f)) return 0.0f;
-    return d * d * 0.9995f;
+    const double bx_lo = static_cast<double>(lo_x) * static_cast<double>(kTkCellSize);
+    const double bx_hi = static_cast<double>(hi_x) * static_cast<double>(kTkCellSize);
+    const double by_lo = static_cast<double>(lo_y) * static_cast<double>(kTkCellSize);
+    const double by_hi = static_cast<double>(hi_y) * static_cast<double>(kTkCellSize);
+    const double d_raw = std::min(std::min(rx - bx_lo, bx_hi - rx),
+                                  std::min(ry - by_lo, by_hi - ry));
+    const double m = 1e-4 + 1e-6 * std::max(std::fabs(rx), std::fabs(ry));
+    const double d = d_raw - m;
+    if (!(d > 0.0)) return 0.0;
+    return d * d * 0.9995;
   }
 
   float ox = 0.0f, oy = 0.0f;
@@ -1328,8 +1406,9 @@ struct ScenarioGrid {
           is_road_edge_type(rtypes[p + 1]) && rids[p] == rids[p + 1]) {
         const double dx = static_cast<double>(rx[p + 1]) - static_cast<double>(rx[p]);
         const double dy = static_cast<double>(ry[p + 1]) - static_cast<double>(ry[p]);
+        const double dz = static_cast<double>(rz[p + 1]) - static_cast<double>(rz[p]);
         const double sl = std::sqrt(dx * dx + dy * dy);
-        if (!std::isfinite(sl)) {
+        if (!std::isfinite(sl) || !std::isfinite(dz)) {
           has_nonfinite_ed_seg = true;
         } else if (sl > 4.0) {
           long_ed_segs.push_back(p);
@@ -1571,8 +1650,8 @@ struct ScenarioGrid {
     } else {
       float d_max = std::max(std::max(bd[0], bd[1]), std::max(bd[2], bd[3]));
       bool need = (d_max != -INFINITY);
-      const int32_t gcx = clamp_i32(static_cast<int32_t>(std::floor((ex - ox) * kGridInvCellSize)), 0, kGridG - 1);
-      const int32_t gcy = clamp_i32(static_cast<int32_t>(std::floor((ey - oy) * kGridInvCellSize)), 0, kGridG - 1);
+      const int32_t gcx = safe_floor_clamp((static_cast<double>(ex) - static_cast<double>(ox)) * static_cast<double>(kGridInvCellSize), 0, kGridG - 1);
+      const int32_t gcy = safe_floor_clamp((static_cast<double>(ey) - static_cast<double>(oy)) * static_cast<double>(kGridInvCellSize), 0, kGridG - 1);
       const int32_t max_r = std::max(std::max(gcx, kGridG - 1 - gcx), std::max(gcy, kGridG - 1 - gcy));
       for (int32_t r = 0; r <= max_r && need; ++r) {
         const int32_t y_lo = std::max(0, gcy - r);
@@ -1591,23 +1670,23 @@ struct ScenarioGrid {
             rm &= rm - 1u;
             const int32_t cell = gy * kGridG + gx;
             if (std::isfinite(d_max)) {
-              const float clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy) * 0.9995f;
-              if (clb > d_max) continue;
+              const double clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy) * 0.9995;
+              if (clb > static_cast<double>(d_max)) continue;
             }
             scan_cell(cell);
           }
         }
         d_max = std::max(std::max(bd[0], bd[1]), std::max(bd[2], bd[3]));
-        const float next_lb = box_ring_lb_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gcx, gcy, r + 1);
-        if (d_max < next_lb) need = false;
+        const double next_lb = box_ring_lb_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gcx, gcy, r + 1);
+        if (static_cast<double>(d_max) < next_lb) need = false;
       }
       if (need && cell_offs[0][kCellOverflow + 1] > cell_offs[0][kCellOverflow]) {
-        const float ov_lb = box_overflow_lb_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy);
-        if (!(d_max < ov_lb)) scan_cell(kCellOverflow);
+        const double ov_lb = box_overflow_lb_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy);
+        if (!(static_cast<double>(d_max) < ov_lb)) scan_cell(kCellOverflow);
       }
     }
     for (int c = 0; c < 4; ++c) {
-      out_idx[c] = (bi[c] == INT32_MAX) ? 0 : bi[c];
+      out_idx[c] = (bi[c] == INT32_MAX || bd[c] == INFINITY) ? 0 : bi[c];
     }
   }
 
@@ -1641,7 +1720,7 @@ struct ScenarioGrid {
       if (!is_ed_v(i) || !is_ed_v(i + 1) || rids[i] != rids[i + 1]) return false;
       double sx = static_cast<double>(rx[i + 1]) - static_cast<double>(rx[i]);
       double sy = static_cast<double>(ry[i + 1]) - static_cast<double>(ry[i]);
-      return (sx * sx + sy * sy) > 1e-6;
+      return (sx * sx + sy * sy) > kEpsD;
     };
 
     double bd[4] = {INFINITY, INFINITY, INFINITY, INFINITY};
@@ -1654,43 +1733,62 @@ struct ScenarioGrid {
         std::isfinite(qx[2]) && std::isfinite(qy[2]) &&
         std::isfinite(qx[3]) && std::isfinite(qy[3]);
 
-    // Expand query AABB by max_ed_seg_len so any segment whose endpoint lies in
-    // a neighbor cell cannot be pruned prematurely.
-    const float pad = max_ed_seg_len + 1e-3f;
-    const float qx_min = std::min(std::min(qx[0], qx[1]), std::min(qx[2], qx[3])) - pad;
-    const float qx_max = std::max(std::max(qx[0], qx[1]), std::max(qx[2], qx[3])) + pad;
-    const float qy_min = std::min(std::min(qy[0], qy[1]), std::min(qy[2], qy[3])) - pad;
-    const float qy_max = std::max(std::max(qy[0], qy[1]), std::max(qy[2], qy[3])) + pad;
-    const float ex = 0.5f * (qx_min + qx_max);
-    const float ey = 0.5f * (qy_min + qy_max);
+    // Expand query AABB by max_ed_seg_len in double so large coordinates never lose precision.
+    const double pad = static_cast<double>(max_ed_seg_len) + 1e-3;
+    const double qx_min = static_cast<double>(std::min(std::min(qx[0], qx[1]), std::min(qx[2], qx[3]))) - pad;
+    const double qx_max = static_cast<double>(std::max(std::max(qx[0], qx[1]), std::max(qx[2], qx[3]))) + pad;
+    const double qy_min = static_cast<double>(std::min(std::min(qy[0], qy[1]), std::min(qy[2], qy[3]))) - pad;
+    const double qy_max = static_cast<double>(std::max(std::max(qy[0], qy[1]), std::max(qy[2], qy[3]))) + pad;
+    const double ex = 0.5 * (qx_min + qx_max);
+    const double ey = 0.5 * (qy_min + qy_max);
 
     const int32_t* pi_p = gidx_v.data();
     auto eval_cand_seg = [&](int32_t k) {
-      if (k < 0 || k >= P - 1) return;
+      if (k < 0 || k >= P - 1 || !is_ed_v(k)) return;
       const double p0x = static_cast<double>(rx[k]);
       const double p0y = static_cast<double>(ry[k]);
       const double p0z = static_cast<double>(rz[k]) * 2.0;
-      const double sx = static_cast<double>(rx[k + 1]) - p0x;
-      const double sy = static_cast<double>(ry[k + 1]) - p0y;
-      const double sz = static_cast<double>(rz[k + 1]) * 2.0 - p0z;
-      const double xy_sq = sx * sx + sy * sy;
-      const bool sv = is_ed_v(k) && is_ed_v(k + 1) && (rids[k] == rids[k + 1]) && (xy_sq > 1e-6);
+      const bool pair_ok = is_ed_v(k + 1) && (rids[k] == rids[k + 1]);
+      double sx = 0.0, sy = 0.0, sz = 0.0, xy_sq = 0.0;
+      bool sv = false;
+      if (pair_ok) {
+        sx = static_cast<double>(rx[k + 1]) - p0x;
+        sy = static_cast<double>(ry[k + 1]) - p0y;
+        xy_sq = sx * sx + sy * sy;
+        sv = (xy_sq > kEpsD);
+        if (sv) {
+          sz = static_cast<double>(rz[k + 1]) * 2.0 - p0z;
+        } else {
+          sx = 0.0; sy = 0.0;
+        }
+      }
       const bool prev_sv = (k > 0) && is_seg_valid(k - 1);
-      if (!sv && !(!prev_sv && is_ed_v(k))) return;
-      const double inv_s = sv ? (1.0 / (xy_sq + sz * sz)) : 0.0;
-      for (int c = 0; c < 4; ++c) {
-        const double rxc = static_cast<double>(qx[c]) - p0x;
-        const double ryc = static_cast<double>(qy[c]) - p0y;
-        const double rzc = qzd - p0z;
-        double t = (rxc * sx + ryc * sy + rzc * sz) * inv_s;
-        if (t < 0.0) t = 0.0;
-        else if (t > 1.0) t = 1.0;
-        const double dx = rxc - t * sx;
-        const double dy = ryc - t * sy;
-        const double dz = rzc - t * sz;
-        double sq = dx * dx + dy * dy + dz * dz;
-        if (std::isnan(sq)) sq = -INFINITY;
-        if (argmin_better_f64(sq, k, bd[c], bi[c])) { bd[c] = sq; bi[c] = k; }
+      if (!sv && prev_sv) return;
+      if (sv) {
+        const double inv_s = 1.0 / (xy_sq + sz * sz);
+        for (int c = 0; c < 4; ++c) {
+          const double rxc = static_cast<double>(qx[c]) - p0x;
+          const double ryc = static_cast<double>(qy[c]) - p0y;
+          const double rzc = qzd - p0z;
+          double t = (rxc * sx + ryc * sy + rzc * sz) * inv_s;
+          if (t < 0.0) t = 0.0;
+          else if (t > 1.0) t = 1.0;
+          const double dx = rxc - t * sx;
+          const double dy = ryc - t * sy;
+          const double dz = rzc - t * sz;
+          double sq = dx * dx + dy * dy + dz * dz;
+          if (std::isnan(sq)) sq = -INFINITY;
+          if (argmin_better_f64(sq, k, bd[c], bi[c])) { bd[c] = sq; bi[c] = k; }
+        }
+      } else {
+        for (int c = 0; c < 4; ++c) {
+          const double dx = static_cast<double>(qx[c]) - p0x;
+          const double dy = static_cast<double>(qy[c]) - p0y;
+          const double dz = qzd - p0z;
+          double sq = dx * dx + dy * dy + dz * dz;
+          if (std::isnan(sq)) sq = -INFINITY;
+          if (argmin_better_f64(sq, k, bd[c], bi[c])) { bd[c] = sq; bi[c] = k; }
+        }
       }
     };
 
@@ -1717,8 +1815,8 @@ struct ScenarioGrid {
     } else {
       double d_max = std::max(std::max(bd[0], bd[1]), std::max(bd[2], bd[3]));
       bool need = (d_max != -INFINITY);
-      const int32_t gcx = clamp_i32(static_cast<int32_t>(std::floor((ex - ox) * kGridInvCellSize)), 0, kGridG - 1);
-      const int32_t gcy = clamp_i32(static_cast<int32_t>(std::floor((ey - oy) * kGridInvCellSize)), 0, kGridG - 1);
+      const int32_t gcx = safe_floor_clamp((ex - static_cast<double>(ox)) * static_cast<double>(kGridInvCellSize), 0, kGridG - 1);
+      const int32_t gcy = safe_floor_clamp((ey - static_cast<double>(oy)) * static_cast<double>(kGridInvCellSize), 0, kGridG - 1);
       const int32_t max_r = std::max(std::max(gcx, kGridG - 1 - gcx), std::max(gcy, kGridG - 1 - gcy));
       for (int32_t r = 0; r <= max_r && need; ++r) {
         const int32_t y_lo = std::max(0, gcy - r);
@@ -1737,19 +1835,19 @@ struct ScenarioGrid {
             rm &= rm - 1u;
             const int32_t cell = gy * kGridG + gx;
             if (std::isfinite(d_max)) {
-              const float clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy) * 0.9995f;
-              if (static_cast<double>(clb) > d_max) continue;
+              const double clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy) * 0.9995;
+              if (clb > d_max) continue;
             }
             scan_cell(cell);
           }
         }
         d_max = std::max(std::max(bd[0], bd[1]), std::max(bd[2], bd[3]));
-        const float next_lb = box_ring_lb_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gcx, gcy, r + 1);
-        if (d_max < static_cast<double>(next_lb)) need = false;
+        const double next_lb = box_ring_lb_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gcx, gcy, r + 1);
+        if (d_max < next_lb) need = false;
       }
       if (need && cell_offs[0][kCellOverflow + 1] > cell_offs[0][kCellOverflow]) {
-        const float ov_lb = box_overflow_lb_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy);
-        if (!(d_max < static_cast<double>(ov_lb))) scan_cell(kCellOverflow);
+        const double ov_lb = box_overflow_lb_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy);
+        if (!(d_max < ov_lb)) scan_cell(kCellOverflow);
       }
     }
 
@@ -1757,7 +1855,7 @@ struct ScenarioGrid {
       if (!is_seg_valid(idx)) { nx = 0.0; ny = 0.0; return false; }
       double tx = static_cast<double>(rx[idx + 1]) - static_cast<double>(rx[idx]);
       double ty = static_cast<double>(ry[idx + 1]) - static_cast<double>(ry[idx]);
-      double inv_l = 1.0 / std::sqrt(std::max(tx * tx + ty * ty, 1e-6));
+      double inv_l = 1.0 / std::sqrt(std::max(tx * tx + ty * ty, kEpsD));
       nx = ty * inv_l;
       ny = -tx * inv_l;
       return true;
@@ -1766,7 +1864,7 @@ struct ScenarioGrid {
     const bool last_iso = is_ed_v(P - 1) && !is_seg_valid(P - 2);
 
     for (int c = 0; c < 4; ++c) {
-      int32_t bidx = (bi[c] == INT32_MAX) ? 0 : bi[c];
+      int32_t bidx = (bi[c] == INT32_MAX || bd[c] == INFINITY) ? 0 : bi[c];
       bool is_seg_win = is_seg_valid(bidx);
       const double qxc = static_cast<double>(qx[c]);
       const double qyc = static_cast<double>(qy[c]);
@@ -1791,11 +1889,13 @@ struct ScenarioGrid {
         double vz = qzd - static_cast<double>(rz[bidx]) * 2.0;
         cur_sq = vx * vx + vy * vy + vz * vz;
       }
+      if (std::isnan(cur_sq)) cur_sq = -INFINITY;
       if (last_iso) {
         double vlx = qxc - static_cast<double>(rx[P - 1]);
         double vly = qyc - static_cast<double>(ry[P - 1]);
         double vlz = qzd - static_cast<double>(rz[P - 1]) * 2.0;
         double lsq = vlx * vlx + vly * vly + vlz * vlz;
+        if (std::isnan(lsq)) lsq = -INFINITY;
         if (lsq < cur_sq) {
           bidx = P - 1;
           is_seg_win = false;
@@ -2017,10 +2117,10 @@ struct ScenarioGrid {
           };
 
           const double r_ub_d = std::sqrt(static_cast<double>(tau_f)) * 1.001 + 1e-3;
-          const int32_t gx_lo = clamp_i32(static_cast<int32_t>(std::floor((static_cast<double>(ref_x) - r_ub_d - static_cast<double>(ox)) * kTkInvCellSize)), 0, kTkG - 1);
-          const int32_t gx_hi = clamp_i32(static_cast<int32_t>(std::floor((static_cast<double>(ref_x) + r_ub_d - static_cast<double>(ox)) * kTkInvCellSize)), 0, kTkG - 1);
-          const int32_t gy_lo = clamp_i32(static_cast<int32_t>(std::floor((static_cast<double>(ref_y) - r_ub_d - static_cast<double>(oy)) * kTkInvCellSize)), 0, kTkG - 1);
-          const int32_t gy_hi = clamp_i32(static_cast<int32_t>(std::floor((static_cast<double>(ref_y) + r_ub_d - static_cast<double>(oy)) * kTkInvCellSize)), 0, kTkG - 1);
+          const int32_t gx_lo = safe_floor_clamp((static_cast<double>(ref_x) - r_ub_d - static_cast<double>(ox)) * static_cast<double>(kTkInvCellSize), 0, kTkG - 1);
+          const int32_t gx_hi = safe_floor_clamp((static_cast<double>(ref_x) + r_ub_d - static_cast<double>(ox)) * static_cast<double>(kTkInvCellSize), 0, kTkG - 1);
+          const int32_t gy_lo = safe_floor_clamp((static_cast<double>(ref_y) - r_ub_d - static_cast<double>(oy)) * static_cast<double>(kTkInvCellSize), 0, kTkG - 1);
+          const int32_t gy_hi = safe_floor_clamp((static_cast<double>(ref_y) + r_ub_d - static_cast<double>(oy)) * static_cast<double>(kTkInvCellSize), 0, kTkG - 1);
           const uint64_t xmask = range_mask_u64(gx_lo, gx_hi);
           const double pqx_d = static_cast<double>(pqx_f);
           const double pqy_d = static_cast<double>(pqy_f);
@@ -2038,8 +2138,8 @@ struct ScenarioGrid {
             while (rm != 0ULL) {
               const int32_t gx = __builtin_ctzll(rm);
               rm &= rm - 1ULL;
-              const float clb = tk_cell_min_sq_2d(ref_x, ref_y, ox, oy, gx, gy) * 0.9995f;
-              if (clb > tau_f) continue;
+              const double clb = tk_cell_min_sq_2d(ref_x, ref_y, ox, oy, gx, gy) * 0.9995;
+              if (clb > static_cast<double>(tau_f)) continue;
               const double cx_lo = ox_d + static_cast<double>(gx) * kTkCellSize;
               const double cx_hi = cx_lo + kTkCellSize;
               const double dxf = std::max(std::fabs(pqx_d - cx_lo), std::fabs(pqx_d - cx_hi));
@@ -2049,8 +2149,8 @@ struct ScenarioGrid {
           }
 
           if (tko[kTkOverflow + 1] > tko[kTkOverflow]) {
-            const float ov_lb = box_overflow_lb_sq_2d(ref_x, ref_x, ref_y, ref_y, ox, oy);
-            if (!(tau_f < ov_lb)) scan_annulus_cell(kTkOverflow);
+            const double ov_lb = box_overflow_lb_sq_2d(ref_x, ref_x, ref_y, ref_y, ox, oy);
+            if (!(static_cast<double>(tau_f) < ov_lb)) scan_annulus_cell(kTkOverflow);
           }
 
           // Histogram any newly discovered annulus candidates (~50 items)
@@ -2261,8 +2361,8 @@ struct ScenarioGrid {
         if (cand.size() >= compact_thresh) compact_cand();
       };
 
-      const int32_t gcx = clamp_i32(static_cast<int32_t>(std::floor((ref_x - ox) * kTkInvCellSize)), 0, kTkG - 1);
-      const int32_t gcy = clamp_i32(static_cast<int32_t>(std::floor((ref_y - oy) * kTkInvCellSize)), 0, kTkG - 1);
+      const int32_t gcx = safe_floor_clamp((static_cast<double>(ref_x) - static_cast<double>(ox)) * static_cast<double>(kTkInvCellSize), 0, kTkG - 1);
+      const int32_t gcy = safe_floor_clamp((static_cast<double>(ref_y) - static_cast<double>(oy)) * static_cast<double>(kTkInvCellSize), 0, kTkG - 1);
       const int32_t max_r = std::max(std::max(gcx, kTkG - 1 - gcx), std::max(gcy, kTkG - 1 - gcy));
       bool need_more = true;
 
@@ -2282,21 +2382,21 @@ struct ScenarioGrid {
             const int32_t gx = __builtin_ctzll(rm);
             rm &= rm - 1ULL;
             if (std::isfinite(tau_f)) {
-              const float clb = tk_cell_min_sq_2d(ref_x, ref_y, ox, oy, gx, gy) * 0.9995f;
-              if (clb > tau_f) continue;
+              const double clb = tk_cell_min_sq_2d(ref_x, ref_y, ox, oy, gx, gy) * 0.9995;
+              if (clb > static_cast<double>(tau_f)) continue;
             }
             scan_cell(gy * kTkG + gx);
           }
         }
         if (static_cast<int32_t>(cand.size()) >= eff_k) {
           compact_cand();
-          const float next_lb = tk_ring_lb_sq_2d(ref_x, ref_y, ox, oy, gcx, gcy, r + 1);
-          if (tau_f < next_lb) need_more = false;
+          const double next_lb = tk_ring_lb_sq_2d(ref_x, ref_y, ox, oy, gcx, gcy, r + 1);
+          if (static_cast<double>(tau_f) < next_lb) need_more = false;
         }
       }
       if (need_more && tko[kTkOverflow + 1] > tko[kTkOverflow]) {
-        const float ov_lb = box_overflow_lb_sq_2d(ref_x, ref_x, ref_y, ref_y, ox, oy);
-        if (!(tau_f < ov_lb)) scan_cell(kTkOverflow);
+        const double ov_lb = box_overflow_lb_sq_2d(ref_x, ref_x, ref_y, ref_y, ox, oy);
+        if (!(static_cast<double>(tau_f) < ov_lb)) scan_cell(kTkOverflow);
       }
       if (static_cast<int32_t>(cand.size()) >= eff_k) {
         compact_cand();
@@ -2482,22 +2582,27 @@ struct ScenarioPathsCache {
     bool best_seg = false;
 
     auto eval_k = [&](int32_t k) {
-      if (k >= L - 1) return;
+      if (k >= L - 1 || !pv[k]) return;
       const bool sv = is_sv(k);
       const bool psv = (k > 0) && is_sv(k - 1);
-      if (!sv && !(pv[k] && !psv)) return;
+      if (!sv && psv) return;
       const double p0x = static_cast<double>(px[k]);
       const double p0y = static_cast<double>(py[k]);
-      const double sx = static_cast<double>(px[k + 1]) - p0x;
-      const double sy = static_cast<double>(py[k + 1]) - p0y;
-      const double sl2 = sx * sx + sy * sy;
-      const bool pos_l = sv && (sl2 > 1e-6);
-      const double inv_l = pos_l ? (1.0 / sl2) : 0.0;
       const double rx = qx - p0x, ry = qy - p0y;
-      double t = (rx * sx + ry * sy) * inv_l;
-      if (t < 0.0) t = 0.0;
-      else if (t > 1.0) t = 1.0;
-      const double dx = rx - t * sx, dy = ry - t * sy;
+      double t = 0.0;
+      double dx = rx, dy = ry;
+      if (sv) {
+        const double sx = static_cast<double>(px[k + 1]) - p0x;
+        const double sy = static_cast<double>(py[k + 1]) - p0y;
+        const double sl2 = sx * sx + sy * sy;
+        if (sl2 > kEpsD) {
+          t = (rx * sx + ry * sy) / sl2;
+          if (t < 0.0) t = 0.0;
+          else if (t > 1.0) t = 1.0;
+          dx = rx - t * sx;
+          dy = ry - t * sy;
+        }
+      }
       double sq = dx * dx + dy * dy;
       if (std::isnan(sq)) sq = -INFINITY;
       if (argmin_better_f64(sq, k, msq, best_k)) {
@@ -2554,11 +2659,12 @@ struct ScenarioPathsCache {
       double dlx = qx - static_cast<double>(px[L - 1]);
       double dly = qy - static_cast<double>(py[L - 1]);
       double lsq = dlx * dlx + dly * dly;
+      if (std::isnan(lsq)) lsq = -INFINITY;
       if (lsq < msq) {
         msq = lsq; best_k = L - 1; best_t = 0.0; best_seg = false;
       }
     }
-    if (best_k == INT32_MAX) {
+    if (best_k == INT32_MAX || msq == INFINITY) {
       out_msq = INFINITY; out_idx = 0; out_t = 0.0; out_is_seg = false;
     } else {
       out_msq = msq; out_idx = best_k; out_t = best_t; out_is_seg = best_seg;
@@ -2719,8 +2825,8 @@ struct ScenarioPathsCache {
           double a11 = static_cast<double>(pa[i1n]);
           end_d_f64[static_cast<size_t>(p)] = seg1 ? (a10 + t1 * (a11 - a10)) : a10;
         } else {
-          start_d[static_cast<size_t>(p)] = pa[(bi_s == INT32_MAX) ? 0 : bi_s];
-          end_d[static_cast<size_t>(p)] = pa[(bi_e == INT32_MAX) ? 0 : bi_e];
+          start_d[static_cast<size_t>(p)] = pa[(bi_s == INT32_MAX || bsq_s == INFINITY) ? 0 : bi_s];
+          end_d[static_cast<size_t>(p)] = pa[(bi_e == INT32_MAX || bsq_e == INFINITY) ? 0 : bi_e];
         }
       }
     }
@@ -2735,6 +2841,19 @@ struct ScenarioPathsCache {
     const float dx = (qx < mnx) ? (mnx - qx) : ((qx > mxx) ? (qx - mxx) : 0.0f);
     const float dy = (qy < mny) ? (mny - qy) : ((qy > mxy) ? (qy - mxy) : 0.0f);
     return (dx * dx + dy * dy) * 0.9995f;
+  }
+
+  inline double path_aabb_lb_sq_f64(int32_t p, double qx, double qy, double pad) const {
+    const PathChunkBBox& bb = path_bb[static_cast<size_t>(p)];
+    if (bb.min_x == INFINITY) return INFINITY;
+    if (!std::isfinite(bb.min_x) || !std::isfinite(qx) || !std::isfinite(qy)) return -INFINITY;
+    const double mnx = static_cast<double>(bb.min_x) - pad;
+    const double mxx = static_cast<double>(bb.max_x) + pad;
+    const double mny = static_cast<double>(bb.min_y) - pad;
+    const double mxy = static_cast<double>(bb.max_y) + pad;
+    const double dx = (qx < mnx) ? (mnx - qx) : ((qx > mxx) ? (qx - mxx) : 0.0);
+    const double dy = (qy < mny) ? (mny - qy) : ((qy > mxy) ? (qy - mxy) : 0.0);
+    return (dx * dx + dy * dy) * 0.9995;
   }
 
   void search_path_math(
@@ -2824,7 +2943,7 @@ struct ScenarioPathsCache {
       }
     }
     out_msq = msq;
-    out_midx = midx;
+    out_midx = (msq == INFINITY || midx == INT32_MAX) ? 0 : midx;
   }
 };
 
@@ -3082,7 +3201,7 @@ static inline void eval_one_step_metrics(
       bool b_is_seg = false;
       for (int32_t p : pcache_b->on_route_paths) {
         if (q_fin && no_nan_p && !pcache_b->has_nonfin_seg[static_cast<size_t>(p)] && std::isfinite(min_on)) {
-          const double lb = static_cast<double>(pcache_b->path_aabb_lb_sq(p, cx, cy, pcache_b->max_seg_len[static_cast<size_t>(p)] + 1e-3f));
+          const double lb = pcache_b->path_aabb_lb_sq_f64(p, cx, cy, static_cast<double>(pcache_b->max_seg_len[static_cast<size_t>(p)]) + 1e-3);
           if (lb > min_on && lb > min_all) continue;
         }
         double msq = INFINITY, pt = 0.0;
@@ -3103,7 +3222,7 @@ static inline void eval_one_step_metrics(
           if (q_fin && no_nan_p && !pcache_b->has_nonfin_seg[static_cast<size_t>(p)]) {
             const double need_bound = std::max(min_all, (cv ? min_off : -INFINITY));
             if (std::isfinite(need_bound)) {
-              const double lb = static_cast<double>(pcache_b->path_aabb_lb_sq(p, cx, cy, pcache_b->max_seg_len[static_cast<size_t>(p)] + 1e-3f));
+              const double lb = pcache_b->path_aabb_lb_sq_f64(p, cx, cy, static_cast<double>(pcache_b->max_seg_len[static_cast<size_t>(p)]) + 1e-3);
               if (lb > need_bound) continue;
             }
           }
@@ -3306,7 +3425,7 @@ static void run_expert_eval_core(const ExpertEvalCoreArgs& a) {
   // Fused L2-hot single-phase execution when B >= 16 (or single-threaded):
   // eliminates inter-phase barrier, keeps ScenarioGrid & ScenarioPathsCache in
   // thread-local L1/L2 cache, and avoids touching B-wide scratch arrays!
-  if (B >= 16 || g_pool.desired_threads <= 1) {
+  if (B >= 16 || g_pool.desired_threads.load(std::memory_order_relaxed) <= 1) {
     struct FusedCtx { const ExpertEvalCoreArgs* a; } fctx{&a};
     g_pool.parallel_for(B, 1, [](void* raw, int b0, int b1) {
       const auto& a = *static_cast<FusedCtx*>(raw)->a;
@@ -3848,7 +3967,7 @@ static void run_expert_eval_core(const ExpertEvalCoreArgs& a) {
        grids.data(), pcaches.data()};
 
   const int total_bs = B * S;
-  const int chunk_bs = std::max(1, std::min(16, total_bs / std::max(1, g_pool.desired_threads * 4)));
+  const int chunk_bs = std::max(1, std::min(16, total_bs / std::max(1, g_pool.desired_threads.load(std::memory_order_relaxed) * 4)));
   g_pool.parallel_for(total_bs, chunk_bs, [](void* raw, int k0, int k1) {
     auto* c = static_cast<Phase2Ctx*>(raw);
     const auto& a = *c->a;
@@ -4095,7 +4214,7 @@ static void run_rollout_metrics_core(const RolloutMetricsCoreArgs& a) {
   } ev{&a, sdc_idx.data(), sdc_lists.data(), active_others.data(), grids.data(), pcaches.data()};
 
   const int total_bs = B * S;
-  const int chunk_bs = std::max(1, std::min(16, total_bs / std::max(1, g_pool.desired_threads * 4)));
+  const int chunk_bs = std::max(1, std::min(16, total_bs / std::max(1, g_pool.desired_threads.load(std::memory_order_relaxed) * 4)));
   g_pool.parallel_for(total_bs, chunk_bs, [](void* raw, int k0, int k1) {
     auto* c = static_cast<EvalCtx*>(raw);
     const auto& a = *c->a;
@@ -4618,7 +4737,7 @@ static PyObject* CpuSession_history_window(CpuSessionObject* self, PyObject* arg
     // cross-channel false sharing, sequential L1-hot writes per scenario); for
     // smaller B, split across (B * 7) channel tasks to keep cores saturated.
     if (B >= 16) {
-      const int n_th = std::max(1, g_pool.desired_threads);
+      const int n_th = std::max(1, g_pool.desired_threads.load(std::memory_order_relaxed));
       const int b_chunk = std::max(1, (B + n_th - 1) / n_th);
       g_pool.parallel_for(B, b_chunk, [](void* raw, int b0, int b1) {
         auto* c = static_cast<WinCtx*>(raw);
@@ -4733,7 +4852,7 @@ static PyObject* CpuSession_history_window(CpuSessionObject* self, PyObject* arg
       }, &ctx);
     } else {
       const int total_bch = B * 7;
-      const int ch_chunk = std::max(1, total_bch / std::max(1, g_pool.desired_threads * 2));
+      const int ch_chunk = std::max(1, total_bch / std::max(1, g_pool.desired_threads.load(std::memory_order_relaxed) * 2));
       g_pool.parallel_for(total_bch, ch_chunk, [](void* raw, int k0, int k1) {
       auto* c = static_cast<WinCtx*>(raw);
       auto* d = c->d;
@@ -5074,7 +5193,7 @@ static PyObject* CpuSession_evaluate_metrics(CpuSessionObject* self, PyObject* a
        kim_max_acc, kim_max_steer, sb_out};
 
   const int total_bs = B * S;
-  const int chunk = std::max(1, std::min(16, total_bs / std::max(1, g_pool.desired_threads * 4)));
+  const int chunk = std::max(1, std::min(16, total_bs / std::max(1, g_pool.desired_threads.load(std::memory_order_relaxed) * 4)));
   g_pool.parallel_for(total_bs, chunk, [](void* raw, int k0, int k1) {
     auto* c = static_cast<EvCtx*>(raw);
     auto* d = c->d;
@@ -5150,7 +5269,7 @@ static PyObject* CpuSession_materialize_sim(CpuSessionObject* self, PyObject* ar
   } ctx{d, out_b};
   const int32_t B = d->B, N = d->N;
   const int total_bn = B * N;
-  const int chunk = std::max(8, total_bn / std::max(1, g_pool.desired_threads * 4));
+  const int chunk = std::max(8, total_bn / std::max(1, g_pool.desired_threads.load(std::memory_order_relaxed) * 4));
   g_pool.parallel_for(total_bn, chunk, [](void* raw, int bn0, int bn1) {
     auto* c = static_cast<MatCtx*>(raw);
     auto* d = c->d;
@@ -5471,12 +5590,12 @@ static PyObject* mod_set_num_threads(PyObject* Py_UNUSED(self), PyObject* args) 
   if (!PyArg_ParseTuple(args, "i", &n)) return nullptr;
   if (n < 1) n = 1;
   if (n > 64) n = 64;
-  g_pool.desired_threads = n;
+  g_pool.desired_threads.store(n, std::memory_order_relaxed);
   Py_RETURN_NONE;
 }
 
 static PyObject* mod_get_num_threads(PyObject* Py_UNUSED(self), PyObject* Py_UNUSED(ignored)) {
-  return PyLong_FromLong(g_pool.desired_threads);
+  return PyLong_FromLong(g_pool.desired_threads.load(std::memory_order_relaxed));
 }
 
 static PyObject* mod_shutdown_pool(PyObject* Py_UNUSED(self), PyObject* Py_UNUSED(ignored)) {
@@ -5522,6 +5641,22 @@ static struct PyModuleDef cpu_eval_module = {
     nullptr, nullptr, nullptr, nullptr,
 };
 
+#if WM_CPU_HAVE_POSIX
+static std::once_flag g_atfork_once;
+static void waymax_atfork_prepare() {
+  g_pool.atfork_prepare();
+  g_ffi_scratch.lock();
+}
+static void waymax_atfork_parent() {
+  g_ffi_scratch.unlock();
+  g_pool.atfork_parent();
+}
+static void waymax_atfork_child() {
+  pthread_mutex_init(&g_ffi_scratch.mu, nullptr);
+  g_pool.atfork_child();
+}
+#endif
+
 }  // namespace
 
 PyMODINIT_FUNC PyInit__cpu_eval_c(void) {
@@ -5529,6 +5664,11 @@ PyMODINIT_FUNC PyInit__cpu_eval_c(void) {
   __builtin_cpu_init();
   g_has_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
   g_has_fma = __builtin_cpu_supports("fma") ? 1 : 0;
+#endif
+#if WM_CPU_HAVE_POSIX
+  std::call_once(g_atfork_once, []() {
+    pthread_atfork(waymax_atfork_prepare, waymax_atfork_parent, waymax_atfork_child);
+  });
 #endif
   if (PyType_Ready(&CpuSessionType) < 0) return nullptr;
   PyObject* m = PyModule_Create(&cpu_eval_module);

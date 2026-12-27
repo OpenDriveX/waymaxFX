@@ -51,10 +51,11 @@ static int g_scen_has_avx2 = 0;
 #endif
 
 #define MAX_T 91
-#define MAX_TRACKS_CAP 2048
-#define MAX_FEATS_CAP 4096
-#define MAX_PTS_TMP 262144
-#define MAX_TL_CAP 256
+#define INIT_TRACKS_CAP 2048
+#define INIT_FEATS_CAP 4096
+#define INIT_PTS_CAP 262144
+#define INIT_TL_CAP 256
+#define INIT_OOI_CAP 256
 #define PI_F 3.14159265358979323846f
 #define TWO_PI_F 6.28318530717958647692f
 
@@ -101,6 +102,12 @@ typedef struct {
   uint8_t *ttp_flag;
   IdxDist *ord;
   int32_t *chosen;
+  int32_t *ooi_ids;
+  int tracks_cap;
+  int feats_cap;
+  int pts_cap;
+  int tl_cap;
+  int ooi_cap;
   /* Reusable pre-faulted per-worker record read buffer (zero mmap page faults) */
   uint8_t *rec_buf;
   size_t rec_cap;
@@ -108,19 +115,25 @@ typedef struct {
 
 static int scratch_init(WorkerScratch *s) {
   memset(s, 0, sizeof(*s));
-  s->tracks = (TmpTrack *)malloc(sizeof(TmpTrack) * MAX_TRACKS_CAP);
-  s->feats = (TmpFeat *)malloc(sizeof(TmpFeat) * MAX_FEATS_CAP);
-  s->pts_x = (float *)malloc(sizeof(float) * MAX_PTS_TMP);
-  s->pts_y = (float *)malloc(sizeof(float) * MAX_PTS_TMP);
-  s->pts_z = (float *)malloc(sizeof(float) * MAX_PTS_TMP);
-  s->tls = (TmpTL *)malloc(sizeof(TmpTL) * MAX_TL_CAP);
-  s->ttp_flag = (uint8_t *)malloc(MAX_TRACKS_CAP);
-  s->ord = (IdxDist *)malloc(sizeof(IdxDist) * MAX_TRACKS_CAP);
-  s->chosen = (int32_t *)malloc(sizeof(int32_t) * MAX_TRACKS_CAP);
+  s->tracks_cap = INIT_TRACKS_CAP;
+  s->feats_cap = INIT_FEATS_CAP;
+  s->pts_cap = INIT_PTS_CAP;
+  s->tl_cap = INIT_TL_CAP;
+  s->ooi_cap = INIT_OOI_CAP;
+  s->tracks = (TmpTrack *)malloc(sizeof(TmpTrack) * (size_t)s->tracks_cap);
+  s->feats = (TmpFeat *)malloc(sizeof(TmpFeat) * (size_t)s->feats_cap);
+  s->pts_x = (float *)malloc(sizeof(float) * (size_t)s->pts_cap);
+  s->pts_y = (float *)malloc(sizeof(float) * (size_t)s->pts_cap);
+  s->pts_z = (float *)malloc(sizeof(float) * (size_t)s->pts_cap);
+  s->tls = (TmpTL *)malloc(sizeof(TmpTL) * (size_t)s->tl_cap);
+  s->ttp_flag = (uint8_t *)malloc((size_t)s->tracks_cap);
+  s->ord = (IdxDist *)malloc(sizeof(IdxDist) * (size_t)s->tracks_cap);
+  s->chosen = (int32_t *)malloc(sizeof(int32_t) * (size_t)s->tracks_cap);
+  s->ooi_ids = (int32_t *)malloc(sizeof(int32_t) * (size_t)s->ooi_cap);
   s->rec_cap = 4ULL << 20;
   s->rec_buf = (uint8_t *)malloc(s->rec_cap);
   if (!s->tracks || !s->feats || !s->pts_x || !s->pts_y || !s->pts_z ||
-      !s->tls || !s->ttp_flag || !s->ord || !s->chosen || !s->rec_buf) {
+      !s->tls || !s->ttp_flag || !s->ord || !s->chosen || !s->ooi_ids || !s->rec_buf) {
     return -1;
   }
   /* Pre-fault worker buffers once so hot decode loops incur zero minor faults. */
@@ -138,12 +151,103 @@ static void scratch_free(WorkerScratch *s) {
   free(s->ttp_flag);
   free(s->ord);
   free(s->chosen);
+  free(s->ooi_ids);
   free(s->rec_buf);
   memset(s, 0, sizeof(*s));
 }
 
+static int scratch_ensure_tracks(WorkerScratch *s, int need, int zero_new_ttp) {
+  if (need <= s->tracks_cap) return 0;
+  int old_cap = s->tracks_cap;
+  int cap = old_cap ? old_cap : INIT_TRACKS_CAP;
+  while (cap < need) {
+    if (cap > (1 << 28)) return -1;
+    cap *= 2;
+  }
+  TmpTrack *nt = (TmpTrack *)realloc(s->tracks, sizeof(TmpTrack) * (size_t)cap);
+  if (!nt) return -1;
+  s->tracks = nt;
+  uint8_t *nf = (uint8_t *)realloc(s->ttp_flag, (size_t)cap);
+  if (!nf) return -1;
+  if (zero_new_ttp && cap > old_cap) {
+    memset(nf + old_cap, 0, (size_t)(cap - old_cap));
+  }
+  s->ttp_flag = nf;
+  IdxDist *no = (IdxDist *)realloc(s->ord, sizeof(IdxDist) * (size_t)cap);
+  if (!no) return -1;
+  s->ord = no;
+  int32_t *nc = (int32_t *)realloc(s->chosen, sizeof(int32_t) * (size_t)cap);
+  if (!nc) return -1;
+  s->chosen = nc;
+  s->tracks_cap = cap;
+  return 0;
+}
+
+static int scratch_ensure_feats(WorkerScratch *s, int need) {
+  if (need <= s->feats_cap) return 0;
+  int cap = s->feats_cap ? s->feats_cap : INIT_FEATS_CAP;
+  while (cap < need) {
+    if (cap > (1 << 28)) return -1;
+    cap *= 2;
+  }
+  TmpFeat *nf = (TmpFeat *)realloc(s->feats, sizeof(TmpFeat) * (size_t)cap);
+  if (!nf) return -1;
+  s->feats = nf;
+  s->feats_cap = cap;
+  return 0;
+}
+
+static int scratch_ensure_pts(WorkerScratch *s, int need) {
+  if (need <= s->pts_cap) return 0;
+  int cap = s->pts_cap ? s->pts_cap : INIT_PTS_CAP;
+  while (cap < need) {
+    if (cap > (1 << 29)) return -1;
+    cap *= 2;
+  }
+  float *nx = (float *)realloc(s->pts_x, sizeof(float) * (size_t)cap);
+  if (!nx) return -1;
+  s->pts_x = nx;
+  float *ny = (float *)realloc(s->pts_y, sizeof(float) * (size_t)cap);
+  if (!ny) return -1;
+  s->pts_y = ny;
+  float *nz = (float *)realloc(s->pts_z, sizeof(float) * (size_t)cap);
+  if (!nz) return -1;
+  s->pts_z = nz;
+  s->pts_cap = cap;
+  return 0;
+}
+
+static int scratch_ensure_tl(WorkerScratch *s, int need) {
+  if (need <= s->tl_cap) return 0;
+  int cap = s->tl_cap ? s->tl_cap : INIT_TL_CAP;
+  while (cap < need) {
+    if (cap > (1 << 26)) return -1;
+    cap *= 2;
+  }
+  TmpTL *ntl = (TmpTL *)realloc(s->tls, sizeof(TmpTL) * (size_t)cap);
+  if (!ntl) return -1;
+  s->tls = ntl;
+  s->tl_cap = cap;
+  return 0;
+}
+
+static int scratch_ensure_ooi(WorkerScratch *s, int need) {
+  if (need <= s->ooi_cap) return 0;
+  int cap = s->ooi_cap ? s->ooi_cap : INIT_OOI_CAP;
+  while (cap < need) {
+    if (cap > (1 << 26)) return -1;
+    cap *= 2;
+  }
+  int32_t *no = (int32_t *)realloc(s->ooi_ids, sizeof(int32_t) * (size_t)cap);
+  if (!no) return -1;
+  s->ooi_ids = no;
+  s->ooi_cap = cap;
+  return 0;
+}
+
 static int scratch_reserve_rec(WorkerScratch *s, size_t need_bytes) {
   if (need_bytes <= s->rec_cap) return 0;
+  if (need_bytes > (SIZE_MAX >> 1)) return -1;
   size_t cap = s->rec_cap ? s->rec_cap : (4ULL << 20);
   while (cap < need_bytes) cap *= 2;
   uint8_t *nb = (uint8_t *)realloc(s->rec_buf, cap);
@@ -191,16 +295,28 @@ static inline float read_f32(const uint8_t *p) {
   return v;
 }
 
+static inline size_t safe_sub_end(size_t pos, uint64_t ln, size_t end) {
+  if (ln > (uint64_t)(end - pos)) return end;
+  return pos + (size_t)ln;
+}
+
+static inline int32_t ts_sec_to_i32_us(double sec) {
+  double us = sec * 1e6;
+  if (!isfinite(us) || us < -9.0e18 || us > 9.0e18) return 0;
+  int64_t v = llround(us);
+  return (int32_t)(uint32_t)v;
+}
+
 static inline void skip_field(const uint8_t *buf, size_t end, size_t *pos, uint32_t wt) {
   if (wt == 0) {
     (void)read_varint(buf, end, pos);
   } else if (wt == 1) {
-    *pos = (*pos + 8 <= end) ? (*pos + 8) : end;
+    *pos = (end - *pos >= 8) ? (*pos + 8) : end;
   } else if (wt == 2) {
     uint64_t ln = read_varint(buf, end, pos);
-    *pos = (*pos + (size_t)ln <= end) ? (*pos + (size_t)ln) : end;
+    *pos = safe_sub_end(*pos, ln, end);
   } else if (wt == 5) {
-    *pos = (*pos + 4 <= end) ? (*pos + 4) : end;
+    *pos = (end - *pos >= 4) ? (*pos + 4) : end;
   } else {
     *pos = end;
   }
@@ -373,11 +489,11 @@ static void decode_track(const uint8_t *buf, size_t len, TmpTrack *tr) {
       tr->obj_type = (int32_t)read_varint(buf, len, &pos);
     } else if (fn == 3 && wt == 2) {
       uint64_t ln = read_varint(buf, len, &pos);
-      if (pos + (size_t)ln <= len && t_idx < MAX_T) {
+      if (ln <= (uint64_t)(len - pos) && t_idx < MAX_T) {
         decode_object_state(buf + pos, (size_t)ln, tr, t_idx);
       }
       t_idx++;
-      pos = (pos + (size_t)ln <= len) ? (pos + (size_t)ln) : len;
+      pos = safe_sub_end(pos, ln, len);
     } else {
       skip_field(buf, len, &pos, wt);
     }
@@ -477,17 +593,18 @@ __attribute__((target("avx2")))
 static float min_dist2_avx2(const float *px, const float *py, int cnt, float sx, float sy) {
   __m256 vsx = _mm256_set1_ps(sx);
   __m256 vsy = _mm256_set1_ps(sy);
-  __m256 vmin = _mm256_set1_ps(1e30f);
+  __m256 vmin = _mm256_set1_ps(INFINITY);
   int k = 0;
   for (; k + 8 <= cnt; k += 8) {
     __m256 dx = _mm256_sub_ps(_mm256_loadu_ps(px + k), vsx);
     __m256 dy = _mm256_sub_ps(_mm256_loadu_ps(py + k), vsy);
     __m256 d2 = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy));
-    vmin = _mm256_min_ps(vmin, d2);
+    /* x86 vminps(a, b) = (a < b) ? a : b -> passing d2 first preserves vmin on NaN! */
+    vmin = _mm256_min_ps(d2, vmin);
   }
   float tmp[8];
   _mm256_storeu_ps(tmp, vmin);
-  float md2 = 1e30f;
+  float md2 = INFINITY;
   for (int j = 0; j < 8; ++j) {
     if (tmp[j] < md2) md2 = tmp[j];
   }
@@ -506,7 +623,7 @@ static inline float min_dist2_pts(const float *px, const float *py, int cnt, flo
     return min_dist2_avx2(px, py, cnt, sx, sy);
   }
 #endif
-  float md2 = 1e30f;
+  float md2 = INFINITY;
   for (int k = 0; k < cnt; ++k) {
     float dx = px[k] - sx, dy = py[k] - sy;
     float d2 = dx * dx + dy * dy;
@@ -524,7 +641,7 @@ typedef struct {
   int sdc_idx;
   int cur_t;
   int n_ooi;
-  int32_t ooi_ids[256];
+  int32_t *ooi_ids;
   int32_t ts_us[MAX_T];
   char sid[64];
   int32_t *chosen;
@@ -535,6 +652,10 @@ static void parse_scenario_to_scratch(
     const uint8_t *buf, size_t len,
     int max_obj, int max_tl,
     WorkerScratch *ws, ParsedMeta *pm) {
+  int eff_max_tl = (max_tl > 0) ? max_tl : 0;
+  if (eff_max_tl > ws->tl_cap) {
+    if (scratch_ensure_tl(ws, eff_max_tl) != 0) eff_max_tl = ws->tl_cap;
+  }
   TmpTrack *tracks = ws->tracks;
   TmpFeat *feats = ws->feats;
   float *pts_x = ws->pts_x;
@@ -543,8 +664,6 @@ static void parse_scenario_to_scratch(
   TmpTL *tls = ws->tls;
   uint8_t *ttp_flag = ws->ttp_flag;
 
-  int eff_max_tl = (max_tl < MAX_TL_CAP) ? max_tl : MAX_TL_CAP;
-  if (eff_max_tl < 0) eff_max_tl = 0;
   if (eff_max_tl > 0) {
     memset(tls, 0, sizeof(TmpTL) * (size_t)eff_max_tl);
   }
@@ -588,10 +707,10 @@ static void parse_scenario_to_scratch(
         all_feats_used_pre_sdc = 0;
       }
       const float sx_pre = pre_sdc_x0, sy_pre = pre_sdc_y0;
-      float f_md2 = 1e30f;
+      float f_md2 = INFINITY;
 
       uint64_t ln = read_varint(buf, len, &pos);
-      size_t sub_end = (pos + (size_t)ln <= len) ? (pos + (size_t)ln) : len;
+      size_t sub_end = safe_sub_end(pos, ln, len);
       int32_t fid = -1, wm_type = -1;
       int pt_start = n_pts;
       size_t sp = pos;
@@ -603,7 +722,7 @@ static void parse_scenario_to_scratch(
         } else if ((sfn == 3 || sfn == 4 || sfn == 5 || sfn == 7 ||
                     sfn == 8 || sfn == 9 || sfn == 10) && swt == 2) {
           uint64_t mln = read_varint(buf, sub_end, &sp);
-          size_t mend = (sp + (size_t)mln <= sub_end) ? (sp + (size_t)mln) : sub_end;
+          size_t mend = safe_sub_end(sp, mln, sub_end);
           size_t mp = sp;
           int subtype = 0;
           if (sfn == 7) wm_type = 17;
@@ -613,13 +732,19 @@ static void parse_scenario_to_scratch(
           uint8_t expected_pt_tag = (sfn == 3) ? 0x42u
               : ((sfn == 4 || sfn == 5 || sfn == 7) ? 0x12u : 0x0Au);
           while (mp < mend) {
+            /* Ensure room for fast 29-byte stride loop if near pts_cap. */
+            if (ws->pts_cap - n_pts < 2) {
+              if (scratch_ensure_pts(ws, n_pts + 64) == 0) {
+                pts_x = ws->pts_x; pts_y = ws->pts_y; pts_z = ws->pts_z;
+              }
+            }
             /* Ultra-fast contiguous 29-byte MapPoint stride loop (2x unrolled) + fused min_dist2. */
             const uint8_t *p = buf + mp;
             const uint8_t *pend = buf + mend;
             float *px = pts_x + n_pts;
             float *py = pts_y + n_pts;
             float *pz = pts_z + n_pts;
-            int rem_pts = MAX_PTS_TMP - n_pts;
+            int rem_pts = ws->pts_cap - n_pts;
             while (p + 58 <= pend && rem_pts >= 2 &&
                    p[0] == expected_pt_tag && p[1] == 27u &&
                    p[2] == 0x09u && p[11] == 0x11u && p[20] == 0x19u &&
@@ -659,6 +784,10 @@ static void parse_scenario_to_scratch(
             n_pts = (int)(px - pts_x);
             mp = (size_t)(p - buf);
             if (mp >= mend) break;
+            if (rem_pts == 0 && scratch_ensure_pts(ws, n_pts + 64) == 0) {
+              pts_x = ws->pts_x; pts_y = ws->pts_y; pts_z = ws->pts_z;
+              continue;
+            }
             uint64_t mtag = read_varint(buf, mend, &mp);
             uint32_t mfn = (uint32_t)(mtag >> 3), mwt = (uint32_t)(mtag & 7u);
             int is_pt = 0;
@@ -671,16 +800,21 @@ static void parse_scenario_to_scratch(
             else skip_field(buf, mend, &mp, mwt);
             if (is_pt) {
               uint64_t pln = read_varint(buf, mend, &mp);
-              if (mp + (size_t)pln <= mend && n_pts < MAX_PTS_TMP) {
-                float x0, y0, z0;
-                decode_map_point(buf + mp, (size_t)pln, &x0, &y0, &z0);
-                pts_x[n_pts] = x0; pts_y[n_pts] = y0; pts_z[n_pts] = z0;
-                float dx0 = x0 - sx_pre, dy0 = y0 - sy_pre;
-                float d20 = dx0 * dx0 + dy0 * dy0;
-                if (d20 < f_md2) f_md2 = d20;
-                n_pts++;
+              if (pln <= (uint64_t)(mend - mp)) {
+                if (n_pts >= ws->pts_cap && scratch_ensure_pts(ws, n_pts + 1) == 0) {
+                  pts_x = ws->pts_x; pts_y = ws->pts_y; pts_z = ws->pts_z;
+                }
+                if (n_pts < ws->pts_cap) {
+                  float x0, y0, z0;
+                  decode_map_point(buf + mp, (size_t)pln, &x0, &y0, &z0);
+                  pts_x[n_pts] = x0; pts_y[n_pts] = y0; pts_z[n_pts] = z0;
+                  float dx0 = x0 - sx_pre, dy0 = y0 - sy_pre;
+                  float d20 = dx0 * dx0 + dy0 * dy0;
+                  if (d20 < f_md2) f_md2 = d20;
+                  n_pts++;
+                }
               }
-              mp = (mp + (size_t)pln <= mend) ? (mp + (size_t)pln) : mend;
+              mp = safe_sub_end(mp, pln, mend);
             }
           }
           if (sfn == 3) wm_type = (subtype >= 0 && subtype <= 3) ? subtype : 2;
@@ -691,27 +825,38 @@ static void parse_scenario_to_scratch(
           skip_field(buf, sub_end, &sp, swt);
         }
       }
-      if (wm_type >= 0 && n_pts > pt_start && n_feats < MAX_FEATS_CAP) {
-        TmpFeat *f = &feats[n_feats++];
-        f->id = fid;
-        f->wm_type = wm_type;
-        f->pt_off = pt_start;
-        f->pt_cnt = n_pts - pt_start;
-        f->priority = (wm_type == 15 || wm_type == 16) ? 0
-            : ((wm_type >= 1 && wm_type <= 3) ? 1 : 2);
-        f->min_dist2 = f_md2;
+      if (wm_type >= 0 && n_pts > pt_start) {
+        if (n_feats >= ws->feats_cap && scratch_ensure_feats(ws, n_feats + 1) == 0) {
+          feats = ws->feats;
+        }
+        if (n_feats < ws->feats_cap) {
+          TmpFeat *f = &feats[n_feats++];
+          f->id = fid;
+          f->wm_type = wm_type;
+          f->pt_off = pt_start;
+          f->pt_cnt = n_pts - pt_start;
+          f->priority = (wm_type == 15 || wm_type == 16) ? 0
+              : ((wm_type >= 1 && wm_type <= 3) ? 1 : 2);
+          f->min_dist2 = f_md2;
+        }
       }
       pos = sub_end;
     } else if (fn == 2 && wt == 2) {
       /* Hot path (24.9% of bytes): Track */
       uint64_t ln = read_varint(buf, len, &pos);
-      if (pos + (size_t)ln <= len && n_tracks < MAX_TRACKS_CAP) {
-        decode_track(buf + pos, (size_t)ln, &tracks[n_tracks++]);
+      if (ln <= (uint64_t)(len - pos)) {
+        if (n_tracks >= ws->tracks_cap && scratch_ensure_tracks(ws, n_tracks + 1, max_ttp_set) == 0) {
+          tracks = ws->tracks;
+          ttp_flag = ws->ttp_flag;
+        }
+        if (n_tracks < ws->tracks_cap) {
+          decode_track(buf + pos, (size_t)ln, &tracks[n_tracks++]);
+        }
       }
-      pos = (pos + (size_t)ln <= len) ? (pos + (size_t)ln) : len;
+      pos = safe_sub_end(pos, ln, len);
     } else if (fn == 7 && wt == 2) {
       uint64_t ln = read_varint(buf, len, &pos);
-      size_t sub_end = (pos + (size_t)ln <= len) ? (pos + (size_t)ln) : len;
+      size_t sub_end = safe_sub_end(pos, ln, len);
       if (tl_t < MAX_T) {
         size_t sp = pos;
         while (sp < sub_end) {
@@ -719,7 +864,7 @@ static void parse_scenario_to_scratch(
           uint32_t sfn = (uint32_t)(stag >> 3), swt = (uint32_t)(stag & 7u);
           if (sfn == 1 && swt == 2) {
             uint64_t lln = read_varint(buf, sub_end, &sp);
-            size_t lend = (sp + (size_t)lln <= sub_end) ? (sp + (size_t)lln) : sub_end;
+            size_t lend = safe_sub_end(sp, lln, sub_end);
             int32_t lid = -1, st = 0;
             float sx = 0.0f, sy = 0.0f, sz = 0.0f;
             size_t lp = sp;
@@ -730,8 +875,8 @@ static void parse_scenario_to_scratch(
               else if (lfn == 2 && lwt == 0) st = (int32_t)read_varint(buf, lend, &lp);
               else if (lfn == 3 && lwt == 2) {
                 uint64_t pln = read_varint(buf, lend, &lp);
-                if (lp + (size_t)pln <= lend) decode_map_point(buf + lp, (size_t)pln, &sx, &sy, &sz);
-                lp = (lp + (size_t)pln <= lend) ? (lp + (size_t)pln) : lend;
+                if (pln <= (uint64_t)(lend - lp)) decode_map_point(buf + lp, (size_t)pln, &sx, &sy, &sz);
+                lp = safe_sub_end(lp, pln, lend);
               } else skip_field(buf, lend, &lp, lwt);
             }
             if (lid >= 0) {
@@ -754,52 +899,62 @@ static void parse_scenario_to_scratch(
       }
       tl_t++;
       pos = sub_end;
-    } else if (fn == 1 && wt == 1 && pos + 8 <= len) {
-      if (n_ts < MAX_T) pm->ts_us[n_ts++] = (int32_t)llround(read_f64(buf + pos) * 1e6);
+    } else if (fn == 1 && wt == 1 && len - pos >= 8) {
+      if (n_ts < MAX_T) pm->ts_us[n_ts++] = ts_sec_to_i32_us(read_f64(buf + pos));
       pos += 8;
     } else if (fn == 1 && wt == 2) {
       uint64_t ln = read_varint(buf, len, &pos);
-      size_t cnt = (size_t)(ln / 8);
-      for (size_t k = 0; k < cnt && pos + 8 <= len; ++k) {
-        if (n_ts < MAX_T) pm->ts_us[n_ts++] = (int32_t)llround(read_f64(buf + pos) * 1e6);
+      size_t sub_end = safe_sub_end(pos, ln, len);
+      while (sub_end - pos >= 8) {
+        if (n_ts < MAX_T) pm->ts_us[n_ts++] = ts_sec_to_i32_us(read_f64(buf + pos));
         pos += 8;
       }
+      pos = sub_end;
     } else if (fn == 4 && wt == 0) {
       int32_t oid = (int32_t)(read_varint(buf, len, &pos) & 0x7FFFFFFFu);
-      if (n_ooi < 256) pm->ooi_ids[n_ooi++] = oid;
+      if (n_ooi >= ws->ooi_cap) (void)scratch_ensure_ooi(ws, n_ooi + 1);
+      if (n_ooi < ws->ooi_cap) ws->ooi_ids[n_ooi++] = oid;
     } else if (fn == 4 && wt == 2) {
       uint64_t ln = read_varint(buf, len, &pos);
-      size_t end_sub = (pos + (size_t)ln <= len) ? (pos + (size_t)ln) : len;
+      size_t end_sub = safe_sub_end(pos, ln, len);
       while (pos < end_sub) {
         int32_t oid = (int32_t)(read_varint(buf, end_sub, &pos) & 0x7FFFFFFFu);
-        if (n_ooi < 256) pm->ooi_ids[n_ooi++] = oid;
+        if (n_ooi >= ws->ooi_cap) (void)scratch_ensure_ooi(ws, n_ooi + 1);
+        if (n_ooi < ws->ooi_cap) ws->ooi_ids[n_ooi++] = oid;
       }
     } else if (fn == 5 && wt == 2) {
       uint64_t ln = read_varint(buf, len, &pos);
-      size_t cp = (size_t)ln < 63 ? (size_t)ln : 63;
-      if (pos + (size_t)ln <= len) {
+      if (ln <= (uint64_t)(len - pos)) {
+        size_t cp = (size_t)ln < 63 ? (size_t)ln : 63;
         memcpy(pm->sid, buf + pos, cp);
         pm->sid[cp] = '\0';
       }
-      pos = (pos + (size_t)ln <= len) ? (pos + (size_t)ln) : len;
+      pos = safe_sub_end(pos, ln, len);
     } else if (fn == 6 && wt == 0) {
       sdc_idx = (int)read_varint(buf, len, &pos);
     } else if (fn == 10 && wt == 0) {
       cur_t = (int)read_varint(buf, len, &pos);
     } else if (fn == 11 && wt == 2) {
       uint64_t ln = read_varint(buf, len, &pos);
-      size_t sub_end = (pos + (size_t)ln <= len) ? (pos + (size_t)ln) : len;
+      size_t sub_end = safe_sub_end(pos, ln, len);
       size_t sp = pos;
       if (max_ttp_set == 0) {
-        memset(ttp_flag, 0, MAX_TRACKS_CAP);
+        memset(ttp_flag, 0, (size_t)ws->tracks_cap);
         max_ttp_set = 1;
       }
       while (sp < sub_end) {
         uint64_t stag = read_varint(buf, sub_end, &sp);
         uint32_t sfn = (uint32_t)(stag >> 3), swt = (uint32_t)(stag & 7u);
         if (sfn == 1 && swt == 0) {
-          int ti = (int)read_varint(buf, sub_end, &sp);
-          if (ti >= 0 && ti < MAX_TRACKS_CAP) ttp_flag[ti] = 1;
+          uint64_t ti_u = read_varint(buf, sub_end, &sp);
+          if (ti_u < (1ULL << 26)) {
+            int ti = (int)ti_u;
+            if (ti >= ws->tracks_cap && scratch_ensure_tracks(ws, ti + 1, 1) == 0) {
+              tracks = ws->tracks;
+              ttp_flag = ws->ttp_flag;
+            }
+            if (ti >= 0 && ti < ws->tracks_cap) ttp_flag[ti] = 1;
+          }
         } else skip_field(buf, sub_end, &sp, swt);
       }
       pos = sub_end;
@@ -821,11 +976,14 @@ static void parse_scenario_to_scratch(
     }
   }
 
-  int eff_max_obj = (max_obj < MAX_TRACKS_CAP) ? max_obj : MAX_TRACKS_CAP;
-  if (eff_max_obj < 0) eff_max_obj = 0;
+  int eff_max_obj = (max_obj > 0) ? max_obj : 0;
+  if (eff_max_obj > ws->tracks_cap) eff_max_obj = ws->tracks_cap;
   pm->chosen = ws->chosen;
+  pm->ooi_ids = ws->ooi_ids;
   int n_chosen = 0;
-  if (n_tracks <= eff_max_obj) {
+  if (eff_max_obj <= 0) {
+    n_chosen = 0;
+  } else if (n_tracks <= eff_max_obj) {
     for (int i = 0; i < n_tracks; ++i) pm->chosen[n_chosen++] = i;
   } else {
     pm->chosen[n_chosen++] = sdc_idx;
@@ -1280,9 +1438,8 @@ static void decode_one_to_dense(
         if (has_prev) {
           float dx = cx - px_prev, dy = cy - py_prev, dz = cz - pz_prev;
           float seg = sqrtf(dx * dx + dy * dy);
-          int n_sub = (int)ceilf(seg / 0.5f);
-          if (n_sub < 1) n_sub = 1;
-          if (n_sub > 8) n_sub = 8;
+          float raw_sub = ceilf(seg / 0.5f);
+          int n_sub = (!(raw_sub >= 1.0f)) ? 1 : ((raw_sub >= 8.0f) ? 8 : (int)raw_sub);
           for (int s = 1; s <= n_sub && p_cur < pts_per_path; ++s) {
             float a = (float)s / (float)n_sub;
             arc += seg / (float)n_sub;
@@ -1516,7 +1673,11 @@ static void execute_worker_slice(ScenarioReaderObject *self, int wid) {
                 job->cap_f32, job->cap_i32, job->cap_u8,
                 &job->cur_f32, &job->cur_i32, &job->cur_u8,
                 &job->overflow) != 0) {
+#if defined(__GNUC__) || defined(__clang__)
+          __atomic_store_n(&job->err, -1, __ATOMIC_RELEASE);
+#else
           job->err = -1;
+#endif
           return;
         }
       }
@@ -1537,7 +1698,11 @@ static void execute_worker_slice(ScenarioReaderObject *self, int wid) {
       for (int i = i0; i < i1; ++i) {
         const uint8_t *raw = load_span(&job->spans[i], ws);
         if (!raw) {
+#if defined(__GNUC__) || defined(__clang__)
+          __atomic_store_n(&job->err, -1, __ATOMIC_RELEASE);
+#else
           job->err = -1;
+#endif
           return;
         }
         decode_one_to_dense(
@@ -1730,14 +1895,14 @@ static int gather_batch_spans(ScenarioReaderObject *self, int B, int pad_last) {
       self->cur_pos = 0;
     }
     if (self->eof) break;
-    if (self->cur_pos + 12 > self->cur_shard.size) return -3;
+    if (self->cur_shard.size < 16 || self->cur_pos > self->cur_shard.size - 16) return -3;
     uint64_t rlen = 0;
 #if WAYMAX_HAVE_POSIX
     if (self->cur_shard.fd >= 0) {
       if (pread_full(self->cur_shard.fd, (uint8_t *)&rlen, 8, self->cur_pos) != 0) {
         return -3;
       }
-      if (self->cur_pos + 16 + (size_t)rlen > self->cur_shard.size) return -3;
+      if (rlen > (uint64_t)(self->cur_shard.size - self->cur_pos - 16)) return -3;
       self->spans[count].fd = self->cur_shard.fd;
       self->spans[count].ptr = NULL;
       self->spans[count].file_off = self->cur_pos + 12;
@@ -1747,7 +1912,7 @@ static int gather_batch_spans(ScenarioReaderObject *self, int B, int pad_last) {
     {
       const uint8_t *base = (const uint8_t *)self->cur_shard.base;
       memcpy(&rlen, base + self->cur_pos, 8);
-      if (self->cur_pos + 16 + (size_t)rlen > self->cur_shard.size) return -3;
+      if (rlen > (uint64_t)(self->cur_shard.size - self->cur_pos - 16)) return -3;
       self->spans[count].fd = -1;
       self->spans[count].ptr = base + self->cur_pos + 12;
       self->spans[count].file_off = 0;

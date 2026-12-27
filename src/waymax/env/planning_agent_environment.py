@@ -18,6 +18,7 @@ from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from dm_env import specs
 
 from waymax import _cpu_kernels as _cpuk
@@ -70,6 +71,11 @@ def _check_fused_sdc_cuda_eligibility(
       or state.sim_trajectory.num_objects <= 0
       or state.sim_trajectory.num_timesteps < 1
       or state.timestep.shape not in ((), state.shape)
+  ):
+    return False, 0, (), 0.1, 10.4, 0.3
+  is_sdc = state.object_metadata.is_sdc
+  if not isinstance(is_sdc, jax.core.Tracer) and bool(
+      np.any(np.sum(np.asarray(is_sdc), axis=-1) > 1)
   ):
     return False, 0, (), 0.1, 10.4, 0.3
 
@@ -189,6 +195,11 @@ def _check_fused_sdc_cpu_eligibility(
       state.sim_trajectory.num_objects <= 0
       or state.sim_trajectory.num_timesteps < 1
       or state.timestep.shape not in ((), state.shape)
+  ):
+    return False, 0, (), 0.1, 10.4, 0.3
+  is_sdc = state.object_metadata.is_sdc
+  if not isinstance(is_sdc, jax.core.Tracer) and bool(
+      np.any(np.sum(np.asarray(is_sdc), axis=-1) > 1)
   ):
     return False, 0, (), 0.1, 10.4, 0.3
 
@@ -834,23 +845,41 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
           )
           if all(k in sdc_safe for k in reward_cfg):
             if not reward_cfg:
-              return jnp.zeros(state.shape, dtype=jnp.bool_)
-            metric_vals: dict[str, metrics.MetricResult] = {}
-            missing: list[str] = []
-            for k in reward_cfg:
-              if raw_metrics is not None and k in raw_metrics:
-                metric_vals[k] = raw_metrics[k]
-              else:
-                missing.append(k)
-            if missing:
-              metric_vals.update(
-                  self._compute_metrics_impl(state, metrics_to_run=tuple(missing))
+              return jnp.zeros(state.shape, dtype=jnp.float32)
+
+            def _fast_sdc_reward():
+              metric_vals: dict[str, metrics.MetricResult] = {}
+              missing: list[str] = []
+              for k in reward_cfg:
+                if raw_metrics is not None and k in raw_metrics:
+                  metric_vals[k] = raw_metrics[k]
+                else:
+                  missing.append(k)
+              if missing:
+                metric_vals.update(
+                    self._compute_metrics_impl(state, metrics_to_run=tuple(missing))
+                )
+              has_sdc = jnp.any(state.object_metadata.is_sdc, axis=-1)
+              reward = jnp.zeros(state.shape, dtype=jnp.float32)
+              for name, weight in reward_cfg.items():
+                reward = reward + (metric_vals[name].masked_value() * has_sdc) * weight
+              return reward
+
+            def _multi_sdc_reward():
+              agent_mask = datatypes.get_control_mask(
+                  state.object_metadata, self.config.controlled_object
               )
-            has_sdc = jnp.any(state.object_metadata.is_sdc, axis=-1)
-            reward = jnp.zeros(state.shape, dtype=jnp.float32)
-            for name, weight in reward_cfg.items():
-              reward = reward + (metric_vals[name].masked_value() * has_sdc) * weight
-            return reward
+              multi_agent_reward = self._reward_function.compute(
+                  state, action, agent_mask
+              )
+              return datatypes.select_by_onehot(
+                  multi_agent_reward, state.object_metadata.is_sdc, keepdims=False
+              )
+
+            has_multi_sdc = jnp.any(
+                jnp.sum(state.object_metadata.is_sdc.astype(jnp.int32), axis=-1) > 1
+            )
+            return jax.lax.cond(has_multi_sdc, _multi_sdc_reward, _fast_sdc_reward)
 
         # Shape: (..., num_objects).
         agent_mask = datatypes.get_control_mask(

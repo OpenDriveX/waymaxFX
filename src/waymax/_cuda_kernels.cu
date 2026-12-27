@@ -21,7 +21,7 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kTwoPi = 6.28318530717958647692f;
-constexpr float kEps = 1e-6f;
+constexpr float kEps = 1e-10f;
 constexpr float kSpeedLimit = 0.6f;
 constexpr float kKimEpsilon = 1e-3f;
 constexpr float kReachedEndThresh = 5e-2f;
@@ -258,7 +258,7 @@ __global__ void offroad_algo_q4_kernel(
         best_idx = s_idx[tid][w];
       }
     }
-    if (best_idx == INT_MAX) best_idx = 0;
+    if (best_idx == INT_MAX || best_sq == INFINITY) best_idx = 0;
     const int32_t prior_idx = best_idx > 0 ? best_idx - 1 : 0;
     const float qxi = qx[base_q + tid];
     const float qyi = qy[base_q + tid];
@@ -369,7 +369,7 @@ __global__ void offroad_algo_general_kernel(
         best_idx = s_idx[tid][w];
       }
     }
-    if (best_idx == INT_MAX) best_idx = 0;
+    if (best_idx == INT_MAX || best_sq == INFINITY) best_idx = 0;
     const int32_t prior_idx = best_idx > 0 ? best_idx - 1 : 0;
     const float qxi = qxv[tid], qyi = qyv[tid];
     const float nx = px_row[best_idx], ny = py_row[best_idx];
@@ -478,12 +478,20 @@ __global__ void argmin_math_kernel(
       if (!is_road_edge_type(t_row[idx])) continue;
       const float ax = px_row[idx], ay = py_row[idx], az = pz_row[idx] * z_stretch;
       const int32_t id_a = id_row[idx];
-      bool em_next = v_row[idx + 1] && is_road_edge_type(t_row[idx + 1]);
-      float sx = px_row[idx + 1] - ax;
-      float sy = py_row[idx + 1] - ay;
-      float sz = pz_row[idx + 1] * z_stretch - az;
-      float seg_xy_sq = sx * sx + sy * sy;
-      bool seg_valid = em_next && (id_a == id_row[idx + 1]) && (seg_xy_sq > kEps);
+      const bool pair_ok = v_row[idx + 1] && is_road_edge_type(t_row[idx + 1]) && (id_a == id_row[idx + 1]);
+      float sx = 0.0f, sy = 0.0f, sz = 0.0f, seg_xy_sq = 0.0f;
+      bool seg_valid = false;
+      if (pair_ok) {
+        sx = px_row[idx + 1] - ax;
+        sy = py_row[idx + 1] - ay;
+        seg_xy_sq = sx * sx + sy * sy;
+        seg_valid = (seg_xy_sq > kEps);
+        if (seg_valid) {
+          sz = pz_row[idx + 1] * z_stretch - az;
+        } else {
+          sx = 0.0f; sy = 0.0f;
+        }
+      }
       bool cand_valid = seg_valid;
       if (!cand_valid) {
         bool prev_seg_valid = false;
@@ -496,14 +504,23 @@ __global__ void argmin_math_kernel(
         cand_valid = !prev_seg_valid;
       }
       if (!cand_valid) continue;
-      float inv_len_sq = seg_valid ? (1.0f / (seg_xy_sq + sz * sz)) : 0.0f;
-      #pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        float rx = qxv[c] - ax, ry = qyv[c] - ay, rz = qzv[c] - az;
-        float t = fminf(fmaxf((rx * sx + ry * sy + rz * sz) * inv_len_sq, 0.0f), 1.0f);
-        float dx = rx - t * sx, dy = ry - t * sy, dz = rz - t * sz;
-        float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + dz * dz);
-        if (argmin_better(sq, idx, bsq[c], bidx[c])) { bsq[c] = sq; bidx[c] = idx; }
+      if (seg_valid) {
+        float inv_len_sq = 1.0f / (seg_xy_sq + sz * sz);
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          float rx = qxv[c] - ax, ry = qyv[c] - ay, rz = qzv[c] - az;
+          float t = fminf(fmaxf((rx * sx + ry * sy + rz * sz) * inv_len_sq, 0.0f), 1.0f);
+          float dx = rx - t * sx, dy = ry - t * sy, dz = rz - t * sz;
+          float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + dz * dz);
+          if (argmin_better(sq, idx, bsq[c], bidx[c])) { bsq[c] = sq; bidx[c] = idx; }
+        }
+      } else {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          float dx = qxv[c] - ax, dy = qyv[c] - ay, dz = qzv[c] - az;
+          float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + dz * dz);
+          if (argmin_better(sq, idx, bsq[c], bidx[c])) { bsq[c] = sq; bidx[c] = idx; }
+        }
       }
     }
   }
@@ -512,11 +529,20 @@ __global__ void argmin_math_kernel(
     if (v_row[idx] && is_road_edge_type(t_row[idx])) {
       const float ax = px_row[idx], ay = py_row[idx], az = pz_row[idx] * z_stretch;
       const int32_t id_a = id_row[idx];
-      bool em_next = v_row[idx + 1] && is_road_edge_type(t_row[idx + 1]);
-      float sx = px_row[idx + 1] - ax, sy = py_row[idx + 1] - ay;
-      float sz = pz_row[idx + 1] * z_stretch - az;
-      float seg_xy_sq = sx * sx + sy * sy;
-      bool seg_valid = em_next && (id_a == id_row[idx + 1]) && (seg_xy_sq > kEps);
+      const bool pair_ok = v_row[idx + 1] && is_road_edge_type(t_row[idx + 1]) && (id_a == id_row[idx + 1]);
+      float sx = 0.0f, sy = 0.0f, sz = 0.0f, seg_xy_sq = 0.0f;
+      bool seg_valid = false;
+      if (pair_ok) {
+        sx = px_row[idx + 1] - ax;
+        sy = py_row[idx + 1] - ay;
+        seg_xy_sq = sx * sx + sy * sy;
+        seg_valid = (seg_xy_sq > kEps);
+        if (seg_valid) {
+          sz = pz_row[idx + 1] * z_stretch - az;
+        } else {
+          sx = 0.0f; sy = 0.0f;
+        }
+      }
       bool cand_valid = seg_valid;
       if (!cand_valid) {
         bool prev_seg_valid = false;
@@ -528,14 +554,23 @@ __global__ void argmin_math_kernel(
         cand_valid = !prev_seg_valid;
       }
       if (cand_valid) {
-        float inv_len_sq = seg_valid ? (1.0f / (seg_xy_sq + sz * sz)) : 0.0f;
-        #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-          float rx = qxv[c] - ax, ry = qyv[c] - ay, rz = qzv[c] - az;
-          float t = fminf(fmaxf((rx * sx + ry * sy + rz * sz) * inv_len_sq, 0.0f), 1.0f);
-          float dx = rx - t * sx, dy = ry - t * sy, dz = rz - t * sz;
-          float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + dz * dz);
-          if (argmin_better(sq, idx, bsq[c], bidx[c])) { bsq[c] = sq; bidx[c] = idx; }
+        if (seg_valid) {
+          float inv_len_sq = 1.0f / (seg_xy_sq + sz * sz);
+          #pragma unroll
+          for (int c = 0; c < 4; ++c) {
+            float rx = qxv[c] - ax, ry = qyv[c] - ay, rz = qzv[c] - az;
+            float t = fminf(fmaxf((rx * sx + ry * sy + rz * sz) * inv_len_sq, 0.0f), 1.0f);
+            float dx = rx - t * sx, dy = ry - t * sy, dz = rz - t * sz;
+            float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + dz * dz);
+            if (argmin_better(sq, idx, bsq[c], bidx[c])) { bsq[c] = sq; bidx[c] = idx; }
+          }
+        } else {
+          #pragma unroll
+          for (int c = 0; c < 4; ++c) {
+            float dx = qxv[c] - ax, dy = qyv[c] - ay, dz = qzv[c] - az;
+            float sq = canonicalize_sq_for_argmin(dx * dx + dy * dy + dz * dz);
+            if (argmin_better(sq, idx, bsq[c], bidx[c])) { bsq[c] = sq; bidx[c] = idx; }
+          }
         }
       }
     }
@@ -567,7 +602,7 @@ __global__ void argmin_math_kernel(
         best_idx = s_idx[tid][w];
       }
     }
-    out_idx[base_q + tid] = (best_idx == INT_MAX) ? 0 : best_idx;
+    out_idx[base_q + tid] = (best_idx == INT_MAX || best_sq == INFINITY) ? 0 : best_idx;
   }
 }
 
@@ -847,7 +882,7 @@ __global__ void metrics_all7_sdc_algo_kernel(
             best_idx = s_or_idx[c][w];
           }
         }
-        if (best_idx == INT_MAX) best_idx = 0;
+        if (best_idx == INT_MAX || best_sq == INFINITY) best_idx = 0;
         const int32_t prior_idx = best_idx > 0 ? best_idx - 1 : 0;
         const float qxi = s_corners_x[c], qyi = s_corners_y[c];
         const float nx = rg_x[base_p + best_idx], ny = rg_y[base_p + best_idx];
@@ -924,7 +959,7 @@ __global__ void metrics_all7_sdc_algo_kernel(
         warp_reduce_argmin(msq, midx);
         if (lane == 0 && p < 128) {
           s_path_min_sq[p] = msq;
-          s_path_argmin[p] = (midx == INT_MAX) ? 0 : midx;
+          s_path_argmin[p] = (midx == INT_MAX || msq == INFINITY) ? 0 : midx;
           s_path_on_route[p] = sp_on_route[static_cast<int64_t>(b) * M_paths + p];
         }
       }
@@ -997,8 +1032,8 @@ __global__ void metrics_all7_sdc_algo_kernel(
         warp_reduce_argmin(bsq_s, bidx_s);
         warp_reduce_argmin(bsq_e, bidx_e);
         if (lane == 0) {
-          if (bidx_s == INT_MAX) bidx_s = 0;
-          if (bidx_e == INT_MAX) bidx_e = 0;
+          if (bidx_s == INT_MAX || bsq_s == INFINITY) bidx_s = 0;
+          if (bidx_e == INT_MAX || bsq_e == INFINITY) bidx_e = 0;
           const int32_t cidx = s_path_argmin[bp];
           const float start_d = sp_arc[prow + bidx_s];
           const float end_d = sp_arc[prow + bidx_e];
@@ -1503,7 +1538,10 @@ ffi::Error IdmLeadImpl(
   auto d = x.dimensions();
   const int32_t N = static_cast<int32_t>(d.back());
   const int32_t B = (N > 0) ? static_cast<int32_t>(x.element_count() / N) : 0;
-  if (B == 0 || N == 0 || N > 256) return ffi::Error::Success();
+  if (B == 0 || N == 0) return ffi::Error::Success();
+  if (B < 0 || N < 0 || N > 256) {
+    return ffi::Error::InvalidArgument("IdmLeadImpl: invalid dimensions (require 0 <= N <= 256)");
+  }
   idm_lead_kernel<<<B, (N <= 128 ? 128 : 256), 0, stream>>>(
       x.typed_data(), y.typed_data(), length.typed_data(), width.typed_data(),
       yaw.typed_data(), speed.typed_data(),
@@ -1553,7 +1591,7 @@ __global__ void project_traj_warp_kernel(
   last_valid_t = warp_reduce_max_i32(last_valid_t);
 
   if (lane == 0) {
-    if (best_t == INT_MAX) best_t = 0;
+    if (best_t == INT_MAX || best_sq == INFINITY) best_t = 0;
     float min_sq = tv[off + best_t] ? best_sq : INFINITY;
     if (min_sq == -INFINITY) min_sq = NAN;
     const float min_dist = sqrtf(min_sq);
@@ -1663,7 +1701,10 @@ ffi::Error OverlapAnyAllImpl(
   auto d = x.dimensions();
   const int32_t N = static_cast<int32_t>(d.back());
   const int32_t B = (N > 0) ? static_cast<int32_t>(x.element_count() / N) : 0;
-  if (B == 0 || N == 0 || N > 256) return ffi::Error::Success();
+  if (B == 0 || N == 0) return ffi::Error::Success();
+  if (B < 0 || N < 0 || N > 256) {
+    return ffi::Error::InvalidArgument("OverlapAnyAllImpl: invalid dimensions (require 0 <= N <= 256)");
+  }
   overlap_any_all_kernel<<<B, (N <= 128 ? 128 : 256), 0, stream>>>(
       x.typed_data(), y.typed_data(), length.typed_data(), width.typed_data(),
       yaw.typed_data(), reinterpret_cast<const uint8_t*>(valid.typed_data()),
@@ -1958,9 +1999,8 @@ __global__ void unpack_paths_kernel(
         const float dy = __fsub_rn(cy, py_prev);
         const float dz = __fsub_rn(cz, pz_prev);
         const float seg = sqrtf(__fadd_rn(__fmul_rn(dx, dx), __fmul_rn(dy, dy)));
-        int32_t n_sub = static_cast<int32_t>(ceilf(__fdiv_rn(seg, 0.5f)));
-        if (n_sub < 1) n_sub = 1;
-        if (n_sub > 8) n_sub = 8;
+        const float raw_sub = ceilf(__fdiv_rn(seg, 0.5f));
+        const int32_t n_sub = (!(raw_sub >= 1.0f)) ? 1 : ((raw_sub >= 8.0f) ? 8 : static_cast<int32_t>(raw_sub));
         const float fn_sub = static_cast<float>(n_sub);
         const float step_arc = __fdiv_rn(seg, fn_sub);
         for (int32_t s = 1; s <= n_sub && p_cur < pts_per_path; ++s) {
@@ -2765,8 +2805,8 @@ __global__ void eval_expert_all7_kernel(
       __syncthreads();
     }
 
-    auto finish_corner_off = [&](float qxi, float qyi, int32_t bidx) -> uint32_t {
-      if (bidx == INT_MAX) bidx = 0;
+    auto finish_corner_off = [&](float qxi, float qyi, float bsq, int32_t bidx) -> uint32_t {
+      if (bidx == INT_MAX || bsq == INFINITY) bidx = 0;
       const int32_t prior_idx = bidx > 0 ? bidx - 1 : 0;
       const float nx = px_row[bidx], ny = py_row[bidx];
       const float nvx = rg_dx[base_p + bidx], nvy = rg_dy[base_p + bidx];
@@ -2781,7 +2821,7 @@ __global__ void eval_expert_all7_kernel(
       const float dist = sqrtf(ddx * ddx + ddy * ddy) * sgn;
       return (dist > 0.0f) ? 1u : 0u;
     };
-    uint32_t hit0 = has0 ? finish_corner_off(qx0, qy0, bidx0) : 0u;
+    uint32_t hit0 = has0 ? finish_corner_off(qx0, qy0, bsq0, bidx0) : 0u;
     hit0 |= __shfl_xor_sync(0xFFFFFFFFu, hit0, 1);
     hit0 |= __shfl_xor_sync(0xFFFFFFFFu, hit0, 2);
     if (has0 && (tid & 3) == 0) {
@@ -2789,7 +2829,7 @@ __global__ void eval_expert_all7_kernel(
       out_offroad_v[out_bs] = hit0 ? 1.0f : 0.0f;
       out_offroad_m[out_bs] = 1;
     }
-    uint32_t hit1 = has1 ? finish_corner_off(qx1, qy1, bidx1) : 0u;
+    uint32_t hit1 = has1 ? finish_corner_off(qx1, qy1, bsq1, bidx1) : 0u;
     hit1 |= __shfl_xor_sync(0xFFFFFFFFu, hit1, 1);
     hit1 |= __shfl_xor_sync(0xFFFFFFFFu, hit1, 2);
     if (has1 && (tid & 3) == 0) {
@@ -2916,15 +2956,15 @@ __global__ void eval_expert_all7_kernel(
           if (sq_v < min_on) {
             min_on = sq_v;
             best_on_p = p;
-            best_on_cidx = (p_midx == INT_MAX) ? 0 : p_midx;
+            best_on_cidx = (p_midx == INT_MAX || p_msq == INFINITY) ? 0 : p_midx;
           }
         } else {
           if (sq_v < min_off) min_off = sq_v;
         }
       } else if (tid == S) {
-        smem.rt.start_arc[p] = sp_arc[prow + ((p_midx == INT_MAX) ? 0 : p_midx)];
+        smem.rt.start_arc[p] = sp_arc[prow + ((p_midx == INT_MAX || p_msq == INFINITY) ? 0 : p_midx)];
       } else if (tid == S + 1) {
-        smem.rt.end_arc[p] = sp_arc[prow + ((p_midx == INT_MAX) ? 0 : p_midx)];
+        smem.rt.end_arc[p] = sp_arc[prow + ((p_midx == INT_MAX || p_msq == INFINITY) ? 0 : p_midx)];
       }
     }
     __syncthreads();
@@ -2993,9 +3033,12 @@ ffi::Error EvalExpertAll7Impl(
   auto spd = sp_x.dimensions();
   const int32_t L_pts = static_cast<int32_t>(spd[spd.size() - 1]);
   const int32_t M_paths = static_cast<int32_t>(spd[spd.size() - 2]);
-  if (B <= 0 || N <= 0 || T <= 0 || P <= 0 || M_paths <= 0 || M_paths > 128 ||
-      L_pts <= 0 || rollout_steps <= 0 || rollout_steps > 128) {
+  if (B == 0 || N == 0 || T == 0 || rollout_steps == 0) {
     return ffi::Error::Success();
+  }
+  if (B < 0 || N < 0 || T < 0 || P <= 0 || M_paths <= 0 || M_paths > 128 ||
+      L_pts <= 0 || rollout_steps < 0 || rollout_steps > 128) {
+    return ffi::Error::InvalidArgument("EvalExpertAll7Impl: invalid dimensions");
   }
   const float dyn_dt2 = static_cast<float>(static_cast<double>(dyn_dt) * static_cast<double>(dyn_dt));
   const float kim_dt2 = static_cast<float>(static_cast<double>(kim_dt) * static_cast<double>(kim_dt));
@@ -3297,8 +3340,8 @@ __global__ void eval_rollout_metrics_sdc_algo_kernel(
       __syncthreads();
     }
 
-    auto finish_corner_off = [&](float qxi, float qyi, int32_t bidx) -> uint32_t {
-      if (bidx == INT_MAX) bidx = 0;
+    auto finish_corner_off = [&](float qxi, float qyi, float bsq, int32_t bidx) -> uint32_t {
+      if (bidx == INT_MAX || bsq == INFINITY) bidx = 0;
       const int32_t prior_idx = bidx > 0 ? bidx - 1 : 0;
       const float nx = px_row[bidx], ny = py_row[bidx];
       const float nvx = rg_dx[base_p + bidx], nvy = rg_dy[base_p + bidx];
@@ -3313,7 +3356,7 @@ __global__ void eval_rollout_metrics_sdc_algo_kernel(
       const float dist = sqrtf(ddx * ddx + ddy * ddy) * sgn;
       return (dist > 0.0f) ? 1u : 0u;
     };
-    uint32_t hit0 = has0 ? finish_corner_off(qx0, qy0, bidx0) : 0u;
+    uint32_t hit0 = has0 ? finish_corner_off(qx0, qy0, bsq0, bidx0) : 0u;
     hit0 |= __shfl_xor_sync(0xFFFFFFFFu, hit0, 1);
     hit0 |= __shfl_xor_sync(0xFFFFFFFFu, hit0, 2);
     if (has0 && (tid & 3) == 0) {
@@ -3321,7 +3364,7 @@ __global__ void eval_rollout_metrics_sdc_algo_kernel(
       out_offroad_v[out_bs] = hit0 ? 1.0f : 0.0f;
       out_offroad_m[out_bs] = 1;
     }
-    uint32_t hit1 = has1 ? finish_corner_off(qx1, qy1, bidx1) : 0u;
+    uint32_t hit1 = has1 ? finish_corner_off(qx1, qy1, bsq1, bidx1) : 0u;
     hit1 |= __shfl_xor_sync(0xFFFFFFFFu, hit1, 1);
     hit1 |= __shfl_xor_sync(0xFFFFFFFFu, hit1, 2);
     if (has1 && (tid & 3) == 0) {
@@ -3418,15 +3461,15 @@ __global__ void eval_rollout_metrics_sdc_algo_kernel(
           if (sq_v < min_on) {
             min_on = sq_v;
             best_on_p = p;
-            best_on_cidx = (p_midx == INT_MAX) ? 0 : p_midx;
+            best_on_cidx = (p_midx == INT_MAX || p_msq == INFINITY) ? 0 : p_midx;
           }
         } else {
           if (sq_v < min_off) min_off = sq_v;
         }
       } else if (tid == S) {
-        smem.rt.start_arc[p] = sp_arc[prow + ((p_midx == INT_MAX) ? 0 : p_midx)];
+        smem.rt.start_arc[p] = sp_arc[prow + ((p_midx == INT_MAX || p_msq == INFINITY) ? 0 : p_midx)];
       } else if (tid == S + 1) {
-        smem.rt.end_arc[p] = sp_arc[prow + ((p_midx == INT_MAX) ? 0 : p_midx)];
+        smem.rt.end_arc[p] = sp_arc[prow + ((p_midx == INT_MAX || p_msq == INFINITY) ? 0 : p_midx)];
       }
     }
     __syncthreads();
@@ -3507,11 +3550,14 @@ ffi::Error EvalRolloutMetricsSdcAlgoImpl(
     L_pts = static_cast<int32_t>(spd[spd.size() - 1]);
     M_paths = static_cast<int32_t>(spd[spd.size() - 2]);
   }
-  if (B <= 0 || N <= 0 || T <= 0 || rollout_steps <= 0 || rollout_steps > 128) {
+  if (B == 0 || N == 0 || T == 0 || rollout_steps == 0) {
     return ffi::Error::Success();
   }
+  if (B < 0 || N < 0 || T < 0 || rollout_steps < 0 || rollout_steps > 128) {
+    return ffi::Error::InvalidArgument("EvalRolloutMetricsSdcAlgoImpl: invalid rollout dimensions");
+  }
   if (has_sdc_paths && M_paths > 128) {
-    return ffi::Error::Success();
+    return ffi::Error::InvalidArgument("EvalRolloutMetricsSdcAlgoImpl: M_paths > 128");
   }
   const float kim_dt2 = static_cast<float>(static_cast<double>(kim_dt) * static_cast<double>(kim_dt));
   eval_rollout_metrics_sdc_algo_kernel<<<B, 256, 0, stream>>>(
@@ -3551,7 +3597,7 @@ __device__ __forceinline__ uint32_t rg_dist_key_u32(
   if (!valid) return 0x7F800000u;  // +inf
   const float dx = __fsub_rn(ref_x, px);
   const float dy = __fsub_rn(ref_y, py);
-  const float d2 = __fadd_rn(__fmul_rn(dx, dx), __fmul_rn(dy, dy));
+  const float d2 = fmaf(dx, dx, __fmul_rn(dy, dy));
   if (isnan(d2)) return 0x7FC00000u;  // canonical +NaN (strictly after +inf)
   return __float_as_uint(d2 + 0.0f);  // canonicalize -0.0f -> +0.0f
 }
@@ -3811,8 +3857,11 @@ ffi::Error RgTopkImpl(
     int32_t topk) {
   const int32_t P = static_cast<int32_t>(rg_x.dimensions().back());
   const int32_t B = (P > 0) ? static_cast<int32_t>(rg_x.element_count() / P) : 0;
-  if (B <= 0 || P <= 0 || topk <= 0 || topk > 2048 || topk > P) {
+  if (B == 0 || P == 0 || topk == 0) {
     return ffi::Error::Success();
+  }
+  if (B < 0 || P < 0 || topk < 0 || topk > 2048 || topk > P) {
+    return ffi::Error::InvalidArgument("RgTopkImpl: invalid dimensions (require 1 <= topk <= min(2048, P))");
   }
   rg_topk_kernel<<<B, 256, 0, stream>>>(
       rg_x.typed_data(), rg_y.typed_data(), rg_z.typed_data(),

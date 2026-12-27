@@ -103,7 +103,27 @@ class DeltaGlobal(abstract_dynamics.DynamicsModel):
     x = jnp.clip(action[..., 0], -self._max_dx, self._max_dx)
     y = jnp.clip(action[..., 1], -self._max_dy, self._max_dy)
     yaw = geometry.wrap_yaws(action[..., 2])
+    yaw = jnp.clip(yaw, -self._max_dyaw, self._max_dyaw)
     return jnp.stack([x, y, yaw], axis=-1)
+
+  def _raw_global_inverse(
+      self,
+      trajectory: datatypes.Trajectory,
+      timestep: int,
+  ) -> tuple[jax.Array, jax.Array]:
+    """Computes unclipped global (dx, dy, dyaw) and validity mask."""
+    xy_yaw_ = jnp.stack([trajectory.x, trajectory.y, trajectory.yaw], axis=-1)
+    xy_yaw = jax.lax.dynamic_slice_in_dim(
+        xy_yaw_, start_index=timestep, slice_size=2, axis=-2
+    )
+    raw_action_array = xy_yaw[..., 1, :] - xy_yaw[..., 0, :]
+
+    valids = jax.lax.dynamic_slice_in_dim(
+        trajectory.valid, start_index=timestep, slice_size=2, axis=-1
+    )
+    valid = valids[..., 0:1] & valids[..., 1:2]
+    action_array = jnp.where(valid, raw_action_array, 0.0)
+    return action_array, valid
 
   def inverse(
       self,
@@ -123,21 +143,8 @@ class DeltaGlobal(abstract_dynamics.DynamicsModel):
       An Action that converts traj[timestep] to traj[timestep+1] of shape
         (..., num_objects, dim=2).
     """
-    # Form a tensor of shape (..., num_objects, num_timesteps, 3)
-    xy_yaw_ = jnp.stack([trajectory.x, trajectory.y, trajectory.yaw], axis=-1)
-    # Sliced before/after values of shape (..., num_objects, num_timesteps=2, 3)
-    xy_yaw = jax.lax.dynamic_slice_in_dim(
-        xy_yaw_, start_index=timestep, slice_size=2, axis=-2
-    )
-    raw_action_array = xy_yaw[..., 1, :] - xy_yaw[..., 0, :]
-
-    valids = jax.lax.dynamic_slice_in_dim(
-        trajectory.valid, start_index=timestep, slice_size=2, axis=-1
-    )
-    valid = valids[..., 0:1] & valids[..., 1:2]
-
-    # Defaults to 0s for invalid actions.
-    action_array = jnp.where(valid, raw_action_array, 0.0)
+    del metadata
+    action_array, valid = self._raw_global_inverse(trajectory, timestep)
     action_array = self._clip_values(action_array)
 
     return datatypes.Action(data=action_array, valid=valid)
@@ -200,7 +207,8 @@ class DeltaLocal(DeltaGlobal):
       An Action that converts traj[timestep] to traj[timestep+1] of shape
         (..., num_objects, dim=2).
     """
-    global_actions = super().inverse(trajectory, metadata, timestep)
+    del metadata
+    raw_global, global_valid = self._raw_global_inverse(trajectory, timestep)
 
     # Yaw in global coordinates.
     current_yaw = jax.lax.dynamic_slice_in_dim(
@@ -214,16 +222,16 @@ class DeltaLocal(DeltaGlobal):
     # (..., 2, 2) x (..., 2) --> (..., 2).
     local_xy = jnp.matmul(
         rotation_global_to_local,
-        global_actions.data[..., :2, jnp.newaxis],
+        raw_global[..., :2, jnp.newaxis],
         precision='float32',
     )[..., 0]
 
     # Concatenate last dimension for dx, dy and dyaw. Shape (..., 3)
     local_action_array = jnp.concatenate(
-        [local_xy, global_actions.data[..., 2:3]], axis=-1
+        [local_xy, raw_global[..., 2:3]], axis=-1
     )
     local_action_array = self._clip_values(local_action_array)
 
     return datatypes.Action(
-        data=local_action_array, valid=current_valid & global_actions.valid
+        data=local_action_array, valid=current_valid & global_valid
     )

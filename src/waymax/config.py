@@ -363,8 +363,10 @@ class EnvironmentConfig:
   allow_new_objects_after_warmup: bool = True
   observation: ObservationConfig | None = None
   metrics: MetricsConfig = MetricsConfig()
-  rewards: LinearCombinationRewardConfig = LinearCombinationRewardConfig(
-      rewards={'overlap': -1.0, 'offroad': -1.0}
+  rewards: LinearCombinationRewardConfig = dataclasses.field(
+      default_factory=lambda: LinearCombinationRewardConfig(
+          rewards={'overlap': -1.0, 'offroad': -1.0}
+      )
   )
   sim_agents: Sequence[SimAgentConfig] | None = None
   precision_mode: str | None = None

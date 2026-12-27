@@ -257,16 +257,16 @@ class ClosedLoopSession:
     self._rg_dz_ptr: int = 0
     self._sp_ptrs: tuple[int, ...] = ()
 
-    # Lazily compiled JAX helpers (compiled once per static shape).
-    self._jit_reset = jax.jit(env.reset)
+    # Lazily compiled JAX helpers (mode-isolated per precision mode).
+    self._jit_reset = _mode.mode_aware_jit(env.reset)
     self._jit_prefill_reset = self._make_prefill_reset(
         self._init_steps,
         bool(getattr(getattr(env, 'config', None), 'allow_new_objects_after_warmup', True)),
     )
     self._jit_mask_after_t = self._make_mask_after_t()
-    self._jit_step_nodonate = jax.jit(env.step)
+    self._jit_step_nodonate = _mode.mode_aware_jit(env.step)
     self._jit_step_donate_sim = self._make_donate_sim_step(env)
-    self._jit_metrics = jax.jit(env.metrics)
+    self._jit_metrics = _mode.mode_aware_jit(env.metrics)
     self._jit_eval_rollout_cache: dict[tuple[Any, ...], Any] = {}
     self._jit_hist_win_cache: dict[int, Any] = {}
     self._jit_rg_topk_cache: dict[tuple[int, bool], Any] = {}
@@ -326,7 +326,11 @@ class ClosedLoopSession:
       st = state_shell.replace(sim_trajectory=sim_traj)
       return env.step(st, action, rng)
 
-    return jax.jit(_fn, donate_argnums=(0,))
+    return _mode.mode_aware_jit(_fn, donate_argnums=(0,))
+
+  def _active_math_exact(self) -> int:
+    env_prec = getattr(getattr(self._env, 'config', None), 'precision_mode', None)
+    return 1 if _mode.is_math_exact(env_prec) else 0
 
   @property
   def env(self) -> abstract_environment.AbstractEnvironment:
@@ -1105,45 +1109,51 @@ class ClosedLoopSession:
       raise RuntimeError('ClosedLoopSession.reset() must be called first.')
 
     if self._cpu_active and rng is None:
-      act_raw = action.data if isinstance(action, datatypes.Action) else action
-      if (
-          isinstance(act_raw, np.ndarray)
-          and act_raw.dtype == np.float32
-          and act_raw.shape == self._cpu_exp_act_shape
-          and act_raw.flags.c_contiguous
-      ):
-        self._cpu_sess.step(act_raw)
-        self._t += 1
-        return self
-      if (
-          isinstance(act_raw, jax.Array)
-          and act_raw.dtype == jnp.float32
-          and act_raw.shape == self._cpu_exp_act_shape
-      ):
-        mv = memoryview(act_raw)
-        if mv.c_contiguous:
-          self._cpu_sess.step(mv)
+      if self._active_math_exact() != self._cpu_math_exact:
+        self._state = self._materialize_cpu_state()
+        self._cpu_active = False
+        if self._cpu_sess is not None:
+          self._cpu_sess.close()
+      else:
+        act_raw = action.data if isinstance(action, datatypes.Action) else action
+        if (
+            isinstance(act_raw, np.ndarray)
+            and act_raw.dtype == np.float32
+            and act_raw.shape == self._cpu_exp_act_shape
+            and act_raw.flags.c_contiguous
+        ):
+          self._cpu_sess.step(act_raw)
           self._t += 1
           return self
-      if (
-          hasattr(act_raw, 'shape')
-          and tuple(act_raw.shape) == self._cpu_exp_act_shape
-      ):
-        torch_mod = _get_torch_if_loaded()
-        if torch_mod is not None and isinstance(act_raw, torch_mod.Tensor):
-          act_np = _as_c_host_array(
-              act_raw.detach().cpu().numpy(), np.float32
-          )
-        else:
-          act_np = _as_c_host_array(act_raw, np.float32)
-        self._cpu_sess.step(act_np)
-        self._t += 1
-        return self
-      # Seamless fallback if caller supplies non-standard action shape/type mid-episode.
-      self._state = self._materialize_cpu_state()
-      self._cpu_active = False
-      if self._cpu_sess is not None:
-        self._cpu_sess.close()
+        if (
+            isinstance(act_raw, jax.Array)
+            and act_raw.dtype == jnp.float32
+            and act_raw.shape == self._cpu_exp_act_shape
+        ):
+          mv = memoryview(act_raw)
+          if mv.c_contiguous:
+            self._cpu_sess.step(mv)
+            self._t += 1
+            return self
+        if (
+            hasattr(act_raw, 'shape')
+            and tuple(act_raw.shape) == self._cpu_exp_act_shape
+        ):
+          torch_mod = _get_torch_if_loaded()
+          if torch_mod is not None and isinstance(act_raw, torch_mod.Tensor):
+            act_np = _as_c_host_array(
+                act_raw.detach().cpu().numpy(), np.float32
+            )
+          else:
+            act_np = _as_c_host_array(act_raw, np.float32)
+          self._cpu_sess.step(act_np)
+          self._t += 1
+          return self
+        # Seamless fallback if caller supplies non-standard action shape/type mid-episode.
+        self._state = self._materialize_cpu_state()
+        self._cpu_active = False
+        if self._cpu_sess is not None:
+          self._cpu_sess.close()
       self._cpu_host_refs = ()
 
     if self._cpu_active:
@@ -1153,7 +1163,7 @@ class ClosedLoopSession:
         self._cpu_sess.close()
       self._cpu_host_refs = ()
 
-    if self._direct_active and rng is None:
+    if self._direct_active and rng is None and self._active_math_exact() == 0:
       act_raw = action.data if isinstance(action, datatypes.Action) else action
       exp_dim = 2 if self._dyn_kind == 'bicycle' else 5
       shape_ok = (
@@ -1318,7 +1328,7 @@ class ClosedLoopSession:
       wm_act = datatypes.Action(
           data=act_j,
           valid=self._ensure_on_jax_device(
-              jnp.ones((*self._batch_shape, 1), dtype=jnp.bool_)
+              jnp.ones((*act_j.shape[:-1], 1), dtype=jnp.bool_)
           ),
       )
 
@@ -2008,6 +2018,7 @@ class ClosedLoopSession:
         self._cpu_active
         and eff_start >= 0
         and (eff_start + eff_steps - 1) <= self._t
+        and self._active_math_exact() == self._cpu_math_exact
     ):
       eligible, mask, custom_names, kim_dt, kim_max_acc, kim_max_steer = (
           self._check_cpu_session_metric_mask(req_metrics)
@@ -2219,7 +2230,10 @@ class ClosedLoopSession:
 
     # General / JAX path: sync direct stream once, then evaluate via cached JIT.
     st = self._snapshot_state(expose=False)
-    cache_key = (req_metrics, eff_steps, eff_start, eff_init)
+    active_mode = _mode.get_precision_mode(
+        getattr(getattr(self._env, 'config', None), 'precision_mode', None)
+    )
+    cache_key = (req_metrics, eff_steps, eff_start, eff_init, active_mode)
     eval_fn = self._jit_eval_rollout_cache.get(cache_key)
     if eval_fn is None:
       def _eval(s, _m=req_metrics, _n=eff_steps, _st=eff_start, _in=eff_init):
@@ -2232,7 +2246,7 @@ class ClosedLoopSession:
             init_steps=_in,
         )
 
-      eval_fn = jax.jit(_eval)
+      eval_fn = _mode.mode_aware_jit(_eval)
       self._jit_eval_rollout_cache[cache_key] = eval_fn
 
     res: dict[str, _metrics.MetricResult] = eval_fn(st)

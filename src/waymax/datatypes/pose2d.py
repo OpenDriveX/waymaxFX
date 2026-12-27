@@ -6,6 +6,8 @@
 """2D rigid pose representation and coordinate-frame transformation primitives."""
 
 
+import math
+
 import jax
 import jax.numpy as jnp
 import numpy as onp
@@ -170,9 +172,11 @@ def _affine_xy(
     x: jax.Array, y: jax.Array, pose_matrix: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
   """Direct scalar-component 2D affine transform avoiding (..., 2) stacks."""
+  prefix_len = pose_matrix.ndim - 2
   m = pose_matrix.reshape(-1, 3, 3)
-  xf = x.reshape(m.shape[0], -1)
-  yf = y.reshape(m.shape[0], -1)
+  n_pts = math.prod(x.shape[prefix_len:])
+  xf = x.reshape(m.shape[0], n_pts)
+  yf = y.reshape(m.shape[0], n_pts)
   ox = xf * m[:, jnp.newaxis, 0, 0] + yf * m[:, jnp.newaxis, 0, 1] + m[:, jnp.newaxis, 0, 2]
   oy = xf * m[:, jnp.newaxis, 1, 0] + yf * m[:, jnp.newaxis, 1, 1] + m[:, jnp.newaxis, 1, 2]
   return ox.reshape(x.shape), oy.reshape(y.shape)
@@ -183,9 +187,11 @@ def _rotate_xy(
     x: jax.Array, y: jax.Array, pose_matrix: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
   """Direct scalar-component 2D rotation avoiding (..., 2) stacks."""
+  prefix_len = pose_matrix.ndim - 2
   m = pose_matrix.reshape(-1, 3, 3)
-  xf = x.reshape(m.shape[0], -1)
-  yf = y.reshape(m.shape[0], -1)
+  n_pts = math.prod(x.shape[prefix_len:])
+  xf = x.reshape(m.shape[0], n_pts)
+  yf = y.reshape(m.shape[0], n_pts)
   ox = xf * m[:, jnp.newaxis, 0, 0] + yf * m[:, jnp.newaxis, 0, 1]
   oy = xf * m[:, jnp.newaxis, 1, 0] + yf * m[:, jnp.newaxis, 1, 1]
   return ox.reshape(x.shape), oy.reshape(y.shape)
