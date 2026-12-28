@@ -390,11 +390,19 @@ def _acquire_one_slot(nbytes: int) -> _PinnedSlot | None:
     off = (-raw.ctypes.data) & (_PAGE_ALIGN - 1)
     u8 = raw[off : off + nbytes]
     ptr = int(u8.ctypes.data)
+    # Use cudaHostRegisterPortable (0x01) for multi-GPU DMA compatibility,
+    # falling back to cudaHostRegisterDefault (0x00) if rejected by driver.
     rc = int(
         cudart.cudaHostRegister(
-            ctypes.c_void_p(ptr), ctypes.c_size_t(nbytes), ctypes.c_uint(0)
+            ctypes.c_void_p(ptr), ctypes.c_size_t(nbytes), ctypes.c_uint(1)
         )
     )
+    if rc != 0:
+      rc = int(
+          cudart.cudaHostRegister(
+              ctypes.c_void_p(ptr), ctypes.c_size_t(nbytes), ctypes.c_uint(0)
+          )
+      )
   except BaseException:
     with _LOCK:
       _LIVE_BYTES = max(0, _LIVE_BYTES - nbytes)

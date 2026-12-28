@@ -42,7 +42,6 @@ bit-exact parity with :class:`~waymax.env.PlanningAgentEnvironment`:
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import functools
 import math
@@ -611,7 +610,7 @@ class ClosedLoopSession:
     self._jax_read_token: Any = None
     self._last_stream: int = 0
     self._state_exposed: bool = False
-    self._gpu_i32_cache: dict[int, jax.Array] = {}
+    self._gpu_i32_cache: dict[tuple[Any, int], jax.Array] = {}
     self._in_flight_refs: list[Any] = []
 
     # Reusable compact GPU SDC state buffers (owned by session, never exposed).
@@ -750,44 +749,56 @@ class ClosedLoopSession:
       self._dirty = False
       self._in_flight_refs.clear()
 
-  def _free_direct_cuda_resources(self) -> None:
+  def _free_direct_cuda_resources(self, _c_void_p: Any = ctypes.c_void_p) -> None:
     """Frees privately owned direct-CUDA stream and staging buffers."""
     lib = self._direct_lib
-    if lib is None:
+    if lib is None or _c_void_p is None:
       return
-    with contextlib.suppress(Exception):
+    try:
       self.sync()
+    except Exception:  # noqa: BLE001, S110
+      pass
     if self._act_dev_ring:
-      with contextlib.suppress(Exception):
-        lib.WaymaxDirectFreeDevice(int(self._act_dev_ring_dev), ctypes.c_void_p(self._act_dev_ring))
+      try:
+        lib.WaymaxDirectFreeDevice(int(self._act_dev_ring_dev), _c_void_p(self._act_dev_ring))
+      except Exception:  # noqa: BLE001, S110
+        pass
       self._act_dev_ring = 0
       self._act_dev_ring_cap = 0
       self._act_dev_ring_dev = -1
     if self._d2h_dev_slab:
-      with contextlib.suppress(Exception):
-        lib.WaymaxDirectFreeDevice(int(self._d2h_dev_slab_dev), ctypes.c_void_p(self._d2h_dev_slab))
+      try:
+        lib.WaymaxDirectFreeDevice(int(self._d2h_dev_slab_dev), _c_void_p(self._d2h_dev_slab))
+      except Exception:  # noqa: BLE001, S110
+        pass
       self._d2h_dev_slab = 0
       self._d2h_dev_slab_cap = 0
       self._d2h_dev_slab_dev = -1
     if self._ref_dev_buf:
-      with contextlib.suppress(Exception):
-        lib.WaymaxDirectFreeDevice(int(self._ref_dev_dev), ctypes.c_void_p(self._ref_dev_buf))
+      try:
+        lib.WaymaxDirectFreeDevice(int(self._ref_dev_dev), _c_void_p(self._ref_dev_buf))
+      except Exception:  # noqa: BLE001, S110
+        pass
       self._ref_dev_buf = 0
       self._ref_dev_cap = 0
       self._ref_dev_dev = -1
     if self._direct_stream:
-      with contextlib.suppress(Exception):
-        lib.WaymaxDirectDestroyStream(int(self._direct_stream_dev), ctypes.c_void_p(self._direct_stream))
+      try:
+        lib.WaymaxDirectDestroyStream(int(self._direct_stream_dev), _c_void_p(self._direct_stream))
+      except Exception:  # noqa: BLE001, S110
+        pass
       self._direct_stream = 0
-      self._direct_stream_vp = _NULL_VP
+      self._direct_stream_vp = _c_void_p(0)
       self._direct_stream_dev = -1
     self._act_host_ring = None
     self._act_ring_slot = 0
     self._act_ring_wrapped = False
 
   def __del__(self) -> None:
-    with contextlib.suppress(Exception):
+    try:
       self._free_direct_cuda_resources()
+    except Exception:  # noqa: BLE001, S110
+      pass
 
   def _ensure_direct_stream(self) -> tuple[int, ctypes.c_void_p]:
     dev_id = int(self._device_id)
@@ -980,7 +991,8 @@ class ClosedLoopSession:
   def _gpu_i32(self, val: int) -> jax.Array:
     """Returns a cached device int32 scalar avoiding per-step H2D transfers."""
     v = int(val)
-    arr = self._gpu_i32_cache.get(v)
+    key = (self._jax_device, v)
+    arr = self._gpu_i32_cache.get(key)
     if arr is not None:
       return arr
     arr = (
@@ -989,7 +1001,9 @@ class ClosedLoopSession:
         else jnp.int32(v)
     )
     if -64 <= v <= 512:
-      self._gpu_i32_cache[v] = arr
+      if len(self._gpu_i32_cache) >= 2048:
+        self._gpu_i32_cache.clear()
+      self._gpu_i32_cache[key] = arr
     return arr
 
   def _make_ts(self) -> jax.Array:
@@ -2216,7 +2230,9 @@ class ClosedLoopSession:
       fn = _get_jit_rg_topk_grid(topk, has_ext_ref)
       if has_ext_ref:
         ref_j = self._convert_ref_xy_to_jax(ref_xy)
-        return fn(rg_pts, self._rg_grid_pts, self._rg_grid_offs, self._rg_grid_meta, ref_j)
+        out_rg = fn(rg_pts, self._rg_grid_pts, self._rg_grid_offs, self._rg_grid_meta, ref_j)
+        self._jax_read_token = out_rg.valid
+        return out_rg
       out_rg = fn(
           self._csdc_f32, self._csdc_idx, self._gpu_i32(self._t),
           rg_pts, self._rg_grid_pts, self._rg_grid_offs, self._rg_grid_meta,

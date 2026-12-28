@@ -4627,7 +4627,6 @@ __global__ void rg_topk_grid_kernel(
   __shared__ uint16_t s_vis_cells[1028];
   __shared__ int32_t s_vis_cell_cnt;
   __shared__ int32_t s_vis_pts;
-  __shared__ int32_t s_oob_done;
   __shared__ int32_t s_oob_in_vis;
   __shared__ int32_t s_nan_in_vis;
   __shared__ int32_t s_stop_ring;
@@ -4682,7 +4681,6 @@ __global__ void rg_topk_grid_kernel(
     if (tid == 0) {
       s_vis_cell_cnt = 0;
       s_vis_pts = 0;
-      s_oob_done = 0;
       s_oob_in_vis = 0;
       s_nan_in_vis = 0;
       s_stop_ring = 0;
@@ -4704,8 +4702,9 @@ __global__ void rg_topk_grid_kernel(
     }
 
     // Ring expansion + incremental Pass 0 (11 active bits: 8 exp + 3 mantissa) histogram
+    bool oob_done = false;
+    int32_t c_start = 0;
     for (int32_t r = 0; r <= 31; ++r) {
-      const int32_t c_start = s_vis_cell_cnt;
       bool oob_this_ring = false;
 
       if (r == 0) {
@@ -4713,8 +4712,9 @@ __global__ void rg_topk_grid_kernel(
           const int32_t c = (gcy << 5) | gcx;
           const int32_t cnt = (offs0[c + 1] - offs0[c]) + (offs1[c + 1] - offs1[c]);
           if (cnt > 0) {
-            s_vis_cells[s_vis_cell_cnt++] = static_cast<uint16_t>(c);
-            s_vis_pts += cnt;
+            const int32_t slot = atomicAdd(&s_vis_cell_cnt, 1);
+            s_vis_cells[slot] = static_cast<uint16_t>(c);
+            atomicAdd(&s_vis_pts, cnt);
           }
         }
       } else {
@@ -4747,21 +4747,22 @@ __global__ void rg_topk_grid_kernel(
         }
       }
 
-      if (!s_oob_done && (gcx - r <= 0 || gcx + r >= 31 || gcy - r <= 0 || gcy + r >= 31)) {
+      if (!oob_done && (gcx - r <= 0 || gcx + r >= 31 || gcy - r <= 0 || gcy + r >= 31)) {
+        oob_done = true;
         oob_this_ring = true;
         if (tid == 0) {
-          s_oob_done = 1;
           const int32_t cnt_oob = (offs0[kRgGridOob + 1] - offs0[kRgGridOob]) +
                                   (offs1[kRgGridOob + 1] - offs1[kRgGridOob]);
           if (cnt_oob > 0) {
             s_oob_in_vis = 1;
-            s_vis_pts += cnt_oob;
+            atomicAdd(&s_vis_pts, cnt_oob);
           }
         }
       }
       __syncthreads();
 
       const int32_t c_end = s_vis_cell_cnt;
+      const int32_t cur_vis_pts = s_vis_pts;
       const int32_t n_new = c_end - c_start;
       if (n_new == 1) {
         const int32_t c = static_cast<int32_t>(s_vis_cells[c_start]);
@@ -4779,10 +4780,11 @@ __global__ void rg_topk_grid_kernel(
         block_scan_range_p0(pts, offs1[kRgGridOob], offs1[kRgGridOob + 1], rx, ry, wid, lane, smem.hist);
       }
       __syncthreads();
+      c_start = c_end;
 
       const bool all_done = (gcx - r <= 0) && (gcx + r >= 31) &&
-                            (gcy - r <= 0) && (gcy + r >= 31) && (s_oob_done != 0);
-      if (s_vis_pts >= K || all_done) {
+                            (gcy - r <= 0) && (gcy + r >= 31) && oob_done;
+      if (cur_vis_pts >= K || all_done) {
         uint32_t lb_u32 = 0x7F800000u;
         if (!all_done) {
           const int32_t lo_x = (gcx - r > 0) ? (gcx - r) : 0;
@@ -4792,10 +4794,10 @@ __global__ void rg_topk_grid_kernel(
           const double rx_rel = static_cast<double>(rx) - static_cast<double>(ox);
           const double ry_rel = static_cast<double>(ry) - static_cast<double>(oy);
           double d_raw = 1e300;
-          if (!(s_oob_done && lo_x == 0)) d_raw = fmin(d_raw, rx_rel - static_cast<double>(lo_x) * 12.0);
-          if (!(s_oob_done && hi_x == 32)) d_raw = fmin(d_raw, static_cast<double>(hi_x) * 12.0 - rx_rel);
-          if (!(s_oob_done && lo_y == 0)) d_raw = fmin(d_raw, ry_rel - static_cast<double>(lo_y) * 12.0);
-          if (!(s_oob_done && hi_y == 32)) d_raw = fmin(d_raw, static_cast<double>(hi_y) * 12.0 - ry_rel);
+          if (!(oob_done && lo_x == 0)) d_raw = fmin(d_raw, rx_rel - static_cast<double>(lo_x) * 12.0);
+          if (!(oob_done && hi_x == 32)) d_raw = fmin(d_raw, static_cast<double>(hi_x) * 12.0 - rx_rel);
+          if (!(oob_done && lo_y == 0)) d_raw = fmin(d_raw, ry_rel - static_cast<double>(lo_y) * 12.0);
+          if (!(oob_done && hi_y == 32)) d_raw = fmin(d_raw, static_cast<double>(hi_y) * 12.0 - ry_rel);
           const double margin = 1e-3 + 1e-5 * fmax(fabs(rx_rel), fabs(ry_rel));
           const double d_safe = d_raw - margin;
           const double lb_sq = (d_safe > 0.0) ? (d_safe * d_safe * 0.999) : 0.0;
@@ -4965,6 +4967,9 @@ __global__ void rg_topk_grid_kernel(
         }
       }
     } else {
+      // Ensure all threads finish reading s_cnt_lt/s_cnt_eq from the grid phase
+      // before tid==0 resets s_prefix/s_cnt_lt/s_cnt_eq for the linear fallback.
+      __syncthreads();
       if (tid == 0) {
         s_prefix = 0u;
         s_cnt_lt = 0;

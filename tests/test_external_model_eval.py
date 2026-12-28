@@ -1472,6 +1472,118 @@ class ExternalModelEvalTest(unittest.TestCase):
         tmp[0] = i % 251
         self.assertEqual(int(tmp[0]), i % 251)
 
+  def test_single_episode_ring_wrap_chunked_metrics_past_t_and_multigpu(self):
+    """Covers >128-step in-episode ring wrap, H>16, chunked metrics, t>=T, and multi-GPU."""
+    all7 = (
+        'offroad',
+        'overlap',
+        'log_divergence',
+        'kinematic_infeasibility',
+        'sdc_wrongway',
+        'sdc_progression',
+        'sdc_off_route',
+    )
+    rng = np.random.default_rng(7711)
+    st_long = _make_batched_state(batch_size=3, num_timesteps=155)
+    lv = np.asarray(st_long.log_trajectory.valid).copy()
+    lv[:, 1, 15:25] = False
+    lv[:, 1, 25:] = True
+    st_long = st_long.replace(
+        log_trajectory=st_long.log_trajectory.replace(valid=jnp.asarray(lv))
+    )
+    cfg = config.EnvironmentConfig(
+        max_num_objects=st_long.log_trajectory.num_objects,
+        init_steps=11,
+        allow_new_objects_after_warmup=False,
+        metrics=config.MetricsConfig(metrics_to_run=all7),
+    )
+    e = env.PlanningAgentEnvironment(dynamics.InvertibleBicycleModel(), cfg)
+    sess = env.ClosedLoopSession(e, st_long)
+    with _disable_cuda_kernels():
+      s_ref = jax.jit(e.reset)(st_long)
+      step_ref = jax.jit(e.step)
+    acts = rng.uniform(-0.35, 0.35, size=(136, 3, 2)).astype(np.float32)
+    for k in range(136):
+      sess.step(acts[k])
+      with _disable_cuda_kernels():
+        s_ref = step_ref(
+            s_ref,
+            datatypes.Action(
+                data=jnp.asarray(acts[k]),
+                valid=jnp.ones((3, 1), dtype=jnp.bool_),
+            ),
+        )
+    if jax.default_backend() == 'gpu' and sess._compact_gpu:
+      self.assertTrue(sess._act_ring_wrapped)
+    for h_len in (1, 11, 24):
+      hv_n, hm_n = sess.history_window(h_len, as_numpy=True)
+      hv_j, hm_j = sess.history_window(h_len, as_torch=False)
+      _assert_bit_equal(hv_n, hv_j, f'long_h{h_len}.hv')
+      _assert_bit_equal(hm_n, hm_j, f'long_h{h_len}.hm')
+    m_n = sess.evaluate_metrics(start_step=11, rollout_num_steps=136, as_numpy=True)
+    m_j = sess.evaluate_metrics(start_step=11, rollout_num_steps=136, as_torch=False)
+    with _disable_cuda_kernels():
+      m_ref = jax.jit(
+          lambda s: env.evaluate_rollout_metrics(
+              s, e, rollout_num_steps=136, start_step=11
+          )
+      )(s_ref)
+    for mk in all7:
+      _assert_bit_equal(m_n[mk][0], m_ref[mk].value, f'chunk136_n.{mk}.v')
+      _assert_bit_equal(m_n[mk][1], m_ref[mk].valid, f'chunk136_n.{mk}.m')
+      _assert_bit_equal(m_j[mk].value, m_ref[mk].value, f'chunk136_j.{mk}.v')
+      _assert_bit_equal(m_j[mk].valid, m_ref[mk].valid, f'chunk136_j.{mk}.m')
+
+    # Verify ref_xy JAX topk sets _jax_read_token and stepping past T-1 matches pure JAX.
+    st_short = _make_batched_state(batch_size=2, num_timesteps=18)
+    cfg_s = config.EnvironmentConfig(
+        max_num_objects=st_short.log_trajectory.num_objects, init_steps=5
+    )
+    e_s = env.PlanningAgentEnvironment(dynamics.InvertibleBicycleModel(), cfg_s)
+    sess_s = env.ClosedLoopSession(e_s, st_short)
+    ref_xy = np.zeros((2, 2), dtype=np.float32)
+    rg_ext = sess_s.roadgraph_topk(32, ref_xy=ref_xy, as_torch=False)
+    if jax.default_backend() == 'gpu' and sess_s._compact_gpu:
+      self.assertIs(sess_s._jax_read_token, rg_ext.valid)
+    with _disable_cuda_kernels():
+      s_sref = jax.jit(e_s.reset)(st_short)
+      step_sref = jax.jit(e_s.step)
+    for _ in range(18):
+      a_s = rng.uniform(-0.2, 0.2, size=(2, 2)).astype(np.float32)
+      sess_s.step(a_s)
+      with _disable_cuda_kernels():
+        s_sref = step_sref(
+            s_sref,
+            datatypes.Action(
+                data=jnp.asarray(a_s), valid=jnp.ones((2, 1), dtype=jnp.bool_)
+            ),
+        )
+    _assert_bit_equal(sess_s.state.sim_trajectory.x, s_sref.sim_trajectory.x, 'past_t.x')
+    _assert_bit_equal(
+        sess_s.state.sim_trajectory.valid, s_sref.sim_trajectory.valid, 'past_t.v'
+    )
+    sess_s.close()
+
+    # Multi-GPU device switch (gpu:0 -> gpu:1) must not reuse stale gpu:0 cached i32 scalars.
+    gpu_devs = [d for d in jax.devices() if d.platform == 'gpu']
+    if len(gpu_devs) >= 2:
+      st_g0 = jax.device_put(st_short, gpu_devs[0])
+      st_g1 = jax.device_put(st_short, gpu_devs[1])
+      sess_mg = env.ClosedLoopSession(e_s, st_g0)
+      sess_mg.step(jnp.zeros((2, 2), dtype=jnp.float32, device=gpu_devs[0]))
+      sess_mg.history_window(5)
+      sess_mg.reset(st_g1)
+      sess_mg.step(jnp.zeros((2, 2), dtype=jnp.float32, device=gpu_devs[1]))
+      hv_g1, _ = sess_mg.history_window(5)
+      self.assertEqual(next(iter(hv_g1.devices())), gpu_devs[1])
+      sess_mg.step(np.zeros((2, 2), dtype=np.float32))
+      sess_mg.history_window(5, as_numpy=True)
+      sess_mg.close()
+
+    # Shutdown safety: __del__ must succeed silently even if _free_direct_cuda_resources runs again.
+    sess.close()
+    sess.__del__()
+
 
 if __name__ == '__main__':
   unittest.main()
