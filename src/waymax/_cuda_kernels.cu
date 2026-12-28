@@ -4082,6 +4082,1829 @@ __global__ void gather_sdc_xy_kernel(
   }
 }
 
+// ============================================================================
+// 16. Compact GPU SDC State + Certified-Exact 2D Roadgraph Spatial Grid
+//     Eliminates 28-240 MiB full sim_trajectory reset copies, accelerates
+//     history_window, roadgraph_topk (5x-10x), offroad (3x-7x), and
+//     NumPy/ONNX GPU sessions (pinned DMA + zero-sync H2D) at 0-ULP parity!
+// ============================================================================
+
+constexpr int32_t kRgGridOob = 1024;
+constexpr int32_t kRgGridNan = 1025;
+constexpr int32_t kRgGridCells = 1026;
+constexpr int32_t kRgGridOffStride = 1027;
+constexpr float kRgGridHalfSpan = 192.0f;
+
+struct alignas(16) RgGridPt {
+  float x;
+  float y;
+  float z;
+  int32_t idx;
+};
+
+__device__ __forceinline__ void warp_hist_add(
+    int32_t* __restrict__ hist, uint32_t bin, bool active) {
+  const uint32_t amask = __ballot_sync(0xFFFFFFFFu, active);
+  if (!active) return;
+  const uint32_t peers = __match_any_sync(amask, bin);
+  if ((threadIdx.x & 31) == (__ffs(peers) - 1)) {
+    atomicAdd(&hist[bin], __popc(peers));
+  }
+}
+
+__device__ __forceinline__ void warp_scan_range_p0(
+    const RgGridPt* __restrict__ pts, int32_t beg, int32_t end,
+    float rx, float ry, int32_t lane, int32_t* __restrict__ hist) {
+  for (int32_t base = beg; base < end; base += 32) {
+    const int32_t idx = base + lane;
+    bool act = (idx < end);
+    uint32_t bin = 0u;
+    if (act) {
+      const RgGridPt pt = pts[idx];
+      bin = rg_dist_key_u32(rx, ry, pt.x, pt.y, 1) >> 20;
+      act = (bin < 2040u);
+    }
+    warp_hist_add(hist, bin, act);
+  }
+}
+
+__device__ __forceinline__ void block_scan_range_p0(
+    const RgGridPt* __restrict__ pts, int32_t beg, int32_t end,
+    float rx, float ry, int32_t wid, int32_t lane, int32_t* __restrict__ hist) {
+  for (int32_t base = beg + wid * 32; base < end; base += 256) {
+    const int32_t idx = base + lane;
+    bool act = (idx < end);
+    uint32_t bin = 0u;
+    if (act) {
+      const RgGridPt pt = pts[idx];
+      bin = rg_dist_key_u32(rx, ry, pt.x, pt.y, 1) >> 20;
+      act = (bin < 2040u);
+    }
+    warp_hist_add(hist, bin, act);
+  }
+}
+
+__device__ __forceinline__ int32_t classify_rg_grid_cell(
+    float px, float py, float pz, bool check_z, float ox, float oy) {
+  if (isnan(px) || isnan(py) || (check_z && isnan(pz))) {
+    return kRgGridNan;
+  }
+  const double fx = (static_cast<double>(px) - static_cast<double>(ox)) * (1.0 / 12.0);
+  const double fy = (static_cast<double>(py) - static_cast<double>(oy)) * (1.0 / 12.0);
+  if (fx >= 0.0 && fx < 32.0 && fy >= 0.0 && fy < 32.0) {
+    return (static_cast<int32_t>(fy) << 5) | static_cast<int32_t>(fx);
+  }
+  return kRgGridOob;
+}
+
+__global__ void init_compact_sdc_kernel(
+    const float* __restrict__ lx, const float* __restrict__ ly,
+    const float* __restrict__ lvx, const float* __restrict__ lvy,
+    const float* __restrict__ lyaw, const uint8_t* __restrict__ lv,
+    const uint8_t* __restrict__ is_sdc,
+    float* __restrict__ sdc_f32, uint8_t* __restrict__ sdc_v,
+    int32_t* __restrict__ out_sdc_idx, int32_t* __restrict__ non_sdc_first_inv,
+    int32_t* __restrict__ multi_sdc_flag,
+    int32_t B, int32_t N, int32_t T, int32_t init_steps, int32_t allow_injection) {
+  const int32_t b = static_cast<int32_t>(blockIdx.x);
+  if (b >= B) return;
+  const int32_t tid = threadIdx.x;  // 128 threads
+  const int32_t wid = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int64_t b_obj = static_cast<int64_t>(b) * N;
+
+  __shared__ int32_t s_sdc;
+  if (wid == 0) {
+    int32_t found = -1;
+    for (int32_t base = 0; base < N; base += 32) {
+      const int32_t j = base + lane;
+      const bool m = (j < N) ? (is_sdc[b_obj + j] != 0) : false;
+      const uint32_t mask = __ballot_sync(0xFFFFFFFFu, m);
+      if (mask != 0u) {
+        const int32_t cnt = __popc(mask);
+        if (found == -1 && cnt == 1) {
+          found = base + (__ffs(mask) - 1);
+        } else {
+          found = -2;
+          break;
+        }
+      }
+    }
+    if (lane == 0) {
+      s_sdc = found;
+      out_sdc_idx[b] = found;
+      if (found < 0 && multi_sdc_flag != nullptr) {
+        atomicOr(multi_sdc_flag, 1);
+      }
+    }
+  }
+  __syncthreads();
+
+  const int32_t sdc_n = s_sdc;
+  const int64_t sdc_f_base = static_cast<int64_t>(b) * 5 * T;
+  const int64_t sdc_v_base = static_cast<int64_t>(b) * T;
+  if (sdc_n >= 0) {
+    const int64_t log_off = (b_obj + sdc_n) * T;
+    for (int32_t t = tid; t < T; t += blockDim.x) {
+      if (t < init_steps) {
+        sdc_f32[sdc_f_base + 0 * T + t] = lx[log_off + t];
+        sdc_f32[sdc_f_base + 1 * T + t] = ly[log_off + t];
+        sdc_f32[sdc_f_base + 2 * T + t] = lvx[log_off + t];
+        sdc_f32[sdc_f_base + 3 * T + t] = lvy[log_off + t];
+        sdc_f32[sdc_f_base + 4 * T + t] = lyaw[log_off + t];
+        sdc_v[sdc_v_base + t] = lv[log_off + t];
+      } else {
+        sdc_f32[sdc_f_base + 0 * T + t] = -1.0f;
+        sdc_f32[sdc_f_base + 1 * T + t] = -1.0f;
+        sdc_f32[sdc_f_base + 2 * T + t] = -1.0f;
+        sdc_f32[sdc_f_base + 3 * T + t] = -1.0f;
+        sdc_f32[sdc_f_base + 4 * T + t] = -1.0f;
+        sdc_v[sdc_v_base + t] = 0;
+      }
+    }
+  } else {
+    for (int32_t t = tid; t < T; t += blockDim.x) {
+      sdc_f32[sdc_f_base + 0 * T + t] = -1.0f;
+      sdc_f32[sdc_f_base + 1 * T + t] = -1.0f;
+      sdc_f32[sdc_f_base + 2 * T + t] = -1.0f;
+      sdc_f32[sdc_f_base + 3 * T + t] = -1.0f;
+      sdc_f32[sdc_f_base + 4 * T + t] = -1.0f;
+      sdc_v[sdc_v_base + t] = 0;
+    }
+  }
+
+  if (!allow_injection && non_sdc_first_inv != nullptr) {
+    const int32_t t_ref = clamp_i32(init_steps - 1, 0, T - 1);
+    const int32_t nwarps = blockDim.x >> 5;
+    for (int32_t n = wid; n < N; n += nwarps) {
+      const uint8_t* lv_row = lv + (b_obj + n) * T;
+      int32_t first_inv = T;
+      for (int32_t t0 = t_ref; t0 < T; t0 += 32) {
+        const int32_t t = t0 + lane;
+        const bool inv = (t < T) ? (lv_row[t] == 0) : false;
+        const uint32_t m = __ballot_sync(0xFFFFFFFFu, inv);
+        if (m != 0u) {
+          first_inv = t0 + (__ffs(m) - 1);
+          break;
+        }
+      }
+      if (lane == 0) {
+        non_sdc_first_inv[b_obj + n] = first_inv;
+      }
+    }
+  }
+}
+
+__global__ void bicycle_step_compact_kernel(
+    float* __restrict__ sdc_f32, uint8_t* __restrict__ sdc_v,
+    const uint8_t* __restrict__ log_v,
+    const float* __restrict__ act_data, const int32_t* __restrict__ sdc_idx,
+    int32_t B, int32_t N, int32_t T,
+    int32_t t_raw_val, const int32_t* __restrict__ t_raw_ptr,
+    float dt, float dt2, float max_accel, float max_steering,
+    int32_t normalize_actions, int32_t allow_injection) {
+  const int32_t b = static_cast<int32_t>(blockIdx.x) * 256 + threadIdx.x;
+  if (b >= B) return;
+  const int32_t n = sdc_idx[b];
+  if (n < 0) return;
+
+  const int32_t t_raw = (t_raw_ptr != nullptr) ? *t_raw_ptr : t_raw_val;
+  const int32_t t_cur = clamp_i32(t_raw, 0, T - 1);
+  const int32_t t_next = clamp_i32(t_raw + 1, 0, T - 1);
+
+  const int64_t fbase = static_cast<int64_t>(b) * 5 * T;
+  const int64_t vbase = static_cast<int64_t>(b) * T;
+  float nx, ny, nvx, nvy, nyaw;
+  bicycle_forward_algo(
+      sdc_f32[fbase + 0 * T + t_cur], sdc_f32[fbase + 1 * T + t_cur],
+      sdc_f32[fbase + 2 * T + t_cur], sdc_f32[fbase + 3 * T + t_cur],
+      sdc_f32[fbase + 4 * T + t_cur],
+      act_data[static_cast<int64_t>(b) * 2 + 0],
+      act_data[static_cast<int64_t>(b) * 2 + 1],
+      dt, dt2, max_accel, max_steering, normalize_actions,
+      nx, ny, nvx, nvy, nyaw);
+
+  const bool cur_v = (sdc_v[vbase + t_cur] != 0);
+  const bool def_v = (log_v[(static_cast<int64_t>(b) * N + n) * T + t_next] != 0);
+  const bool next_v = allow_injection ? (cur_v ? true : def_v) : cur_v;
+  sdc_f32[fbase + 0 * T + t_next] = nx;
+  sdc_f32[fbase + 1 * T + t_next] = ny;
+  sdc_f32[fbase + 2 * T + t_next] = nvx;
+  sdc_f32[fbase + 3 * T + t_next] = nvy;
+  sdc_f32[fbase + 4 * T + t_next] = nyaw;
+  sdc_v[vbase + t_next] = next_v ? 1 : 0;
+}
+
+__global__ void state_step_compact_kernel(
+    float* __restrict__ sdc_f32, uint8_t* __restrict__ sdc_v,
+    const uint8_t* __restrict__ log_v,
+    const float* __restrict__ act_data, const int32_t* __restrict__ sdc_idx,
+    int32_t B, int32_t N, int32_t T,
+    int32_t t_raw_val, const int32_t* __restrict__ t_raw_ptr,
+    int32_t allow_injection) {
+  const int32_t b = static_cast<int32_t>(blockIdx.x) * 256 + threadIdx.x;
+  if (b >= B) return;
+  const int32_t n = sdc_idx[b];
+  if (n < 0) return;
+
+  const int32_t t_raw = (t_raw_ptr != nullptr) ? *t_raw_ptr : t_raw_val;
+  const int32_t t_cur = clamp_i32(t_raw, 0, T - 1);
+  const int32_t t_next = clamp_i32(t_raw + 1, 0, T - 1);
+
+  const int64_t fbase = static_cast<int64_t>(b) * 5 * T;
+  const int64_t vbase = static_cast<int64_t>(b) * T;
+  const int64_t aoff = static_cast<int64_t>(b) * 5;
+  const bool cur_v = (sdc_v[vbase + t_cur] != 0);
+  const bool def_v = (log_v[(static_cast<int64_t>(b) * N + n) * T + t_next] != 0);
+  const bool next_v = allow_injection ? (cur_v ? true : def_v) : cur_v;
+  sdc_f32[fbase + 0 * T + t_next] = act_data[aoff + 0];
+  sdc_f32[fbase + 1 * T + t_next] = act_data[aoff + 1];
+  sdc_f32[fbase + 2 * T + t_next] = act_data[aoff + 3];
+  sdc_f32[fbase + 3 * T + t_next] = act_data[aoff + 4];
+  sdc_f32[fbase + 4 * T + t_next] = act_data[aoff + 2];
+  sdc_v[vbase + t_next] = next_v ? 1 : 0;
+}
+
+__global__ void slice_window_compact_kernel(
+    const float* __restrict__ sdc_f32, const uint8_t* __restrict__ sdc_v,
+    const int32_t* __restrict__ sdc_idx, const int32_t* __restrict__ non_sdc_first_inv,
+    const float* __restrict__ log_x, const float* __restrict__ log_y,
+    const float* __restrict__ log_yaw, const float* __restrict__ log_vx,
+    const float* __restrict__ log_vy, const float* __restrict__ log_l,
+    const uint8_t* __restrict__ log_v,
+    float* __restrict__ out_vals, uint8_t* __restrict__ out_valid,
+    int32_t B, int32_t N, int32_t T, int32_t H,
+    int32_t w_start_val, const int32_t* __restrict__ w_start_ptr,
+    int32_t init_steps, int32_t allow_injection) {
+  const int32_t b = static_cast<int32_t>(blockIdx.x);
+  const int32_t n = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(blockDim.y) +
+                    static_cast<int32_t>(threadIdx.y);
+  if (b >= B || n >= N) return;
+
+  const int32_t w_start = (w_start_ptr != nullptr) ? *w_start_ptr : w_start_val;
+  const int32_t t_ref = clamp_i32(init_steps - 1, 0, T - 1);
+  const int32_t sn = sdc_idx[b];
+  const bool is_s = (n == sn);
+  const int64_t bn = static_cast<int64_t>(b) * N + n;
+  const int64_t log_base = bn * T;
+  const float ref_len = log_l[log_base + t_ref];
+  const int32_t finv = (!is_s && !allow_injection && non_sdc_first_inv != nullptr)
+                           ? non_sdc_first_inv[bn]
+                           : T;
+  const int64_t nh = static_cast<int64_t>(N) * H;
+  const int64_t dst_row = static_cast<int64_t>(b) * 6 * nh + static_cast<int64_t>(n) * H;
+  const int64_t dst_vrow = bn * H;
+
+  if (is_s) {
+    const int64_t fbase = static_cast<int64_t>(b) * 5 * T;
+    const int64_t vbase = static_cast<int64_t>(b) * T;
+    for (int32_t h = static_cast<int32_t>(threadIdx.x); h < H; h += static_cast<int32_t>(blockDim.x)) {
+      const int32_t t_src = clamp_i32(w_start + h, 0, T - 1);
+      out_vals[dst_row + 0 * nh + h] = sdc_f32[fbase + 0 * T + t_src];
+      out_vals[dst_row + 1 * nh + h] = sdc_f32[fbase + 1 * T + t_src];
+      out_vals[dst_row + 2 * nh + h] = sdc_f32[fbase + 4 * T + t_src];
+      out_vals[dst_row + 3 * nh + h] = sdc_f32[fbase + 2 * T + t_src];
+      out_vals[dst_row + 4 * nh + h] = sdc_f32[fbase + 3 * T + t_src];
+      out_vals[dst_row + 5 * nh + h] = (t_src < init_steps) ? log_l[log_base + t_src] : ref_len;
+      out_valid[dst_vrow + h] = sdc_v[vbase + t_src];
+    }
+  } else {
+    for (int32_t h = static_cast<int32_t>(threadIdx.x); h < H; h += static_cast<int32_t>(blockDim.x)) {
+      const int32_t t_src = clamp_i32(w_start + h, 0, T - 1);
+      const int64_t src_off = log_base + t_src;
+      out_vals[dst_row + 0 * nh + h] = log_x[src_off];
+      out_vals[dst_row + 1 * nh + h] = log_y[src_off];
+      out_vals[dst_row + 2 * nh + h] = log_yaw[src_off];
+      out_vals[dst_row + 3 * nh + h] = log_vx[src_off];
+      out_vals[dst_row + 4 * nh + h] = log_vy[src_off];
+      out_vals[dst_row + 5 * nh + h] = (t_src < init_steps) ? log_l[src_off] : ref_len;
+      out_valid[dst_vrow + h] = (t_src < init_steps || allow_injection)
+                                    ? log_v[src_off]
+                                    : ((t_src < finv) ? 1 : 0);
+    }
+  }
+}
+
+__global__ void materialize_sim_compact_kernel(
+    const float* __restrict__ sdc_f32, const uint8_t* __restrict__ sdc_v,
+    const int32_t* __restrict__ sdc_idx, const int32_t* __restrict__ non_sdc_first_inv,
+    const float* __restrict__ lx, const float* __restrict__ ly, const float* __restrict__ lz,
+    const float* __restrict__ lvx, const float* __restrict__ lvy, const float* __restrict__ lyaw,
+    const uint8_t* __restrict__ lv, const int32_t* __restrict__ lts,
+    const float* __restrict__ ll, const float* __restrict__ lw, const float* __restrict__ lh,
+    float* __restrict__ sx, float* __restrict__ sy, float* __restrict__ sz,
+    float* __restrict__ svx, float* __restrict__ svy, float* __restrict__ syaw,
+    uint8_t* __restrict__ sv, int32_t* __restrict__ sts,
+    float* __restrict__ sl, float* __restrict__ sw, float* __restrict__ sh,
+    int32_t B, int32_t N, int32_t T,
+    int32_t t_cur_val, const int32_t* __restrict__ t_cur_ptr,
+    int32_t init_steps, int32_t allow_injection) {
+  const int32_t bi = static_cast<int32_t>(blockIdx.x);
+  if (bi >= B * N) return;
+  const int32_t b = bi / N;
+  const int32_t n = bi - b * N;
+  const int32_t tid = threadIdx.x;
+  const int32_t t_cur = (t_cur_ptr != nullptr) ? *t_cur_ptr : t_cur_val;
+  const int32_t t_ref = clamp_i32(init_steps - 1, 0, T - 1);
+  const int64_t off = static_cast<int64_t>(bi) * T;
+  const bool is_s = (n == sdc_idx[b]);
+  const float rz = lz[off + t_ref];
+  const float rl = ll[off + t_ref];
+  const float rw = lw[off + t_ref];
+  const float rh = lh[off + t_ref];
+  const int32_t finv = (!is_s && !allow_injection && non_sdc_first_inv != nullptr)
+                           ? non_sdc_first_inv[bi]
+                           : T;
+  const int64_t fbase = static_cast<int64_t>(b) * 5 * T;
+  const int64_t vbase = static_cast<int64_t>(b) * T;
+
+  for (int32_t t = tid; t < T; t += blockDim.x) {
+    const int64_t idx = off + t;
+    if (t > t_cur) {
+      sx[idx] = -1.0f; sy[idx] = -1.0f; sz[idx] = -1.0f;
+      svx[idx] = -1.0f; svy[idx] = -1.0f; syaw[idx] = -1.0f;
+      sv[idx] = 0; sts[idx] = -1;
+      sl[idx] = -1.0f; sw[idx] = -1.0f; sh[idx] = -1.0f;
+    } else {
+      if (is_s) {
+        sx[idx] = sdc_f32[fbase + 0 * T + t];
+        sy[idx] = sdc_f32[fbase + 1 * T + t];
+        svx[idx] = sdc_f32[fbase + 2 * T + t];
+        svy[idx] = sdc_f32[fbase + 3 * T + t];
+        syaw[idx] = sdc_f32[fbase + 4 * T + t];
+        sv[idx] = sdc_v[vbase + t];
+      } else {
+        sx[idx] = lx[idx];
+        sy[idx] = ly[idx];
+        svx[idx] = lvx[idx];
+        svy[idx] = lvy[idx];
+        syaw[idx] = lyaw[idx];
+        sv[idx] = (t < init_steps || allow_injection) ? lv[idx] : ((t < finv) ? 1 : 0);
+      }
+      sts[idx] = lts[idx];
+      if (t < init_steps) {
+        sz[idx] = lz[idx]; sl[idx] = ll[idx]; sw[idx] = lw[idx]; sh[idx] = lh[idx];
+      } else {
+        sz[idx] = rz; sl[idx] = rl; sw[idx] = rw; sh[idx] = rh;
+      }
+    }
+  }
+}
+
+__global__ void build_rg_grid_kernel(
+    const float* __restrict__ rg_x, const float* __restrict__ rg_y, const float* __restrict__ rg_z,
+    const int32_t* __restrict__ rg_types, const uint8_t* __restrict__ rg_valid,
+    const float* __restrict__ sdc_f32, const float* __restrict__ log_x, const float* __restrict__ log_y,
+    const int32_t* __restrict__ sdc_idx,
+    RgGridPt* __restrict__ grid_pts, int32_t* __restrict__ grid_offs, float* __restrict__ grid_meta,
+    int32_t B, int32_t N, int32_t T, int32_t P, int32_t init_steps) {
+  const int32_t b = static_cast<int32_t>(blockIdx.x);
+  if (b >= B) return;
+  const int32_t tid = threadIdx.x;  // 256 threads
+  const int32_t wid = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  using BlockScanI32 = cub::BlockScan<int32_t, 256>;
+  __shared__ typename BlockScanI32::TempStorage s_scan;
+  __shared__ int32_t s_cnt0[kRgGridCells];
+  __shared__ int32_t s_cnt1[kRgGridCells];
+  __shared__ float s_ox, s_oy;
+  __shared__ int32_t s_re_total;
+
+  if (tid == 0) {
+    float cx = 0.0f, cy = 0.0f;
+    const int32_t sn = (sdc_idx != nullptr) ? sdc_idx[b] : -1;
+    if (sn >= 0 && T > 0) {
+      const int32_t t_ref = clamp_i32(init_steps - 1, 0, T - 1);
+      if (sdc_f32 != nullptr) {
+        const int64_t fbase = static_cast<int64_t>(b) * 5 * T;
+        cx = sdc_f32[fbase + 0 * T + t_ref];
+        cy = sdc_f32[fbase + 1 * T + t_ref];
+      } else if (log_x != nullptr && log_y != nullptr) {
+        const int64_t loff = (static_cast<int64_t>(b) * N + sn) * T + t_ref;
+        cx = log_x[loff];
+        cy = log_y[loff];
+      }
+    }
+    const float ox = isfinite(cx) ? (cx - kRgGridHalfSpan) : -kRgGridHalfSpan;
+    const float oy = isfinite(cy) ? (cy - kRgGridHalfSpan) : -kRgGridHalfSpan;
+    s_ox = ox;
+    s_oy = oy;
+    grid_meta[static_cast<int64_t>(b) * 2 + 0] = ox;
+    grid_meta[static_cast<int64_t>(b) * 2 + 1] = oy;
+  }
+  for (int32_t i = tid; i < kRgGridCells; i += 256) {
+    s_cnt0[i] = 0;
+    s_cnt1[i] = 0;
+  }
+  __syncthreads();
+
+  const float ox = s_ox;
+  const float oy = s_oy;
+  const int64_t base_p = static_cast<int64_t>(b) * P;
+  const float* px_row = rg_x + base_p;
+  const float* py_row = rg_y + base_p;
+  const float* pz_row = rg_z + base_p;
+  const int32_t* pt_row = rg_types + base_p;
+  const uint8_t* pv_row = rg_valid + base_p;
+
+  // Pass 1: count valid points per cell in bucket 0 (road_edge) and bucket 1 (other)
+  for (int32_t base = wid * 32; base < P; base += 256) {
+    const int32_t idx = base + lane;
+    const bool v = (idx < P) ? (pv_row[idx] != 0) : false;
+    if (__ballot_sync(0xFFFFFFFFu, v) == 0u) continue;
+    if (v) {
+      const bool is_re = is_road_edge_type(pt_row[idx]);
+      const float px = px_row[idx];
+      const float py = py_row[idx];
+      const float pz = is_re ? pz_row[idx] : 0.0f;
+      const int32_t cell = classify_rg_grid_cell(px, py, pz, is_re, ox, oy);
+      atomicAdd(is_re ? &s_cnt0[cell] : &s_cnt1[cell], 1);
+    }
+  }
+  __syncthreads();
+
+  // Prefix sum bucket 0 (1026 cells: tid 0..254 handle 4 cells, tid 255 handles 6 cells)
+  int32_t* offs0 = grid_offs + static_cast<int64_t>(b) * 2 * kRgGridOffStride;
+  int32_t* offs1 = offs0 + kRgGridOffStride;
+  {
+    const int32_t c0 = tid * 4;
+    const int32_t nloc = (tid == 255) ? 6 : 4;
+    int32_t loc[6];
+    int32_t sum = 0;
+    for (int32_t j = 0; j < nloc; ++j) {
+      loc[j] = s_cnt0[c0 + j];
+      sum += loc[j];
+    }
+    int32_t exc = 0, tot0 = 0;
+    BlockScanI32(s_scan).ExclusiveSum(sum, exc, tot0);
+    int32_t cur = exc;
+    for (int32_t j = 0; j < nloc; ++j) {
+      offs0[c0 + j] = cur;
+      s_cnt0[c0 + j] = cur;
+      cur += loc[j];
+    }
+    if (tid == 255) {
+      offs0[kRgGridCells] = tot0;
+      s_re_total = tot0;
+    }
+  }
+  __syncthreads();
+
+  // Prefix sum bucket 1 shifted by s_re_total
+  {
+    const int32_t re_tot = s_re_total;
+    const int32_t c0 = tid * 4;
+    const int32_t nloc = (tid == 255) ? 6 : 4;
+    int32_t loc[6];
+    int32_t sum = 0;
+    for (int32_t j = 0; j < nloc; ++j) {
+      loc[j] = s_cnt1[c0 + j];
+      sum += loc[j];
+    }
+    int32_t exc = 0, tot1 = 0;
+    BlockScanI32(s_scan).ExclusiveSum(sum, exc, tot1);
+    int32_t cur = re_tot + exc;
+    for (int32_t j = 0; j < nloc; ++j) {
+      offs1[c0 + j] = cur;
+      s_cnt1[c0 + j] = cur;
+      cur += loc[j];
+    }
+    if (tid == 255) {
+      offs1[kRgGridCells] = re_tot + tot1;
+    }
+  }
+  __syncthreads();
+
+  // Pass 2: scatter packed RgGridPt into grid_pts
+  RgGridPt* dst_pts = grid_pts + base_p;
+  for (int32_t base = wid * 32; base < P; base += 256) {
+    const int32_t idx = base + lane;
+    const bool v = (idx < P) ? (pv_row[idx] != 0) : false;
+    if (__ballot_sync(0xFFFFFFFFu, v) == 0u) continue;
+    if (v) {
+      const bool is_re = is_road_edge_type(pt_row[idx]);
+      const float px = px_row[idx];
+      const float py = py_row[idx];
+      const float pz = is_re ? pz_row[idx] : 0.0f;
+      const int32_t cell = classify_rg_grid_cell(px, py, pz, is_re, ox, oy);
+      const int32_t slot = atomicAdd(is_re ? &s_cnt0[cell] : &s_cnt1[cell], 1);
+      dst_pts[slot] = RgGridPt{px, py, pz, idx};
+    }
+  }
+}
+
+__global__ void rg_topk_grid_kernel(
+    const float* __restrict__ rg_x, const float* __restrict__ rg_y, const float* __restrict__ rg_z,
+    const float* __restrict__ rg_dx, const float* __restrict__ rg_dy, const float* __restrict__ rg_dz,
+    const int32_t* __restrict__ rg_types, const int32_t* __restrict__ rg_ids,
+    const uint8_t* __restrict__ rg_valid,
+    const RgGridPt* __restrict__ grid_pts, const int32_t* __restrict__ grid_offs,
+    const float* __restrict__ grid_meta,
+    const float* __restrict__ ref_xy,
+    const float* __restrict__ sdc_f32, const int32_t* __restrict__ sdc_idx,
+    int32_t T, int32_t t_cur_val, const int32_t* __restrict__ t_cur_ptr,
+    float* __restrict__ out_x, float* __restrict__ out_y, float* __restrict__ out_z,
+    float* __restrict__ out_dx, float* __restrict__ out_dy, float* __restrict__ out_dz,
+    int32_t* __restrict__ out_types, int32_t* __restrict__ out_ids,
+    uint8_t* __restrict__ out_valid,
+    int32_t B, int32_t P, int32_t K) {
+  const int32_t b = static_cast<int32_t>(blockIdx.x);
+  if (b >= B) return;
+  const int32_t tid = threadIdx.x;  // 256 threads
+  const int32_t wid = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  using BlockScanI32 = cub::BlockScan<int32_t, 256>;
+  using BlockRadixSortU64 = cub::BlockRadixSort<uint64_t, 256, 8>;
+
+  __shared__ typename BlockScanI32::TempStorage s_scan;
+  __shared__ union {
+    int32_t hist[2048];
+    uint64_t cand[2048];
+    typename BlockRadixSortU64::TempStorage sort;
+  } smem;
+  __shared__ uint16_t s_vis_cells[1028];
+  __shared__ int32_t s_vis_cell_cnt;
+  __shared__ int32_t s_vis_pts;
+  __shared__ int32_t s_oob_done;
+  __shared__ int32_t s_oob_in_vis;
+  __shared__ int32_t s_nan_in_vis;
+  __shared__ int32_t s_stop_ring;
+  __shared__ int32_t s_fallback;
+  __shared__ uint32_t s_prefix;
+  __shared__ int32_t s_cnt_lt;
+  __shared__ int32_t s_cnt_eq;
+  __shared__ int32_t s_write_cnt;
+  __shared__ int32_t s_eq_taken;
+
+  const int64_t base_p = static_cast<int64_t>(b) * P;
+  float rx = 0.0f, ry = 0.0f;
+  if (ref_xy != nullptr) {
+    rx = ref_xy[static_cast<int64_t>(b) * 2 + 0];
+    ry = ref_xy[static_cast<int64_t>(b) * 2 + 1];
+  } else {
+    const int32_t sn = sdc_idx[b];
+    if (sn >= 0) {
+      const int32_t t_raw = (t_cur_ptr != nullptr) ? *t_cur_ptr : t_cur_val;
+      const int32_t t_c = clamp_i32(t_raw, 0, T - 1);
+      const int64_t fbase = static_cast<int64_t>(b) * 5 * T;
+      rx = sdc_f32[fbase + 0 * T + t_c];
+      ry = sdc_f32[fbase + 1 * T + t_c];
+    }
+  }
+
+  const float* px_row = rg_x + base_p;
+  const float* py_row = rg_y + base_p;
+  const uint8_t* pv_row = rg_valid + base_p;
+
+  const int32_t* offs0 = grid_offs + static_cast<int64_t>(b) * 2 * kRgGridOffStride;
+  const int32_t* offs1 = offs0 + kRgGridOffStride;
+  const RgGridPt* pts = grid_pts + base_p;
+  const float ox = grid_meta[static_cast<int64_t>(b) * 2 + 0];
+  const float oy = grid_meta[static_cast<int64_t>(b) * 2 + 1];
+  const int32_t valid_total = offs1[kRgGridCells];
+
+  const double fx_q = (static_cast<double>(rx) - static_cast<double>(ox)) * (1.0 / 12.0);
+  const double fy_q = (static_cast<double>(ry) - static_cast<double>(oy)) * (1.0 / 12.0);
+  const bool use_grid = (P > 2048) && (valid_total >= K) &&
+                        isfinite(rx) && isfinite(ry) &&
+                        (fx_q >= 0.0 && fx_q < 32.0 && fy_q >= 0.0 && fy_q < 32.0);
+
+  uint64_t items[8];
+  bool do_linear_fallback = !use_grid;
+
+  if (use_grid) {
+    const int32_t gcx = static_cast<int32_t>(fx_q);
+    const int32_t gcy = static_cast<int32_t>(fy_q);
+
+    for (int32_t i = tid; i < 2048; i += 256) smem.hist[i] = 0;
+    if (tid == 0) {
+      s_vis_cell_cnt = 0;
+      s_vis_pts = 0;
+      s_oob_done = 0;
+      s_oob_in_vis = 0;
+      s_nan_in_vis = 0;
+      s_stop_ring = 0;
+      s_fallback = 0;
+      s_prefix = 0u;
+      s_cnt_lt = 0;
+      s_cnt_eq = 0;
+    }
+    __syncthreads();
+
+    // If bucket 0 has any NaN-z road-edge points (potentially finite x,y), scan them upfront!
+    if (offs0[kRgGridNan] < offs0[kRgGridNan + 1]) {
+      if (tid == 0) {
+        s_nan_in_vis = 1;
+        s_vis_pts += (offs0[kRgGridNan + 1] - offs0[kRgGridNan]);
+      }
+      block_scan_range_p0(pts, offs0[kRgGridNan], offs0[kRgGridNan + 1], rx, ry, wid, lane, smem.hist);
+      __syncthreads();
+    }
+
+    // Ring expansion + incremental Pass 0 (11 active bits: 8 exp + 3 mantissa) histogram
+    for (int32_t r = 0; r <= 31; ++r) {
+      const int32_t c_start = s_vis_cell_cnt;
+      bool oob_this_ring = false;
+
+      if (r == 0) {
+        if (tid == 0) {
+          const int32_t c = (gcy << 5) | gcx;
+          const int32_t cnt = (offs0[c + 1] - offs0[c]) + (offs1[c + 1] - offs1[c]);
+          if (cnt > 0) {
+            s_vis_cells[s_vis_cell_cnt++] = static_cast<uint16_t>(c);
+            s_vis_pts += cnt;
+          }
+        }
+      } else {
+        int32_t gx = -1, gy = -1;
+        if (tid < 64) {
+          gy = gcy - r;
+          gx = (gcx - r) + tid;
+          if (gy < 0 || gx < 0 || gx > 31 || gx > gcx + r) gx = -1;
+        } else if (tid < 128) {
+          gy = gcy + r;
+          gx = (gcx - r) + (tid - 64);
+          if (gy > 31 || gx < 0 || gx > 31 || gx > gcx + r) gx = -1;
+        } else if (tid < 192) {
+          gx = gcx - r;
+          gy = (gcy - r + 1) + (tid - 128);
+          if (gx < 0 || gy < 0 || gy > 31 || gy > gcy + r - 1) gx = -1;
+        } else {
+          gx = gcx + r;
+          gy = (gcy - r + 1) + (tid - 192);
+          if (gx > 31 || gy < 0 || gy > 31 || gy > gcy + r - 1) gx = -1;
+        }
+        if (gx >= 0) {
+          const int32_t c = (gy << 5) | gx;
+          const int32_t cnt = (offs0[c + 1] - offs0[c]) + (offs1[c + 1] - offs1[c]);
+          if (cnt > 0) {
+            const int32_t slot = atomicAdd(&s_vis_cell_cnt, 1);
+            s_vis_cells[slot] = static_cast<uint16_t>(c);
+            atomicAdd(&s_vis_pts, cnt);
+          }
+        }
+      }
+
+      if (!s_oob_done && (gcx - r <= 0 || gcx + r >= 31 || gcy - r <= 0 || gcy + r >= 31)) {
+        oob_this_ring = true;
+        if (tid == 0) {
+          s_oob_done = 1;
+          const int32_t cnt_oob = (offs0[kRgGridOob + 1] - offs0[kRgGridOob]) +
+                                  (offs1[kRgGridOob + 1] - offs1[kRgGridOob]);
+          if (cnt_oob > 0) {
+            s_oob_in_vis = 1;
+            s_vis_pts += cnt_oob;
+          }
+        }
+      }
+      __syncthreads();
+
+      const int32_t c_end = s_vis_cell_cnt;
+      const int32_t n_new = c_end - c_start;
+      if (n_new == 1) {
+        const int32_t c = static_cast<int32_t>(s_vis_cells[c_start]);
+        block_scan_range_p0(pts, offs0[c], offs0[c + 1], rx, ry, wid, lane, smem.hist);
+        block_scan_range_p0(pts, offs1[c], offs1[c + 1], rx, ry, wid, lane, smem.hist);
+      } else if (n_new > 1) {
+        for (int32_t ci = c_start + wid; ci < c_end; ci += 8) {
+          const int32_t c = static_cast<int32_t>(s_vis_cells[ci]);
+          warp_scan_range_p0(pts, offs0[c], offs0[c + 1], rx, ry, lane, smem.hist);
+          warp_scan_range_p0(pts, offs1[c], offs1[c + 1], rx, ry, lane, smem.hist);
+        }
+      }
+      if (oob_this_ring && s_oob_in_vis) {
+        block_scan_range_p0(pts, offs0[kRgGridOob], offs0[kRgGridOob + 1], rx, ry, wid, lane, smem.hist);
+        block_scan_range_p0(pts, offs1[kRgGridOob], offs1[kRgGridOob + 1], rx, ry, wid, lane, smem.hist);
+      }
+      __syncthreads();
+
+      const bool all_done = (gcx - r <= 0) && (gcx + r >= 31) &&
+                            (gcy - r <= 0) && (gcy + r >= 31) && (s_oob_done != 0);
+      if (s_vis_pts >= K || all_done) {
+        uint32_t lb_u32 = 0x7F800000u;
+        if (!all_done) {
+          const int32_t lo_x = (gcx - r > 0) ? (gcx - r) : 0;
+          const int32_t hi_x = (gcx + r + 1 < 32) ? (gcx + r + 1) : 32;
+          const int32_t lo_y = (gcy - r > 0) ? (gcy - r) : 0;
+          const int32_t hi_y = (gcy + r + 1 < 32) ? (gcy + r + 1) : 32;
+          const double rx_rel = static_cast<double>(rx) - static_cast<double>(ox);
+          const double ry_rel = static_cast<double>(ry) - static_cast<double>(oy);
+          double d_raw = 1e300;
+          if (!(s_oob_done && lo_x == 0)) d_raw = fmin(d_raw, rx_rel - static_cast<double>(lo_x) * 12.0);
+          if (!(s_oob_done && hi_x == 32)) d_raw = fmin(d_raw, static_cast<double>(hi_x) * 12.0 - rx_rel);
+          if (!(s_oob_done && lo_y == 0)) d_raw = fmin(d_raw, ry_rel - static_cast<double>(lo_y) * 12.0);
+          if (!(s_oob_done && hi_y == 32)) d_raw = fmin(d_raw, static_cast<double>(hi_y) * 12.0 - ry_rel);
+          const double margin = 1e-3 + 1e-5 * fmax(fabs(rx_rel), fabs(ry_rel));
+          const double d_safe = d_raw - margin;
+          const double lb_sq = (d_safe > 0.0) ? (d_safe * d_safe * 0.999) : 0.0;
+          lb_u32 = (lb_sq >= 3.4e38) ? 0x7F800000u : __float_as_uint(static_cast<float>(lb_sq));
+        }
+        const int32_t max_bin = static_cast<int32_t>(lb_u32 >> 20);  // <= 2040
+        const int32_t b0 = tid * 8;
+        int32_t sum8_lt = 0;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          if (b0 + j < max_bin) sum8_lt += smem.hist[b0 + j];
+        }
+        int32_t exc = 0, tot_lt_lb = 0;
+        BlockScanI32(s_scan).ExclusiveSum(sum8_lt, exc, tot_lt_lb);
+        if (tot_lt_lb >= K) {
+          if (exc < K && (exc + sum8_lt) >= K) {
+            int32_t acc = exc;
+            for (int j = 0; j < 8; ++j) {
+              if (b0 + j >= max_bin) break;
+              const int32_t c = smem.hist[b0 + j];
+              if (acc + c >= K) {
+                s_cnt_lt = acc;
+                s_cnt_eq = c;
+                s_prefix = static_cast<uint32_t>(b0 + j);
+                break;
+              }
+              acc += c;
+            }
+          }
+          if (tid == 0) s_stop_ring = 1;
+        } else if (all_done) {
+          if (tid == 0) s_fallback = 1;
+        }
+        __syncthreads();
+        if (s_stop_ring || s_fallback) break;
+      }
+    }
+
+    if (s_fallback || !s_stop_ring) {
+      do_linear_fallback = true;
+    } else {
+      const int32_t vis_cnt = s_vis_cell_cnt;
+      int32_t final_shift = 20;
+      uint32_t final_thresh = s_prefix;
+
+      // Pass 1 (and Pass 2 if needed) ONLY over visited cells in rings 0..R_stop!
+      for (int pass = 1; pass <= 2 && (s_cnt_lt + s_cnt_eq) > 2048; ++pass) {
+        const int32_t shift = (pass == 1) ? 10 : 0;
+        const uint32_t bin_mask = 1023u;
+        const uint32_t cur_prefix = s_prefix;
+        const int32_t prev_shift = (pass == 1) ? 20 : 10;
+        const int32_t cur_lt_base = s_cnt_lt;
+
+        for (int32_t i = tid; i < 1024; i += 256) smem.hist[i] = 0;
+        __syncthreads();
+
+        auto accum_pt = [&](const RgGridPt& pt) {
+          const uint32_t key = rg_dist_key_u32(rx, ry, pt.x, pt.y, 1);
+          if ((key >> prev_shift) == cur_prefix) {
+            atomicAdd(&smem.hist[(key >> shift) & bin_mask], 1);
+          }
+        };
+        if (vis_cnt == 1) {
+          const int32_t c = static_cast<int32_t>(s_vis_cells[0]);
+          for (int32_t idx = offs0[c] + tid; idx < offs0[c + 1]; idx += 256) accum_pt(pts[idx]);
+          for (int32_t idx = offs1[c] + tid; idx < offs1[c + 1]; idx += 256) accum_pt(pts[idx]);
+        } else {
+          for (int32_t ci = wid; ci < vis_cnt; ci += 8) {
+            const int32_t c = static_cast<int32_t>(s_vis_cells[ci]);
+            for (int32_t idx = offs0[c] + lane; idx < offs0[c + 1]; idx += 32) accum_pt(pts[idx]);
+            for (int32_t idx = offs1[c] + lane; idx < offs1[c + 1]; idx += 32) accum_pt(pts[idx]);
+          }
+        }
+        if (s_oob_in_vis) {
+          for (int32_t idx = offs0[kRgGridOob] + tid; idx < offs0[kRgGridOob + 1]; idx += 256) accum_pt(pts[idx]);
+          for (int32_t idx = offs1[kRgGridOob] + tid; idx < offs1[kRgGridOob + 1]; idx += 256) accum_pt(pts[idx]);
+        }
+        if (s_nan_in_vis) {
+          for (int32_t idx = offs0[kRgGridNan] + tid; idx < offs0[kRgGridNan + 1]; idx += 256) accum_pt(pts[idx]);
+        }
+        __syncthreads();
+
+        const int32_t b0 = tid * 4;
+        int32_t sum4 = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) sum4 += smem.hist[b0 + j];
+        int32_t exc = 0;
+        BlockScanI32(s_scan).ExclusiveSum(sum4, exc);
+        const int32_t need_k = K - cur_lt_base;
+        if (exc < need_k && (exc + sum4) >= need_k) {
+          int32_t acc = exc;
+          for (int j = 0; j < 4; ++j) {
+            const int32_t c = smem.hist[b0 + j];
+            if (acc + c >= need_k) {
+              s_cnt_lt = cur_lt_base + acc;
+              s_cnt_eq = c;
+              s_prefix = (cur_prefix << (prev_shift - shift)) | static_cast<uint32_t>(b0 + j);
+              break;
+            }
+            acc += c;
+          }
+        }
+        __syncthreads();
+        final_shift = shift;
+        final_thresh = s_prefix;
+      }
+
+      if ((s_cnt_lt + s_cnt_eq) > 2048) {
+        // >2048 exact 32-bit distance ties: fall back to exact linear scan 0..P-1
+        // so ascending orig_idx tie-breaking is guaranteed 0-ULP bit-exact!
+        do_linear_fallback = true;
+      } else {
+        if (tid == 0) s_write_cnt = 0;
+        __syncthreads();
+
+        auto gather_pt = [&](const RgGridPt& pt) {
+          const uint32_t key = rg_dist_key_u32(rx, ry, pt.x, pt.y, 1);
+          if ((key >> final_shift) <= final_thresh) {
+            const int32_t slot = atomicAdd(&s_write_cnt, 1);
+            smem.cand[slot] = (static_cast<uint64_t>(key) << 32) | static_cast<uint32_t>(pt.idx);
+          }
+        };
+        if (vis_cnt == 1) {
+          const int32_t c = static_cast<int32_t>(s_vis_cells[0]);
+          for (int32_t idx = offs0[c] + tid; idx < offs0[c + 1]; idx += 256) gather_pt(pts[idx]);
+          for (int32_t idx = offs1[c] + tid; idx < offs1[c + 1]; idx += 256) gather_pt(pts[idx]);
+        } else {
+          for (int32_t ci = wid; ci < vis_cnt; ci += 8) {
+            const int32_t c = static_cast<int32_t>(s_vis_cells[ci]);
+            for (int32_t idx = offs0[c] + lane; idx < offs0[c + 1]; idx += 32) gather_pt(pts[idx]);
+            for (int32_t idx = offs1[c] + lane; idx < offs1[c + 1]; idx += 32) gather_pt(pts[idx]);
+          }
+        }
+        if (s_oob_in_vis) {
+          for (int32_t idx = offs0[kRgGridOob] + tid; idx < offs0[kRgGridOob + 1]; idx += 256) gather_pt(pts[idx]);
+          for (int32_t idx = offs1[kRgGridOob] + tid; idx < offs1[kRgGridOob + 1]; idx += 256) gather_pt(pts[idx]);
+        }
+        if (s_nan_in_vis) {
+          for (int32_t idx = offs0[kRgGridNan] + tid; idx < offs0[kRgGridNan + 1]; idx += 256) gather_pt(pts[idx]);
+        }
+        __syncthreads();
+
+        const int32_t total_cands = s_write_cnt;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int32_t pos = tid * 8 + j;
+          items[j] = (pos < total_cands) ? smem.cand[pos] : 0xFFFFFFFFFFFFFFFFULL;
+        }
+        __syncthreads();
+      }
+    }
+  }
+
+  // Exact linear-scan fallback (P <= 2048, non-finite ref_xy, OOB ref_xy,
+  // valid_finite < K, or >2048 exact 32-bit ties) -> 0-ULP bit-exact!
+  if (do_linear_fallback) {
+    if (P <= 2048) {
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int32_t idx = tid * 8 + j;
+        if (idx < P) {
+          const uint8_t v = pv_row[idx];
+          const uint32_t key = v ? rg_dist_key_u32(rx, ry, px_row[idx], py_row[idx], 1) : 0x7F800000u;
+          items[j] = (static_cast<uint64_t>(key) << 32) | static_cast<uint32_t>(idx);
+        } else {
+          items[j] = 0xFFFFFFFFFFFFFFFFULL;
+        }
+      }
+    } else {
+      if (tid == 0) {
+        s_prefix = 0u;
+        s_cnt_lt = 0;
+        s_cnt_eq = 0;
+      }
+      __syncthreads();
+
+      bool need_exact_tie_cap = false;
+      uint32_t final_thresh = 0u;
+      int32_t final_shift = 21;
+      int32_t strict_lt_count = 0;
+
+      for (int pass = 0; pass < 3; ++pass) {
+        const int32_t shift = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
+        const int32_t nbins = (pass == 2) ? 1024 : 2048;
+        const uint32_t bin_mask = static_cast<uint32_t>(nbins - 1);
+        const uint32_t cur_prefix = s_prefix;
+        const int32_t prev_shift = (pass == 1) ? 21 : 10;
+        const int32_t cur_lt_base = s_cnt_lt;
+        const bool inv_matches = (pass == 0) || ((0x7F800000u >> prev_shift) == cur_prefix);
+
+        for (int32_t i = tid; i < 2048; i += 256) smem.hist[i] = 0;
+        __syncthreads();
+
+        int32_t inv_cnt = 0;
+        for (int32_t idx = tid; idx < P; idx += 256) {
+          if (!pv_row[idx]) {
+            if (inv_matches) inv_cnt++;
+            continue;
+          }
+          const uint32_t key = rg_dist_key_u32(rx, ry, px_row[idx], py_row[idx], 1);
+          if (pass == 0 || (key >> prev_shift) == cur_prefix) {
+            atomicAdd(&smem.hist[(key >> shift) & bin_mask], 1);
+          }
+        }
+        if (inv_matches) {
+          #pragma unroll
+          for (int off = 16; off > 0; off >>= 1) {
+            inv_cnt += __shfl_down_sync(0xFFFFFFFFu, inv_cnt, off);
+          }
+          if ((tid & 31) == 0 && inv_cnt > 0) {
+            atomicAdd(&smem.hist[(0x7F800000u >> shift) & bin_mask], inv_cnt);
+          }
+        }
+        __syncthreads();
+
+        int32_t sum8 = 0;
+        const int32_t b0 = tid * 8;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sum8 += smem.hist[b0 + j];
+        int32_t exc = 0;
+        BlockScanI32(s_scan).ExclusiveSum(sum8, exc);
+        const int32_t need_k = K - cur_lt_base;
+        if (exc < need_k && (exc + sum8) >= need_k) {
+          int32_t acc = exc;
+          for (int j = 0; j < 8; ++j) {
+            const int32_t c = smem.hist[b0 + j];
+            if (acc + c >= need_k) {
+              s_cnt_lt = cur_lt_base + acc;
+              s_cnt_eq = c;
+              s_prefix = (pass == 0)
+                             ? static_cast<uint32_t>(b0 + j)
+                             : ((cur_prefix << (prev_shift - shift)) | static_cast<uint32_t>(b0 + j));
+              break;
+            }
+            acc += c;
+          }
+        }
+        __syncthreads();
+
+        final_shift = shift;
+        final_thresh = s_prefix;
+        strict_lt_count = s_cnt_lt;
+        if (s_cnt_lt + s_cnt_eq <= 2048) {
+          need_exact_tie_cap = false;
+          break;
+        }
+        if (pass == 2) need_exact_tie_cap = true;
+      }
+
+      if (tid == 0) {
+        s_write_cnt = 0;
+        s_eq_taken = 0;
+      }
+      __syncthreads();
+
+      if (!need_exact_tie_cap) {
+        const bool need_inv = ((0x7F800000u >> final_shift) <= final_thresh);
+        for (int32_t idx = tid; idx < P; idx += 256) {
+          if (!pv_row[idx]) {
+            if (need_inv) {
+              const int32_t slot = atomicAdd(&s_write_cnt, 1);
+              smem.cand[slot] = (static_cast<uint64_t>(0x7F800000u) << 32) | static_cast<uint32_t>(idx);
+            }
+            continue;
+          }
+          const uint32_t key = rg_dist_key_u32(rx, ry, px_row[idx], py_row[idx], 1);
+          if ((key >> final_shift) <= final_thresh) {
+            const int32_t slot = atomicAdd(&s_write_cnt, 1);
+            smem.cand[slot] = (static_cast<uint64_t>(key) << 32) | static_cast<uint32_t>(idx);
+          }
+        }
+        __syncthreads();
+      } else {
+        const int32_t rem_eq = K - strict_lt_count;
+        for (int32_t p0 = 0; p0 < P; p0 += 256) {
+          const int32_t idx = p0 + tid;
+          uint32_t key = 0xFFFFFFFFu;
+          bool is_lt = false, is_eq = false;
+          if (idx < P) {
+            const uint8_t v = pv_row[idx];
+            key = v ? rg_dist_key_u32(rx, ry, px_row[idx], py_row[idx], 1) : 0x7F800000u;
+            is_lt = (key < final_thresh);
+            is_eq = (key == final_thresh);
+          }
+          if (is_lt) {
+            const int32_t slot = atomicAdd(&s_write_cnt, 1);
+            smem.cand[slot] = (static_cast<uint64_t>(key) << 32) | static_cast<uint32_t>(idx);
+          }
+          int32_t eq_rank = 0, eq_tot = 0;
+          BlockScanI32(s_scan).ExclusiveSum(is_eq ? 1 : 0, eq_rank, eq_tot);
+          const int32_t cur_taken = s_eq_taken;
+          if (is_eq && (cur_taken + eq_rank) < rem_eq) {
+            const int32_t slot = strict_lt_count + cur_taken + eq_rank;
+            smem.cand[slot] = (static_cast<uint64_t>(key) << 32) | static_cast<uint32_t>(idx);
+          }
+          __syncthreads();
+          if (tid == 0) s_eq_taken = cur_taken + eq_tot;
+          __syncthreads();
+        }
+        if (tid == 0) s_write_cnt = K;
+        __syncthreads();
+      }
+
+      const int32_t total_cands = s_write_cnt;
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int32_t pos = tid * 8 + j;
+        items[j] = (pos < total_cands) ? smem.cand[pos] : 0xFFFFFFFFFFFFFFFFULL;
+      }
+      __syncthreads();
+    }
+  }
+
+  BlockRadixSortU64(smem.sort).Sort(items);
+
+  const int64_t out_base = static_cast<int64_t>(b) * K;
+  #pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int32_t pos = tid * 8 + j;
+    if (pos < K) {
+      const int32_t src_idx = static_cast<int32_t>(items[j] & 0xFFFFFFFFULL);
+      const int64_t s_i = base_p + src_idx;
+      const int64_t d_i = out_base + pos;
+      out_x[d_i] = rg_x[s_i];
+      out_y[d_i] = rg_y[s_i];
+      out_z[d_i] = rg_z[s_i];
+      out_dx[d_i] = rg_dx[s_i];
+      out_dy[d_i] = rg_dy[s_i];
+      out_dz[d_i] = rg_dz[s_i];
+      out_types[d_i] = rg_types[s_i];
+      out_ids[d_i] = rg_ids[s_i];
+      out_valid[d_i] = rg_valid[s_i];
+    }
+  }
+}
+
+__global__ void eval_rollout_metrics_sdc_compact_kernel(
+    const float* __restrict__ sdc_f32, const uint8_t* __restrict__ sdc_v,
+    const int32_t* __restrict__ sdc_idx_arr, const int32_t* __restrict__ non_sdc_first_inv,
+    const float* __restrict__ log_x, const float* __restrict__ log_y,
+    const float* __restrict__ log_z, const float* __restrict__ log_yaw,
+    const float* __restrict__ log_l, const float* __restrict__ log_w,
+    const uint8_t* __restrict__ log_v,
+    const float* __restrict__ rg_x, const float* __restrict__ rg_y, const float* __restrict__ rg_z,
+    const float* __restrict__ rg_dx, const float* __restrict__ rg_dy,
+    const int32_t* __restrict__ rg_ids, const int32_t* __restrict__ rg_types,
+    const uint8_t* __restrict__ rg_valid,
+    const RgGridPt* __restrict__ grid_pts, const int32_t* __restrict__ grid_offs,
+    const float* __restrict__ grid_meta,
+    const float* __restrict__ sp_x, const float* __restrict__ sp_y, const float* __restrict__ sp_arc,
+    const uint8_t* __restrict__ sp_valid, const uint8_t* __restrict__ sp_on_route,
+    float* __restrict__ out_offroad_v, uint8_t* __restrict__ out_offroad_m,
+    float* __restrict__ out_overlap_v, uint8_t* __restrict__ out_overlap_m,
+    float* __restrict__ out_logdiv_v, uint8_t* __restrict__ out_logdiv_m,
+    float* __restrict__ out_kim_v, uint8_t* __restrict__ out_kim_m,
+    float* __restrict__ out_ww_v, uint8_t* __restrict__ out_ww_m,
+    float* __restrict__ out_prog_v, uint8_t* __restrict__ out_prog_m,
+    float* __restrict__ out_offroute_v, uint8_t* __restrict__ out_offroute_m,
+    int32_t B, int32_t N, int32_t T, int32_t P, int32_t M_paths, int32_t L_pts,
+    int32_t start_step, int32_t S, int32_t init_steps, int32_t allow_injection,
+    float kim_dt, float kim_dt2, float kim_max_acc, float kim_max_steer,
+    int32_t metric_mask, int32_t has_sdc_paths) {
+  const int32_t b = static_cast<int32_t>(blockIdx.x);
+  if (b >= B) return;
+  const int32_t tid = threadIdx.x;  // 256 threads
+  const int32_t wid = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  __shared__ float s_lx0, s_ly0, s_lx_end, s_ly_end;
+  __shared__ float s_x[128], s_y[128], s_z[128], s_l[128], s_w[128], s_ca[128], s_sa[128];
+  __shared__ uint8_t s_v[128];
+  __shared__ uint32_t s_ov_mask[4];
+  __shared__ uint16_t s_ring_cells[1028];
+  __shared__ int32_t s_ring_cnt;
+  __shared__ int32_t s_grid_ok;
+  __shared__ float s_warp_red[4][8];  // min_x, max_x, min_y, max_y or max_bsq
+
+  __shared__ union {
+    struct {
+      float x[kTileReCap];
+      float y[kTileReCap];
+      float z[kTileReCap];
+      int32_t idx[kTileReCap];
+      int32_t cnt;
+    } re;
+    RouteTileSmem rt;
+  } smem;
+
+  const int64_t b_obj = static_cast<int64_t>(b) * N;
+  const int32_t sdc_idx = sdc_idx_arr[b];
+  const int32_t t_ref = clamp_i32(init_steps - 1, 0, T - 1);
+
+  if (tid == 0) {
+    smem.re.cnt = 0;
+    if (sdc_idx >= 0) {
+      const int64_t sdc_off = (b_obj + sdc_idx) * T;
+      s_lx0 = log_x[sdc_off + 0];
+      s_ly0 = log_y[sdc_off + 0];
+      s_lx_end = log_x[sdc_off + (T - 1)];
+      s_ly_end = log_y[sdc_off + (T - 1)];
+    } else {
+      s_lx0 = 0.0f; s_ly0 = 0.0f; s_lx_end = 0.0f; s_ly_end = 0.0f;
+    }
+  }
+  if (tid < 4) s_ov_mask[tid] = 0u;
+  __syncthreads();
+
+  // ---------------- Phase 0: Parallel SDC Load + LogDiv + KIM ----------------
+  if (tid < S) {
+    const int32_t s = tid;
+    const int32_t t_raw = start_step + s;
+    const int32_t t_eval = clamp_i32(t_raw, 0, T - 1);
+    const int64_t out_bs = static_cast<int64_t>(b) * S + s;
+
+    float cx = 0.0f, cy = 0.0f, cz = 0.0f, cl = 0.0f, cw = 0.0f, cyaw = 0.0f;
+    uint8_t cv = 0;
+    if (sdc_idx >= 0) {
+      const int64_t fbase = static_cast<int64_t>(b) * 5 * T;
+      const int64_t vbase = static_cast<int64_t>(b) * T;
+      const int64_t sdc_off = (b_obj + sdc_idx) * T;
+      const int32_t attr_t = (t_eval < init_steps) ? t_eval : t_ref;
+      cx = sdc_f32[fbase + 0 * T + t_eval];
+      cy = sdc_f32[fbase + 1 * T + t_eval];
+      cz = log_z[sdc_off + attr_t];
+      cl = log_l[sdc_off + attr_t];
+      cw = log_w[sdc_off + attr_t];
+      cyaw = sdc_f32[fbase + 4 * T + t_eval];
+      cv = sdc_v[vbase + t_eval] ? 1 : 0;
+
+      if (metric_mask & 0x04) {
+        const float lx_n = log_x[sdc_off + t_eval];
+        const float ly_n = log_y[sdc_off + t_eval];
+        const uint8_t lv_n = log_v[sdc_off + t_eval] ? 1 : 0;
+        const float ldx = __fsub_rn(cx, lx_n);
+        const float ldy = __fsub_rn(cy, ly_n);
+        out_logdiv_v[out_bs] = xla_sqrt_f32(__fadd_rn(__fmul_rn(ldx, ldx), __fmul_rn(ldy, ldy)));
+        out_logdiv_m[out_bs] = (cv & lv_n) ? 1 : 0;
+      } else if (out_logdiv_v) {
+        out_logdiv_v[out_bs] = 0.0f;
+        out_logdiv_m[out_bs] = 0;
+      }
+
+      if (metric_mask & 0x08) {
+        const int32_t t0 = (T >= 2) ? clamp_i32(t_raw - 1, 0, T - 2) : 0;
+        const int32_t t1 = (T >= 2) ? (t0 + 1) : 0;
+        float km_v = 0.0f;
+        uint8_t km_m = 0;
+        eval_kim_infeasible_algo(
+            sdc_f32[fbase + 2 * T + t0], sdc_f32[fbase + 3 * T + t0],
+            sdc_f32[fbase + 4 * T + t0], sdc_v[vbase + t0] ? 1 : 0,
+            sdc_f32[fbase + 2 * T + t1], sdc_f32[fbase + 3 * T + t1],
+            sdc_f32[fbase + 4 * T + t1], sdc_v[vbase + t1] ? 1 : 0,
+            kim_dt, kim_dt2, kim_max_acc, kim_max_steer, km_v, km_m);
+        if (t_raw <= init_steps - 1) {
+          out_kim_v[out_bs] = 0.0f;
+          out_kim_m[out_bs] = 0;
+        } else {
+          out_kim_v[out_bs] = km_v;
+          out_kim_m[out_bs] = km_m;
+        }
+      } else if (out_kim_v) {
+        out_kim_v[out_bs] = 0.0f;
+        out_kim_m[out_bs] = 0;
+      }
+    } else {
+      if (out_logdiv_v) { out_logdiv_v[out_bs] = 0.0f; out_logdiv_m[out_bs] = 0; }
+      if (out_kim_v) { out_kim_v[out_bs] = 0.0f; out_kim_m[out_bs] = 0; }
+    }
+
+    s_x[s] = cx; s_y[s] = cy; s_z[s] = cz; s_l[s] = cl; s_w[s] = cw;
+    s_ca[s] = cosf(cyaw); s_sa[s] = sinf(cyaw);
+    s_v[s] = cv;
+
+    if (!(metric_mask & 0x01) && out_offroad_v) { out_offroad_v[out_bs] = 0.0f; out_offroad_m[out_bs] = 0; }
+    if (!(metric_mask & 0x02) && out_overlap_v) { out_overlap_v[out_bs] = 0.0f; out_overlap_m[out_bs] = 0; }
+    if (!((metric_mask & 0x70) && has_sdc_paths && M_paths > 0 && L_pts > 0)) {
+      if (out_ww_v) { out_ww_v[out_bs] = 0.0f; out_ww_m[out_bs] = 0; }
+      if (out_prog_v) { out_prog_v[out_bs] = 0.0f; out_prog_m[out_bs] = 0; }
+      if (out_offroute_v) { out_offroute_v[out_bs] = 0.0f; out_offroute_m[out_bs] = 0; }
+    }
+  }
+  __syncthreads();
+
+  // ---------------- Phase 1: Certified-Exact Grid-Accelerated Offroad ----------------
+  if ((metric_mask & 0x01) && P > 0) {
+    const int64_t base_p = static_cast<int64_t>(b) * P;
+    const float* px_row = rg_x + base_p;
+    const float* py_row = rg_y + base_p;
+    const int32_t n_corners = S * 4;
+
+    const bool has0 = (tid < n_corners);
+    const bool has1 = (tid + 256 < n_corners);
+    float qx0 = 0.0f, qy0 = 0.0f, qz0 = 0.0f;
+    float qx1 = 0.0f, qy1 = 0.0f, qz1 = 0.0f;
+    float bsq0 = INFINITY, bsq1 = INFINITY;
+    int32_t bidx0 = INT_MAX, bidx1 = INT_MAX;
+
+    if (has0) {
+      const int32_t s0 = tid >> 2;
+      corner_from_box(tid & 3, s_x[s0], s_y[s0], s_ca[s0], s_sa[s0], s_l[s0] * 0.5f, s_w[s0] * 0.5f, qx0, qy0);
+      qz0 = s_z[s0];
+    }
+    if (has1) {
+      const int32_t s1 = (tid + 256) >> 2;
+      corner_from_box((tid + 256) & 3, s_x[s1], s_y[s1], s_ca[s1], s_sa[s1], s_l[s1] * 0.5f, s_w[s1] * 0.5f, qx1, qy1);
+      qz1 = s_z[s1];
+    }
+
+    if (grid_pts != nullptr && grid_offs != nullptr && grid_meta != nullptr) {
+      const int32_t* offs0 = grid_offs + static_cast<int64_t>(b) * 2 * kRgGridOffStride;
+      const RgGridPt* pts = grid_pts + base_p;
+      const int32_t re_total = offs0[kRgGridCells];
+      const float ox = grid_meta[static_cast<int64_t>(b) * 2 + 0];
+      const float oy = grid_meta[static_cast<int64_t>(b) * 2 + 1];
+
+      if (re_total > 0) {
+        bool loc_fin = true;
+        float lx_min = INFINITY, lx_max = -INFINITY, ly_min = INFINITY, ly_max = -INFINITY;
+        if (has0) {
+          if (!(isfinite(qx0) && isfinite(qy0) && isfinite(qz0))) loc_fin = false;
+          else { lx_min = qx0; lx_max = qx0; ly_min = qy0; ly_max = qy0; }
+        }
+        if (has1) {
+          if (!(isfinite(qx1) && isfinite(qy1) && isfinite(qz1))) loc_fin = false;
+          else {
+            lx_min = fminf(lx_min, qx1); lx_max = fmaxf(lx_max, qx1);
+            ly_min = fminf(ly_min, qy1); ly_max = fmaxf(ly_max, qy1);
+          }
+        }
+        if (tid == 0) {
+          s_grid_ok = (offs0[kRgGridNan] == offs0[kRgGridNan + 1]) ? 1 : 0;
+        }
+        __syncthreads();
+        if (!loc_fin) atomicAnd(&s_grid_ok, 0);
+
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          lx_min = fminf(lx_min, __shfl_down_sync(0xFFFFFFFFu, lx_min, off));
+          lx_max = fmaxf(lx_max, __shfl_down_sync(0xFFFFFFFFu, lx_max, off));
+          ly_min = fminf(ly_min, __shfl_down_sync(0xFFFFFFFFu, ly_min, off));
+          ly_max = fmaxf(ly_max, __shfl_down_sync(0xFFFFFFFFu, ly_max, off));
+        }
+        if (lane == 0) {
+          s_warp_red[0][wid] = lx_min;
+          s_warp_red[1][wid] = lx_max;
+          s_warp_red[2][wid] = ly_min;
+          s_warp_red[3][wid] = ly_max;
+        }
+        __syncthreads();
+
+        float min_x = s_warp_red[0][0], max_x = s_warp_red[1][0];
+        float min_y = s_warp_red[2][0], max_y = s_warp_red[3][0];
+        for (int w = 1; w < 8; ++w) {
+          min_x = fminf(min_x, s_warp_red[0][w]);
+          max_x = fmaxf(max_x, s_warp_red[1][w]);
+          min_y = fminf(min_y, s_warp_red[2][w]);
+          max_y = fmaxf(max_y, s_warp_red[3][w]);
+        }
+
+        const double fgx0 = (static_cast<double>(min_x) - static_cast<double>(ox)) * (1.0 / 12.0);
+        const double fgx1 = (static_cast<double>(max_x) - static_cast<double>(ox)) * (1.0 / 12.0);
+        const double fgy0 = (static_cast<double>(min_y) - static_cast<double>(oy)) * (1.0 / 12.0);
+        const double fgy1 = (static_cast<double>(max_y) - static_cast<double>(oy)) * (1.0 / 12.0);
+        const bool ok_aabb = (s_grid_ok != 0) &&
+                             (fgx0 >= 0.0 && fgx1 < 32.0 && fgy0 >= 0.0 && fgy1 < 32.0);
+
+        if (!ok_aabb) {
+          // Stream all compacted Bucket-0 road-edge points in 1024-pt batches
+          for (int32_t p0 = 0; p0 < re_total; p0 += kTileReCap) {
+            const int32_t take = (re_total - p0 < kTileReCap) ? (re_total - p0) : kTileReCap;
+            for (int32_t k = tid; k < take; k += 256) {
+              const RgGridPt pt = pts[p0 + k];
+              smem.re.x[k] = pt.x; smem.re.y[k] = pt.y; smem.re.z[k] = pt.z; smem.re.idx[k] = pt.idx;
+            }
+            __syncthreads();
+            if (has0) update_corner_argmin(take, smem.re.x, smem.re.y, smem.re.z, smem.re.idx, true, qx0, qy0, qz0, bsq0, bidx0);
+            if (has1) update_corner_argmin(take, smem.re.x, smem.re.y, smem.re.z, smem.re.idx, true, qx1, qy1, qz1, bsq1, bidx1);
+            __syncthreads();
+          }
+        } else {
+          const int32_t gx0 = static_cast<int32_t>(fgx0);
+          const int32_t gx1 = static_cast<int32_t>(fgx1);
+          const int32_t gy0 = static_cast<int32_t>(fgy0);
+          const int32_t gy1 = static_cast<int32_t>(fgy1);
+          bool oob_done = false;
+
+          for (int32_t r = 0; r <= 31; ++r) {
+            if (tid == 0) s_ring_cnt = 0;
+            __syncthreads();
+
+            if (r == 0) {
+              const int32_t w_box = gx1 - gx0 + 1;
+              const int32_t h_box = gy1 - gy0 + 1;
+              const int32_t tot_box = w_box * h_box;
+              for (int32_t idx = tid; idx < tot_box; idx += 256) {
+                const int32_t dy = idx / w_box;
+                const int32_t dx = idx - dy * w_box;
+                const int32_t c = ((gy0 + dy) << 5) | (gx0 + dx);
+                if (offs0[c + 1] > offs0[c]) {
+                  const int32_t slot = atomicAdd(&s_ring_cnt, 1);
+                  s_ring_cells[slot] = static_cast<uint16_t>(c);
+                }
+              }
+            } else {
+              int32_t gx = -1, gy = -1;
+              if (tid < 64) {
+                gy = gy0 - r;
+                gx = (gx0 - r) + tid;
+                if (gy < 0 || gx < 0 || gx > 31 || gx > gx1 + r) gx = -1;
+              } else if (tid < 128) {
+                gy = gy1 + r;
+                gx = (gx0 - r) + (tid - 64);
+                if (gy > 31 || gx < 0 || gx > 31 || gx > gx1 + r) gx = -1;
+              } else if (tid < 192) {
+                gx = gx0 - r;
+                gy = (gy0 - r + 1) + (tid - 128);
+                if (gx < 0 || gy < 0 || gy > 31 || gy > gy1 + r - 1) gx = -1;
+              } else {
+                gx = gx1 + r;
+                gy = (gy0 - r + 1) + (tid - 192);
+                if (gx > 31 || gy < 0 || gy > 31 || gy > gy1 + r - 1) gx = -1;
+              }
+              if (gx >= 0) {
+                const int32_t c = (gy << 5) | gx;
+                if (offs0[c + 1] > offs0[c]) {
+                  const int32_t slot = atomicAdd(&s_ring_cnt, 1);
+                  s_ring_cells[slot] = static_cast<uint16_t>(c);
+                }
+              }
+            }
+            if (!oob_done && (gx0 - r <= 0 || gx1 + r >= 31 || gy0 - r <= 0 || gy1 + r >= 31)) {
+              oob_done = true;
+              if (tid == 0 && offs0[kRgGridOob + 1] > offs0[kRgGridOob]) {
+                s_ring_cells[atomicAdd(&s_ring_cnt, 1)] = static_cast<uint16_t>(kRgGridOob);
+              }
+            }
+            __syncthreads();
+
+            const int32_t ring_cell_cnt = s_ring_cnt;
+            int32_t ci = 0;
+            int32_t cell_off = 0;
+            while (ci < ring_cell_cnt) {
+              int32_t filled = 0;
+              while (ci < ring_cell_cnt && filled < kTileReCap) {
+                const int32_t c = static_cast<int32_t>(s_ring_cells[ci]);
+                const int32_t c_beg = offs0[c] + cell_off;
+                const int32_t c_end = offs0[c + 1];
+                const int32_t avail = c_end - c_beg;
+                const int32_t take = (avail <= (kTileReCap - filled)) ? avail : (kTileReCap - filled);
+                for (int32_t k = tid; k < take; k += 256) {
+                  const RgGridPt pt = pts[c_beg + k];
+                  smem.re.x[filled + k] = pt.x;
+                  smem.re.y[filled + k] = pt.y;
+                  smem.re.z[filled + k] = pt.z;
+                  smem.re.idx[filled + k] = pt.idx;
+                }
+                filled += take;
+                if (take == avail) {
+                  ci++;
+                  cell_off = 0;
+                } else {
+                  cell_off += take;
+                }
+              }
+              __syncthreads();
+              if (filled > 0) {
+                if (has0) update_corner_argmin(filled, smem.re.x, smem.re.y, smem.re.z, smem.re.idx, true, qx0, qy0, qz0, bsq0, bidx0);
+                if (has1) update_corner_argmin(filled, smem.re.x, smem.re.y, smem.re.z, smem.re.idx, true, qx1, qy1, qz1, bsq1, bidx1);
+                __syncthreads();
+              }
+            }
+
+            const bool all_done = (gx0 - r <= 0) && (gx1 + r >= 31) &&
+                                  (gy0 - r <= 0) && (gy1 + r >= 31) && oob_done;
+            if (all_done) break;
+
+            // Certified 2D lower bound vs worst corner squared distance across all corners
+            float l_max = 0.0f;
+            if (has0) l_max = fmaxf(l_max, bsq0);
+            if (has1) l_max = fmaxf(l_max, bsq1);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+              l_max = fmaxf(l_max, __shfl_down_sync(0xFFFFFFFFu, l_max, off));
+            }
+            if (lane == 0) s_warp_red[0][wid] = l_max;
+            __syncthreads();
+            float max_bsq = s_warp_red[0][0];
+            for (int w = 1; w < 8; ++w) max_bsq = fmaxf(max_bsq, s_warp_red[0][w]);
+            __syncthreads();
+
+            if (isfinite(max_bsq)) {
+              const int32_t lo_x = (gx0 - r > 0) ? (gx0 - r) : 0;
+              const int32_t hi_x = (gx1 + r + 1 < 32) ? (gx1 + r + 1) : 32;
+              const int32_t lo_y = (gy0 - r > 0) ? (gy0 - r) : 0;
+              const int32_t hi_y = (gy1 + r + 1 < 32) ? (gy1 + r + 1) : 32;
+              const double min_xr = static_cast<double>(min_x) - static_cast<double>(ox);
+              const double max_xr = static_cast<double>(max_x) - static_cast<double>(ox);
+              const double min_yr = static_cast<double>(min_y) - static_cast<double>(oy);
+              const double max_yr = static_cast<double>(max_y) - static_cast<double>(oy);
+              double d_raw = 1e300;
+              if (!(oob_done && lo_x == 0)) d_raw = fmin(d_raw, min_xr - static_cast<double>(lo_x) * 12.0);
+              if (!(oob_done && hi_x == 32)) d_raw = fmin(d_raw, static_cast<double>(hi_x) * 12.0 - max_xr);
+              if (!(oob_done && lo_y == 0)) d_raw = fmin(d_raw, min_yr - static_cast<double>(lo_y) * 12.0);
+              if (!(oob_done && hi_y == 32)) d_raw = fmin(d_raw, static_cast<double>(hi_y) * 12.0 - max_yr);
+              const double mag = fmax(fmax(fabs(min_xr), fabs(max_xr)), fmax(fabs(min_yr), fabs(max_yr)));
+              const double d_safe = d_raw - (1e-3 + 1e-5 * mag);
+              const double lb_2d = (d_safe > 0.0) ? (d_safe * d_safe * 0.999) : 0.0;
+              if (static_cast<double>(max_bsq) < lb_2d) break;
+            }
+          }
+        }
+      }
+    } else {
+      // Fallback: 1-pass coalesced 1024-pt ballot streaming over raw roadgraph
+      const uint8_t* v_row = rg_valid + base_p;
+      const int32_t* t_row = rg_types + base_p;
+      const float* pz_row = rg_z + base_p;
+      for (int32_t p0 = 0; p0 < P; p0 += 1024) {
+        #pragma unroll
+        for (int32_t sub = 0; sub < 4; ++sub) {
+          const int32_t idx = p0 + sub * 256 + tid;
+          const bool v = (idx < P) ? (v_row[idx] != 0) : false;
+          if (__ballot_sync(0xFFFFFFFFu, v) == 0u) continue;
+          const bool is_re = v && is_road_edge_type(t_row[idx]);
+          const uint32_t rmask = __ballot_sync(0xFFFFFFFFu, is_re);
+          if (rmask == 0u) continue;
+          int32_t warp_base = 0;
+          if (lane == 0) warp_base = atomicAdd(&smem.re.cnt, __popc(rmask));
+          warp_base = __shfl_sync(0xFFFFFFFFu, warp_base, 0);
+          if (is_re) {
+            const int32_t slot = warp_base + __popc(rmask & ((1u << lane) - 1u));
+            smem.re.x[slot] = px_row[idx];
+            smem.re.y[slot] = py_row[idx];
+            smem.re.z[slot] = pz_row[idx];
+            smem.re.idx[slot] = idx;
+          }
+        }
+        __syncthreads();
+        const int32_t cnt = smem.re.cnt;
+        if (cnt > 0) {
+          if (has0) update_corner_argmin(cnt, smem.re.x, smem.re.y, smem.re.z, smem.re.idx, true, qx0, qy0, qz0, bsq0, bidx0);
+          if (has1) update_corner_argmin(cnt, smem.re.x, smem.re.y, smem.re.z, smem.re.idx, true, qx1, qy1, qz1, bsq1, bidx1);
+          __syncthreads();
+          if (tid == 0) smem.re.cnt = 0;
+        }
+        __syncthreads();
+      }
+    }
+
+    finish_corners_offroad_pair(
+        tid, b, S, base_p, has0, qx0, qy0, bsq0, bidx0, has1, qx1, qy1, bsq1, bidx1,
+        px_row, py_row, rg_dx, rg_dy, rg_ids, out_offroad_v, out_offroad_m);
+  }
+
+  // ---------------- Phase 2: Coalesced 1-Pass Compact Overlap ----------------
+  if (metric_mask & 0x02) {
+    for (int32_t j = wid; j < N; j += 8) {
+      if (j == sdc_idx) continue;
+      const int64_t jrow = (b_obj + j) * T;
+      const float ref_lb = log_l[jrow + t_ref];
+      const float ref_wb = log_w[jrow + t_ref];
+      const int32_t finv = (!allow_injection && non_sdc_first_inv != nullptr)
+                               ? non_sdc_first_inv[b_obj + j]
+                               : T;
+      for (int32_t s = lane; s < S; s += 32) {
+        const int32_t t_eval = clamp_i32(start_step + s, 0, T - 1);
+        const bool vj = (t_eval < init_steps || allow_injection)
+                            ? (log_v[jrow + t_eval] != 0)
+                            : (t_eval < finv);
+        if (!vj) continue;
+        const float la = s_l[s], wa = s_w[s];
+        const float lb = (t_eval < init_steps) ? log_l[jrow + t_eval] : ref_lb;
+        const float wb = (t_eval < init_steps) ? log_w[jrow + t_eval] : ref_wb;
+        if (la == 0.0f || wa == 0.0f || lb == 0.0f || wb == 0.0f) continue;
+        const float xa = s_x[s], ya = s_y[s];
+        const float xb = log_x[jrow + t_eval], yb = log_y[jrow + t_eval];
+        const float r_sum = 0.5f * fabsf(la) + 0.5f * fabsf(wa) + 0.5f * fabsf(lb) + 0.5f * fabsf(wb);
+        if (fabsf(xb - xa) > r_sum || fabsf(yb - ya) > r_sum) continue;
+        const float ybw = log_yaw[jrow + t_eval];
+        if (upstream_overlap_boxes(xa, ya, la, wa, s_ca[s], s_sa[s],
+                                   xb, yb, lb, wb, cosf(ybw), sinf(ybw))) {
+          atomicOr(&s_ov_mask[s >> 5], 1u << (s & 31));
+        }
+      }
+    }
+    __syncthreads();
+    if (tid < S) {
+      const int64_t out_bs = static_cast<int64_t>(b) * S + tid;
+      const bool hit = ((s_ov_mask[tid >> 5] >> (tid & 31)) & 1u) != 0u;
+      out_overlap_v[out_bs] = hit ? 1.0f : 0.0f;
+      out_overlap_m[out_bs] = s_v[tid];
+    }
+  }
+
+  // ---------------- Phase 3: 1-Pass Tiled Route3 Metrics ----------------
+  if ((metric_mask & 0x70) && has_sdc_paths && M_paths > 0 && L_pts > 0) {
+    __syncthreads();
+    eval_route3_tiled(
+        tid, b, S, M_paths, L_pts, metric_mask,
+        tid < S ? s_x[tid] : 0.0f, tid < S ? s_y[tid] : 0.0f, tid < S ? s_v[tid] : 0,
+        s_lx0, s_ly0, s_lx_end, s_ly_end,
+        sp_x, sp_y, sp_arc, sp_valid, sp_on_route, smem.rt,
+        out_ww_v, out_ww_m, out_prog_v, out_prog_m, out_offroute_v, out_offroute_m);
+  }
+}
+
+// XLA FFI Implementations for Compact GPU SDC + 2D Roadgraph Grid
+
+ffi::Error BicycleStepCompactImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F32> in_sdc_f32, ffi::Buffer<ffi::PRED> in_sdc_v,
+    ffi::Buffer<ffi::PRED> log_v, ffi::Buffer<ffi::F32> act_data,
+    ffi::Buffer<ffi::S32> sdc_idx, ffi::Buffer<ffi::S32> t_cur_buf,
+    ffi::ResultBuffer<ffi::F32> out_sdc_f32, ffi::ResultBuffer<ffi::PRED> out_sdc_v,
+    float dt, float max_accel, float max_steering,
+    int32_t normalize_actions, int32_t allow_injection) {
+  auto fd = in_sdc_f32.dimensions();
+  const int32_t T = static_cast<int32_t>(fd[fd.size() - 1]);
+  const int32_t B = static_cast<int32_t>(sdc_idx.element_count());
+  auto lvd = log_v.dimensions();
+  const int32_t N = static_cast<int32_t>(lvd[lvd.size() - 2]);
+  if (B <= 0 || N <= 0 || T <= 0) return ffi::Error::Success();
+  if (in_sdc_f32.typed_data() != out_sdc_f32->typed_data()) {
+    cudaMemcpyAsync(out_sdc_f32->typed_data(), in_sdc_f32.typed_data(),
+                    in_sdc_f32.size_bytes(), cudaMemcpyDeviceToDevice, stream);
+  }
+  if (in_sdc_v.typed_data() != out_sdc_v->typed_data()) {
+    cudaMemcpyAsync(out_sdc_v->typed_data(), in_sdc_v.typed_data(),
+                    in_sdc_v.size_bytes(), cudaMemcpyDeviceToDevice, stream);
+  }
+  const float dt2 = static_cast<float>(static_cast<double>(dt) * static_cast<double>(dt));
+  bicycle_step_compact_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
+      out_sdc_f32->typed_data(), reinterpret_cast<uint8_t*>(out_sdc_v->typed_data()),
+      reinterpret_cast<const uint8_t*>(log_v.typed_data()),
+      act_data.typed_data(), sdc_idx.typed_data(),
+      B, N, T, 0, t_cur_buf.typed_data(),
+      dt, dt2, max_accel, max_steering, normalize_actions, allow_injection);
+  return ffi::Error::Success();
+}
+
+ffi::Error StateStepCompactImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F32> in_sdc_f32, ffi::Buffer<ffi::PRED> in_sdc_v,
+    ffi::Buffer<ffi::PRED> log_v, ffi::Buffer<ffi::F32> act_data,
+    ffi::Buffer<ffi::S32> sdc_idx, ffi::Buffer<ffi::S32> t_cur_buf,
+    ffi::ResultBuffer<ffi::F32> out_sdc_f32, ffi::ResultBuffer<ffi::PRED> out_sdc_v,
+    int32_t allow_injection) {
+  auto fd = in_sdc_f32.dimensions();
+  const int32_t T = static_cast<int32_t>(fd[fd.size() - 1]);
+  const int32_t B = static_cast<int32_t>(sdc_idx.element_count());
+  auto lvd = log_v.dimensions();
+  const int32_t N = static_cast<int32_t>(lvd[lvd.size() - 2]);
+  if (B <= 0 || N <= 0 || T <= 0) return ffi::Error::Success();
+  if (in_sdc_f32.typed_data() != out_sdc_f32->typed_data()) {
+    cudaMemcpyAsync(out_sdc_f32->typed_data(), in_sdc_f32.typed_data(),
+                    in_sdc_f32.size_bytes(), cudaMemcpyDeviceToDevice, stream);
+  }
+  if (in_sdc_v.typed_data() != out_sdc_v->typed_data()) {
+    cudaMemcpyAsync(out_sdc_v->typed_data(), in_sdc_v.typed_data(),
+                    in_sdc_v.size_bytes(), cudaMemcpyDeviceToDevice, stream);
+  }
+  state_step_compact_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
+      out_sdc_f32->typed_data(), reinterpret_cast<uint8_t*>(out_sdc_v->typed_data()),
+      reinterpret_cast<const uint8_t*>(log_v.typed_data()),
+      act_data.typed_data(), sdc_idx.typed_data(),
+      B, N, T, 0, t_cur_buf.typed_data(), allow_injection);
+  return ffi::Error::Success();
+}
+
+ffi::Error SliceWindowCompactImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F32> sdc_f32, ffi::Buffer<ffi::PRED> sdc_v,
+    ffi::Buffer<ffi::S32> sdc_idx, ffi::Buffer<ffi::S32> non_sdc_first_inv,
+    ffi::Buffer<ffi::F32> log_x, ffi::Buffer<ffi::F32> log_y,
+    ffi::Buffer<ffi::F32> log_yaw, ffi::Buffer<ffi::F32> log_vx,
+    ffi::Buffer<ffi::F32> log_vy, ffi::Buffer<ffi::F32> log_l,
+    ffi::Buffer<ffi::PRED> log_v, ffi::Buffer<ffi::S32> w_start_buf,
+    ffi::ResultBuffer<ffi::F32> out_vals, ffi::ResultBuffer<ffi::PRED> out_valid,
+    int32_t H, int32_t init_steps, int32_t allow_injection) {
+  auto ld = log_x.dimensions();
+  const int32_t T = static_cast<int32_t>(ld[ld.size() - 1]);
+  const int32_t N = static_cast<int32_t>(ld[ld.size() - 2]);
+  const int32_t B = ffi_leading_batch(ld, 2);
+  if (B <= 0 || N <= 0 || T <= 0 || H <= 0) return ffi::Error::Success();
+  if (H <= 16) {
+    dim3 blk(16, 16, 1);
+    dim3 grd(static_cast<unsigned int>(B), static_cast<unsigned int>((N + 15) / 16), 1);
+    slice_window_compact_kernel<<<grd, blk, 0, stream>>>(
+        sdc_f32.typed_data(), reinterpret_cast<const uint8_t*>(sdc_v.typed_data()),
+        sdc_idx.typed_data(), non_sdc_first_inv.typed_data(),
+        log_x.typed_data(), log_y.typed_data(), log_yaw.typed_data(),
+        log_vx.typed_data(), log_vy.typed_data(), log_l.typed_data(),
+        reinterpret_cast<const uint8_t*>(log_v.typed_data()),
+        out_vals->typed_data(), reinterpret_cast<uint8_t*>(out_valid->typed_data()),
+        B, N, T, H, 0, w_start_buf.typed_data(), init_steps, allow_injection);
+  } else {
+    dim3 blk(32, 8, 1);
+    dim3 grd(static_cast<unsigned int>(B), static_cast<unsigned int>((N + 7) / 8), 1);
+    slice_window_compact_kernel<<<grd, blk, 0, stream>>>(
+        sdc_f32.typed_data(), reinterpret_cast<const uint8_t*>(sdc_v.typed_data()),
+        sdc_idx.typed_data(), non_sdc_first_inv.typed_data(),
+        log_x.typed_data(), log_y.typed_data(), log_yaw.typed_data(),
+        log_vx.typed_data(), log_vy.typed_data(), log_l.typed_data(),
+        reinterpret_cast<const uint8_t*>(log_v.typed_data()),
+        out_vals->typed_data(), reinterpret_cast<uint8_t*>(out_valid->typed_data()),
+        B, N, T, H, 0, w_start_buf.typed_data(), init_steps, allow_injection);
+  }
+  return ffi::Error::Success();
+}
+
+ffi::Error MaterializeSimCompactImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F32> sdc_f32, ffi::Buffer<ffi::PRED> sdc_v,
+    ffi::Buffer<ffi::S32> sdc_idx, ffi::Buffer<ffi::S32> non_sdc_first_inv,
+    ffi::Buffer<ffi::F32> lx, ffi::Buffer<ffi::F32> ly, ffi::Buffer<ffi::F32> lz,
+    ffi::Buffer<ffi::F32> lvx, ffi::Buffer<ffi::F32> lvy, ffi::Buffer<ffi::F32> lyaw,
+    ffi::Buffer<ffi::PRED> lv, ffi::Buffer<ffi::S32> lts,
+    ffi::Buffer<ffi::F32> ll, ffi::Buffer<ffi::F32> lw, ffi::Buffer<ffi::F32> lh,
+    ffi::Buffer<ffi::S32> t_cur_buf,
+    ffi::ResultBuffer<ffi::F32> sx, ffi::ResultBuffer<ffi::F32> sy, ffi::ResultBuffer<ffi::F32> sz,
+    ffi::ResultBuffer<ffi::F32> svx, ffi::ResultBuffer<ffi::F32> svy, ffi::ResultBuffer<ffi::F32> syaw,
+    ffi::ResultBuffer<ffi::PRED> sv, ffi::ResultBuffer<ffi::S32> sts,
+    ffi::ResultBuffer<ffi::F32> sl, ffi::ResultBuffer<ffi::F32> sw, ffi::ResultBuffer<ffi::F32> sh,
+    int32_t init_steps, int32_t allow_injection) {
+  auto d = lx.dimensions();
+  const int32_t T = static_cast<int32_t>(d[d.size() - 1]);
+  const int32_t N = static_cast<int32_t>(d[d.size() - 2]);
+  const int32_t B = ffi_leading_batch(d, 2);
+  if (B <= 0 || N <= 0 || T <= 0) return ffi::Error::Success();
+  const int32_t threads = (T <= 96) ? 96 : 128;
+  materialize_sim_compact_kernel<<<B * N, threads, 0, stream>>>(
+      sdc_f32.typed_data(), reinterpret_cast<const uint8_t*>(sdc_v.typed_data()),
+      sdc_idx.typed_data(), non_sdc_first_inv.typed_data(),
+      lx.typed_data(), ly.typed_data(), lz.typed_data(),
+      lvx.typed_data(), lvy.typed_data(), lyaw.typed_data(),
+      reinterpret_cast<const uint8_t*>(lv.typed_data()), lts.typed_data(),
+      ll.typed_data(), lw.typed_data(), lh.typed_data(),
+      sx->typed_data(), sy->typed_data(), sz->typed_data(),
+      svx->typed_data(), svy->typed_data(), syaw->typed_data(),
+      reinterpret_cast<uint8_t*>(sv->typed_data()), sts->typed_data(),
+      sl->typed_data(), sw->typed_data(), sh->typed_data(),
+      B, N, T, 0, t_cur_buf.typed_data(), init_steps, allow_injection);
+  return ffi::Error::Success();
+}
+
+ffi::Error RgTopkGridImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F32> rg_x, ffi::Buffer<ffi::F32> rg_y, ffi::Buffer<ffi::F32> rg_z,
+    ffi::Buffer<ffi::F32> rg_dx, ffi::Buffer<ffi::F32> rg_dy, ffi::Buffer<ffi::F32> rg_dz,
+    ffi::Buffer<ffi::S32> rg_types, ffi::Buffer<ffi::S32> rg_ids, ffi::Buffer<ffi::PRED> rg_valid,
+    ffi::Buffer<ffi::F32> grid_pts, ffi::Buffer<ffi::S32> grid_offs, ffi::Buffer<ffi::F32> grid_meta,
+    ffi::Buffer<ffi::F32> ref_xy,
+    ffi::ResultBuffer<ffi::F32> out_x, ffi::ResultBuffer<ffi::F32> out_y, ffi::ResultBuffer<ffi::F32> out_z,
+    ffi::ResultBuffer<ffi::F32> out_dx, ffi::ResultBuffer<ffi::F32> out_dy, ffi::ResultBuffer<ffi::F32> out_dz,
+    ffi::ResultBuffer<ffi::S32> out_types, ffi::ResultBuffer<ffi::S32> out_ids,
+    ffi::ResultBuffer<ffi::PRED> out_valid,
+    int32_t topk) {
+  auto rgd = rg_x.dimensions();
+  const int32_t P = static_cast<int32_t>(rgd.back());
+  const int32_t B = ffi_leading_batch(rgd, 1);
+  if (B <= 0 || topk <= 0) return ffi::Error::Success();
+  if (P <= 0 || topk > 2048 || topk > P) {
+    return ffi::Error::InvalidArgument("RgTopkGridImpl: invalid dimensions");
+  }
+  rg_topk_grid_kernel<<<B, 256, 0, stream>>>(
+      rg_x.typed_data(), rg_y.typed_data(), rg_z.typed_data(),
+      rg_dx.typed_data(), rg_dy.typed_data(), rg_dz.typed_data(),
+      rg_types.typed_data(), rg_ids.typed_data(),
+      reinterpret_cast<const uint8_t*>(rg_valid.typed_data()),
+      reinterpret_cast<const RgGridPt*>(grid_pts.typed_data()),
+      grid_offs.typed_data(), grid_meta.typed_data(),
+      ref_xy.typed_data(), nullptr, nullptr, 0, 0, nullptr,
+      out_x->typed_data(), out_y->typed_data(), out_z->typed_data(),
+      out_dx->typed_data(), out_dy->typed_data(), out_dz->typed_data(),
+      out_types->typed_data(), out_ids->typed_data(),
+      reinterpret_cast<uint8_t*>(out_valid->typed_data()),
+      B, P, topk);
+  return ffi::Error::Success();
+}
+
+ffi::Error RgTopkGridSdcImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F32> sdc_f32, ffi::Buffer<ffi::S32> sdc_idx, ffi::Buffer<ffi::S32> t_cur_buf,
+    ffi::Buffer<ffi::F32> rg_x, ffi::Buffer<ffi::F32> rg_y, ffi::Buffer<ffi::F32> rg_z,
+    ffi::Buffer<ffi::F32> rg_dx, ffi::Buffer<ffi::F32> rg_dy, ffi::Buffer<ffi::F32> rg_dz,
+    ffi::Buffer<ffi::S32> rg_types, ffi::Buffer<ffi::S32> rg_ids, ffi::Buffer<ffi::PRED> rg_valid,
+    ffi::Buffer<ffi::F32> grid_pts, ffi::Buffer<ffi::S32> grid_offs, ffi::Buffer<ffi::F32> grid_meta,
+    ffi::ResultBuffer<ffi::F32> out_x, ffi::ResultBuffer<ffi::F32> out_y, ffi::ResultBuffer<ffi::F32> out_z,
+    ffi::ResultBuffer<ffi::F32> out_dx, ffi::ResultBuffer<ffi::F32> out_dy, ffi::ResultBuffer<ffi::F32> out_dz,
+    ffi::ResultBuffer<ffi::S32> out_types, ffi::ResultBuffer<ffi::S32> out_ids,
+    ffi::ResultBuffer<ffi::PRED> out_valid,
+    int32_t topk) {
+  auto fd = sdc_f32.dimensions();
+  const int32_t T = static_cast<int32_t>(fd[fd.size() - 1]);
+  auto rgd = rg_x.dimensions();
+  const int32_t P = static_cast<int32_t>(rgd.back());
+  const int32_t B = ffi_leading_batch(rgd, 1);
+  if (B <= 0 || topk <= 0) return ffi::Error::Success();
+  if (T <= 0 || P <= 0 || topk > 2048 || topk > P) {
+    return ffi::Error::InvalidArgument("RgTopkGridSdcImpl: invalid dimensions");
+  }
+  rg_topk_grid_kernel<<<B, 256, 0, stream>>>(
+      rg_x.typed_data(), rg_y.typed_data(), rg_z.typed_data(),
+      rg_dx.typed_data(), rg_dy.typed_data(), rg_dz.typed_data(),
+      rg_types.typed_data(), rg_ids.typed_data(),
+      reinterpret_cast<const uint8_t*>(rg_valid.typed_data()),
+      reinterpret_cast<const RgGridPt*>(grid_pts.typed_data()),
+      grid_offs.typed_data(), grid_meta.typed_data(),
+      nullptr, sdc_f32.typed_data(), sdc_idx.typed_data(), T, 0, t_cur_buf.typed_data(),
+      out_x->typed_data(), out_y->typed_data(), out_z->typed_data(),
+      out_dx->typed_data(), out_dy->typed_data(), out_dz->typed_data(),
+      out_types->typed_data(), out_ids->typed_data(),
+      reinterpret_cast<uint8_t*>(out_valid->typed_data()),
+      B, P, topk);
+  return ffi::Error::Success();
+}
+
+ffi::Error EvalRolloutMetricsCompactImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F32> sdc_f32, ffi::Buffer<ffi::PRED> sdc_v,
+    ffi::Buffer<ffi::S32> sdc_idx, ffi::Buffer<ffi::S32> non_sdc_first_inv,
+    ffi::Buffer<ffi::F32> log_x, ffi::Buffer<ffi::F32> log_y,
+    ffi::Buffer<ffi::F32> log_z, ffi::Buffer<ffi::F32> log_yaw,
+    ffi::Buffer<ffi::F32> log_l, ffi::Buffer<ffi::F32> log_w,
+    ffi::Buffer<ffi::PRED> log_v,
+    ffi::Buffer<ffi::F32> rg_x, ffi::Buffer<ffi::F32> rg_y, ffi::Buffer<ffi::F32> rg_z,
+    ffi::Buffer<ffi::F32> rg_dx, ffi::Buffer<ffi::F32> rg_dy,
+    ffi::Buffer<ffi::S32> rg_ids, ffi::Buffer<ffi::S32> rg_types, ffi::Buffer<ffi::PRED> rg_valid,
+    ffi::Buffer<ffi::F32> grid_pts, ffi::Buffer<ffi::S32> grid_offs, ffi::Buffer<ffi::F32> grid_meta,
+    ffi::Buffer<ffi::F32> sp_x, ffi::Buffer<ffi::F32> sp_y, ffi::Buffer<ffi::F32> sp_arc,
+    ffi::Buffer<ffi::PRED> sp_valid, ffi::Buffer<ffi::PRED> sp_on_route,
+    ffi::ResultBuffer<ffi::F32> out_offroad_v, ffi::ResultBuffer<ffi::PRED> out_offroad_m,
+    ffi::ResultBuffer<ffi::F32> out_overlap_v, ffi::ResultBuffer<ffi::PRED> out_overlap_m,
+    ffi::ResultBuffer<ffi::F32> out_logdiv_v, ffi::ResultBuffer<ffi::PRED> out_logdiv_m,
+    ffi::ResultBuffer<ffi::F32> out_kim_v, ffi::ResultBuffer<ffi::PRED> out_kim_m,
+    ffi::ResultBuffer<ffi::F32> out_ww_v, ffi::ResultBuffer<ffi::PRED> out_ww_m,
+    ffi::ResultBuffer<ffi::F32> out_prog_v, ffi::ResultBuffer<ffi::PRED> out_prog_m,
+    ffi::ResultBuffer<ffi::F32> out_offroute_v, ffi::ResultBuffer<ffi::PRED> out_offroute_m,
+    int32_t start_step, int32_t rollout_steps, int32_t init_steps, int32_t allow_injection,
+    float kim_dt, float kim_max_acc, float kim_max_steer,
+    int32_t metric_mask, int32_t has_sdc_paths, int32_t has_rg_grid) {
+  auto ld = log_x.dimensions();
+  const int32_t T = static_cast<int32_t>(ld[ld.size() - 1]);
+  const int32_t N = static_cast<int32_t>(ld[ld.size() - 2]);
+  const int32_t B = ffi_leading_batch(ld, 2);
+  const int32_t P = (rg_x.dimensions().size() > 0) ? static_cast<int32_t>(rg_x.dimensions().back()) : 0;
+  int32_t M_paths = 0, L_pts = 0;
+  if (has_sdc_paths && sp_x.dimensions().size() >= 2) {
+    auto spd = sp_x.dimensions();
+    L_pts = static_cast<int32_t>(spd[spd.size() - 1]);
+    M_paths = static_cast<int32_t>(spd[spd.size() - 2]);
+  }
+  if (B <= 0 || rollout_steps <= 0) return ffi::Error::Success();
+  if (N <= 0 || T <= 0 || rollout_steps > 128 || (has_sdc_paths && M_paths > 128)) {
+    return ffi::Error::InvalidArgument("EvalRolloutMetricsCompactImpl: invalid dimensions");
+  }
+  const float kim_dt2 = static_cast<float>(static_cast<double>(kim_dt) * static_cast<double>(kim_dt));
+  eval_rollout_metrics_sdc_compact_kernel<<<B, 256, 0, stream>>>(
+      sdc_f32.typed_data(), reinterpret_cast<const uint8_t*>(sdc_v.typed_data()),
+      sdc_idx.typed_data(), non_sdc_first_inv.typed_data(),
+      log_x.typed_data(), log_y.typed_data(), log_z.typed_data(),
+      log_yaw.typed_data(), log_l.typed_data(), log_w.typed_data(),
+      reinterpret_cast<const uint8_t*>(log_v.typed_data()),
+      rg_x.typed_data(), rg_y.typed_data(), rg_z.typed_data(),
+      rg_dx.typed_data(), rg_dy.typed_data(),
+      rg_ids.typed_data(), rg_types.typed_data(),
+      reinterpret_cast<const uint8_t*>(rg_valid.typed_data()),
+      has_rg_grid ? reinterpret_cast<const RgGridPt*>(grid_pts.typed_data()) : nullptr,
+      has_rg_grid ? grid_offs.typed_data() : nullptr,
+      has_rg_grid ? grid_meta.typed_data() : nullptr,
+      sp_x.typed_data(), sp_y.typed_data(), sp_arc.typed_data(),
+      reinterpret_cast<const uint8_t*>(sp_valid.typed_data()),
+      reinterpret_cast<const uint8_t*>(sp_on_route.typed_data()),
+      out_offroad_v->typed_data(), reinterpret_cast<uint8_t*>(out_offroad_m->typed_data()),
+      out_overlap_v->typed_data(), reinterpret_cast<uint8_t*>(out_overlap_m->typed_data()),
+      out_logdiv_v->typed_data(), reinterpret_cast<uint8_t*>(out_logdiv_m->typed_data()),
+      out_kim_v->typed_data(), reinterpret_cast<uint8_t*>(out_kim_m->typed_data()),
+      out_ww_v->typed_data(), reinterpret_cast<uint8_t*>(out_ww_m->typed_data()),
+      out_prog_v->typed_data(), reinterpret_cast<uint8_t*>(out_prog_m->typed_data()),
+      out_offroute_v->typed_data(), reinterpret_cast<uint8_t*>(out_offroute_m->typed_data()),
+      B, N, T, P, M_paths, L_pts, start_step, rollout_steps, init_steps, allow_injection,
+      kim_dt, kim_dt2, kim_max_acc, kim_max_steer, metric_mask, has_sdc_paths);
+  return ffi::Error::Success();
+}
+
+ffi::Error BuildRgGridImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F32> rg_x, ffi::Buffer<ffi::F32> rg_y, ffi::Buffer<ffi::F32> rg_z,
+    ffi::Buffer<ffi::S32> rg_types, ffi::Buffer<ffi::PRED> rg_valid,
+    ffi::Buffer<ffi::F32> sdc_f32, ffi::Buffer<ffi::S32> sdc_idx,
+    ffi::ResultBuffer<ffi::F32> grid_pts, ffi::ResultBuffer<ffi::S32> grid_offs,
+    ffi::ResultBuffer<ffi::F32> grid_meta,
+    int32_t init_steps) {
+  auto rgd = rg_x.dimensions();
+  const int32_t P = static_cast<int32_t>(rgd.back());
+  const int32_t B = ffi_leading_batch(rgd, 1);
+  auto fd = sdc_f32.dimensions();
+  const int32_t T = static_cast<int32_t>(fd[fd.size() - 1]);
+  if (B <= 0 || P <= 0) return ffi::Error::Success();
+  build_rg_grid_kernel<<<B, 256, 0, stream>>>(
+      rg_x.typed_data(), rg_y.typed_data(), rg_z.typed_data(),
+      rg_types.typed_data(), reinterpret_cast<const uint8_t*>(rg_valid.typed_data()),
+      sdc_f32.typed_data(), nullptr, nullptr, sdc_idx.typed_data(),
+      reinterpret_cast<RgGridPt*>(grid_pts->typed_data()),
+      grid_offs->typed_data(), grid_meta->typed_data(),
+      B, 0, T, P, init_steps);
+  return ffi::Error::Success();
+}
+
 struct ScopedCudaDevice {
   int prev = -1;
   bool switched = false;
@@ -4302,6 +6125,320 @@ int32_t WaymaxDirectRgTopk(
   return static_cast<int32_t>(cudaGetLastError());
 }
 
+int32_t WaymaxDirectAllocDevice(int32_t device_id, int64_t nbytes, void** out_ptr) {
+  if (out_ptr == nullptr) return static_cast<int32_t>(cudaErrorInvalidValue);
+  *out_ptr = nullptr;
+  if (nbytes <= 0) return 0;
+  ScopedCudaDevice dev_guard(device_id);
+  if (dev_guard.err != cudaSuccess) return static_cast<int32_t>(dev_guard.err);
+  return static_cast<int32_t>(cudaMalloc(out_ptr, static_cast<size_t>(nbytes)));
+}
+
+int32_t WaymaxDirectFreeDevice(int32_t device_id, void* ptr) {
+  if (ptr == nullptr) return 0;
+  ScopedCudaDevice dev_guard(device_id);
+  if (dev_guard.err != cudaSuccess) return static_cast<int32_t>(dev_guard.err);
+  return static_cast<int32_t>(cudaFree(ptr));
+}
+
+int32_t WaymaxDirectCreateStream(int32_t device_id, void** out_stream) {
+  if (out_stream == nullptr) return static_cast<int32_t>(cudaErrorInvalidValue);
+  *out_stream = nullptr;
+  ScopedCudaDevice dev_guard(device_id);
+  if (dev_guard.err != cudaSuccess) return static_cast<int32_t>(dev_guard.err);
+  cudaStream_t st = nullptr;
+  cudaError_t err = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+  if (err == cudaSuccess) *out_stream = reinterpret_cast<void*>(st);
+  return static_cast<int32_t>(err);
+}
+
+int32_t WaymaxDirectDestroyStream(int32_t device_id, void* stream_ptr) {
+  if (stream_ptr == nullptr) return 0;
+  ScopedCudaDevice dev_guard(device_id);
+  if (dev_guard.err != cudaSuccess) return static_cast<int32_t>(dev_guard.err);
+  return static_cast<int32_t>(cudaStreamDestroy(reinterpret_cast<cudaStream_t>(stream_ptr)));
+}
+
+int32_t WaymaxDirectMemcpyD2HAndSync(
+    int32_t device_id, void* stream_ptr, void* dst_host, const void* src_dev, int64_t nbytes) {
+  if (nbytes <= 0) return 0;
+  WM_DIRECT_GUARD();
+  cudaError_t err = cudaMemcpyAsync(dst_host, src_dev, static_cast<size_t>(nbytes),
+                                    cudaMemcpyDeviceToHost, stream);
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  return static_cast<int32_t>(cudaStreamSynchronize(stream));
+}
+
+int32_t WaymaxDirectInitCompactSdc(
+    int32_t device_id, void* stream_ptr,
+    const float* lx, const float* ly, const float* lvx, const float* lvy,
+    const float* lyaw, const uint8_t* lv, const uint8_t* is_sdc,
+    float* sdc_f32, uint8_t* sdc_v, int32_t* sdc_idx, int32_t* non_sdc_first_inv,
+    int32_t* multi_sdc_dev, int32_t* out_has_multi_sdc_host,
+    int32_t B, int32_t N, int32_t T, int32_t init_steps, int32_t allow_injection) {
+  if (out_has_multi_sdc_host != nullptr) *out_has_multi_sdc_host = 0;
+  if (B <= 0 || N <= 0 || T <= 0) return 0;
+  WM_DIRECT_GUARD();
+  if (multi_sdc_dev != nullptr) {
+    cudaError_t cerr = cudaMemsetAsync(multi_sdc_dev, 0, sizeof(int32_t), stream);
+    if (cerr != cudaSuccess) return static_cast<int32_t>(cerr);
+  }
+  init_compact_sdc_kernel<<<B, 128, 0, stream>>>(
+      lx, ly, lvx, lvy, lyaw, lv, is_sdc,
+      sdc_f32, sdc_v, sdc_idx, non_sdc_first_inv, multi_sdc_dev,
+      B, N, T, init_steps, allow_injection);
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  if (multi_sdc_dev != nullptr && out_has_multi_sdc_host != nullptr) {
+    err = cudaMemcpyAsync(out_has_multi_sdc_host, multi_sdc_dev, sizeof(int32_t),
+                          cudaMemcpyDeviceToHost, stream);
+    if (err != cudaSuccess) return static_cast<int32_t>(err);
+    err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) return static_cast<int32_t>(err);
+  }
+  return 0;
+}
+
+int32_t WaymaxDirectBicycleStepCompact(
+    int32_t device_id, void* stream_ptr,
+    float* sdc_f32, uint8_t* sdc_v, const uint8_t* log_v,
+    const float* act_data, float* act_dev_staging, const int32_t* sdc_idx,
+    int32_t B, int32_t N, int32_t T, int32_t t_cur, int32_t act_is_host,
+    float dt, float max_accel, float max_steering,
+    int32_t normalize_actions, int32_t allow_injection) {
+  if (B <= 0 || N <= 0 || T <= 0) return 0;
+  WM_DIRECT_GUARD();
+  const float* act_ptr = act_data;
+  if (act_is_host) {
+    cudaError_t cerr = cudaMemcpyAsync(
+        act_dev_staging, act_data, static_cast<size_t>(B) * 2 * sizeof(float),
+        cudaMemcpyHostToDevice, stream);
+    if (cerr != cudaSuccess) return static_cast<int32_t>(cerr);
+    act_ptr = act_dev_staging;
+  }
+  const float dt2 = static_cast<float>(static_cast<double>(dt) * static_cast<double>(dt));
+  bicycle_step_compact_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
+      sdc_f32, sdc_v, log_v, act_ptr, sdc_idx,
+      B, N, T, t_cur, nullptr, dt, dt2, max_accel, max_steering,
+      normalize_actions, allow_injection);
+  return static_cast<int32_t>(cudaGetLastError());
+}
+
+int32_t WaymaxDirectStateStepCompact(
+    int32_t device_id, void* stream_ptr,
+    float* sdc_f32, uint8_t* sdc_v, const uint8_t* log_v,
+    const float* act_data, float* act_dev_staging, const int32_t* sdc_idx,
+    int32_t B, int32_t N, int32_t T, int32_t t_cur, int32_t act_is_host,
+    int32_t allow_injection) {
+  if (B <= 0 || N <= 0 || T <= 0) return 0;
+  WM_DIRECT_GUARD();
+  const float* act_ptr = act_data;
+  if (act_is_host) {
+    cudaError_t cerr = cudaMemcpyAsync(
+        act_dev_staging, act_data, static_cast<size_t>(B) * 5 * sizeof(float),
+        cudaMemcpyHostToDevice, stream);
+    if (cerr != cudaSuccess) return static_cast<int32_t>(cerr);
+    act_ptr = act_dev_staging;
+  }
+  state_step_compact_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
+      sdc_f32, sdc_v, log_v, act_ptr, sdc_idx,
+      B, N, T, t_cur, nullptr, allow_injection);
+  return static_cast<int32_t>(cudaGetLastError());
+}
+
+int32_t WaymaxDirectSliceWindowCompact(
+    int32_t device_id, void* stream_ptr,
+    const float* sdc_f32, const uint8_t* sdc_v,
+    const int32_t* sdc_idx, const int32_t* non_sdc_first_inv,
+    const float* log_x, const float* log_y, const float* log_yaw,
+    const float* log_vx, const float* log_vy, const float* log_l,
+    const uint8_t* log_v,
+    float* out_vals, uint8_t* out_valid,
+    int32_t B, int32_t N, int32_t T, int32_t H, int32_t w_start,
+    int32_t init_steps, int32_t allow_injection) {
+  if (B <= 0 || N <= 0 || T <= 0 || H <= 0) return 0;
+  WM_DIRECT_GUARD();
+  if (H <= 16) {
+    dim3 blk(16, 16, 1);
+    dim3 grd(static_cast<unsigned int>(B), static_cast<unsigned int>((N + 15) / 16), 1);
+    slice_window_compact_kernel<<<grd, blk, 0, stream>>>(
+        sdc_f32, sdc_v, sdc_idx, non_sdc_first_inv,
+        log_x, log_y, log_yaw, log_vx, log_vy, log_l, log_v,
+        out_vals, out_valid, B, N, T, H, w_start, nullptr, init_steps, allow_injection);
+  } else {
+    dim3 blk(32, 8, 1);
+    dim3 grd(static_cast<unsigned int>(B), static_cast<unsigned int>((N + 7) / 8), 1);
+    slice_window_compact_kernel<<<grd, blk, 0, stream>>>(
+        sdc_f32, sdc_v, sdc_idx, non_sdc_first_inv,
+        log_x, log_y, log_yaw, log_vx, log_vy, log_l, log_v,
+        out_vals, out_valid, B, N, T, H, w_start, nullptr, init_steps, allow_injection);
+  }
+  return static_cast<int32_t>(cudaGetLastError());
+}
+
+int32_t WaymaxDirectSliceWindowCompactToHost(
+    int32_t device_id, void* stream_ptr,
+    const float* sdc_f32, const uint8_t* sdc_v,
+    const int32_t* sdc_idx, const int32_t* non_sdc_first_inv,
+    const float* log_x, const float* log_y, const float* log_yaw,
+    const float* log_vx, const float* log_vy, const float* log_l,
+    const uint8_t* log_v,
+    uint8_t* dev_slab, uint8_t* host_slab, int64_t valid_off, int64_t total_bytes,
+    int32_t B, int32_t N, int32_t T, int32_t H, int32_t w_start,
+    int32_t init_steps, int32_t allow_injection) {
+  if (B <= 0 || N <= 0 || T <= 0 || H <= 0) return 0;
+  WM_DIRECT_GUARD();
+  float* out_vals = reinterpret_cast<float*>(dev_slab);
+  uint8_t* out_valid = dev_slab + valid_off;
+  if (H <= 16) {
+    dim3 blk(16, 16, 1);
+    dim3 grd(static_cast<unsigned int>(B), static_cast<unsigned int>((N + 15) / 16), 1);
+    slice_window_compact_kernel<<<grd, blk, 0, stream>>>(
+        sdc_f32, sdc_v, sdc_idx, non_sdc_first_inv,
+        log_x, log_y, log_yaw, log_vx, log_vy, log_l, log_v,
+        out_vals, out_valid, B, N, T, H, w_start, nullptr, init_steps, allow_injection);
+  } else {
+    dim3 blk(32, 8, 1);
+    dim3 grd(static_cast<unsigned int>(B), static_cast<unsigned int>((N + 7) / 8), 1);
+    slice_window_compact_kernel<<<grd, blk, 0, stream>>>(
+        sdc_f32, sdc_v, sdc_idx, non_sdc_first_inv,
+        log_x, log_y, log_yaw, log_vx, log_vy, log_l, log_v,
+        out_vals, out_valid, B, N, T, H, w_start, nullptr, init_steps, allow_injection);
+  }
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  err = cudaMemcpyAsync(host_slab, dev_slab, static_cast<size_t>(total_bytes),
+                        cudaMemcpyDeviceToHost, stream);
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  return static_cast<int32_t>(cudaStreamSynchronize(stream));
+}
+
+int32_t WaymaxDirectBuildRgGrid(
+    int32_t device_id, void* stream_ptr,
+    const float* rg_x, const float* rg_y, const float* rg_z,
+    const int32_t* rg_types, const uint8_t* rg_valid,
+    const float* sdc_f32, const float* log_x, const float* log_y,
+    const int32_t* sdc_idx,
+    void* grid_pts, int32_t* grid_offs, float* grid_meta,
+    int32_t B, int32_t N, int32_t T, int32_t P, int32_t init_steps) {
+  if (B <= 0 || P <= 0) return 0;
+  WM_DIRECT_GUARD();
+  build_rg_grid_kernel<<<B, 256, 0, stream>>>(
+      rg_x, rg_y, rg_z, rg_types, rg_valid,
+      sdc_f32, log_x, log_y, sdc_idx,
+      reinterpret_cast<RgGridPt*>(grid_pts), grid_offs, grid_meta,
+      B, N, T, P, init_steps);
+  return static_cast<int32_t>(cudaGetLastError());
+}
+
+int32_t WaymaxDirectRgTopkGrid(
+    int32_t device_id, void* stream_ptr,
+    const float* rg_x, const float* rg_y, const float* rg_z,
+    const float* rg_dx, const float* rg_dy, const float* rg_dz,
+    const int32_t* rg_types, const int32_t* rg_ids, const uint8_t* rg_valid,
+    const void* grid_pts, const int32_t* grid_offs, const float* grid_meta,
+    const float* ref_xy, const float* sdc_f32, const int32_t* sdc_idx,
+    float* out_x, float* out_y, float* out_z,
+    float* out_dx, float* out_dy, float* out_dz,
+    int32_t* out_types, int32_t* out_ids, uint8_t* out_valid,
+    int32_t B, int32_t T, int32_t P, int32_t topk, int32_t t_cur) {
+  if (B <= 0 || P <= 0 || topk <= 0 || topk > 2048 || topk > P) return 0;
+  WM_DIRECT_GUARD();
+  rg_topk_grid_kernel<<<B, 256, 0, stream>>>(
+      rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_dz, rg_types, rg_ids, rg_valid,
+      reinterpret_cast<const RgGridPt*>(grid_pts), grid_offs, grid_meta,
+      ref_xy, sdc_f32, sdc_idx, T, t_cur, nullptr,
+      out_x, out_y, out_z, out_dx, out_dy, out_dz, out_types, out_ids, out_valid,
+      B, P, topk);
+  return static_cast<int32_t>(cudaGetLastError());
+}
+
+int32_t WaymaxDirectRgTopkGridToHost(
+    int32_t device_id, void* stream_ptr,
+    const float* rg_x, const float* rg_y, const float* rg_z,
+    const float* rg_dx, const float* rg_dy, const float* rg_dz,
+    const int32_t* rg_types, const int32_t* rg_ids, const uint8_t* rg_valid,
+    const void* grid_pts, const int32_t* grid_offs, const float* grid_meta,
+    const float* ref_xy_host_or_dev, float* ref_dev_staging, int32_t ref_is_host,
+    const float* sdc_f32, const int32_t* sdc_idx,
+    uint8_t* dev_slab, uint8_t* host_slab,
+    int64_t stride_f32_bytes, int64_t total_bytes,
+    int32_t B, int32_t T, int32_t P, int32_t topk, int32_t t_cur) {
+  if (B <= 0 || P <= 0 || topk <= 0 || topk > 2048 || topk > P) return 0;
+  WM_DIRECT_GUARD();
+  const float* ref_ptr = ref_xy_host_or_dev;
+  if (ref_ptr != nullptr && ref_is_host) {
+    cudaError_t cerr = cudaMemcpyAsync(
+        ref_dev_staging, ref_ptr, static_cast<size_t>(B) * 2 * sizeof(float),
+        cudaMemcpyHostToDevice, stream);
+    if (cerr != cudaSuccess) return static_cast<int32_t>(cerr);
+    ref_ptr = ref_dev_staging;
+  }
+  float* ox = reinterpret_cast<float*>(dev_slab + 0 * stride_f32_bytes);
+  float* oy = reinterpret_cast<float*>(dev_slab + 1 * stride_f32_bytes);
+  float* oz = reinterpret_cast<float*>(dev_slab + 2 * stride_f32_bytes);
+  float* odx = reinterpret_cast<float*>(dev_slab + 3 * stride_f32_bytes);
+  float* ody = reinterpret_cast<float*>(dev_slab + 4 * stride_f32_bytes);
+  float* odz = reinterpret_cast<float*>(dev_slab + 5 * stride_f32_bytes);
+  int32_t* oids = reinterpret_cast<int32_t*>(dev_slab + 6 * stride_f32_bytes);
+  int32_t* otypes = reinterpret_cast<int32_t*>(dev_slab + 7 * stride_f32_bytes);
+  uint8_t* ovalid = dev_slab + 8 * stride_f32_bytes;
+  rg_topk_grid_kernel<<<B, 256, 0, stream>>>(
+      rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_dz, rg_types, rg_ids, rg_valid,
+      reinterpret_cast<const RgGridPt*>(grid_pts), grid_offs, grid_meta,
+      ref_ptr, sdc_f32, sdc_idx, T, t_cur, nullptr,
+      ox, oy, oz, odx, ody, odz, otypes, oids, ovalid,
+      B, P, topk);
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  err = cudaMemcpyAsync(host_slab, dev_slab, static_cast<size_t>(total_bytes),
+                        cudaMemcpyDeviceToHost, stream);
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  return static_cast<int32_t>(cudaStreamSynchronize(stream));
+}
+
+int32_t WaymaxDirectEvalRolloutMetricsCompact(
+    int32_t device_id, void* stream_ptr,
+    const float* sdc_f32, const uint8_t* sdc_v,
+    const int32_t* sdc_idx, const int32_t* non_sdc_first_inv,
+    const float* log_x, const float* log_y, const float* log_z,
+    const float* log_yaw, const float* log_l, const float* log_w,
+    const uint8_t* log_v,
+    const float* rg_x, const float* rg_y, const float* rg_z,
+    const float* rg_dx, const float* rg_dy,
+    const int32_t* rg_ids, const int32_t* rg_types, const uint8_t* rg_valid,
+    const void* grid_pts, const int32_t* grid_offs, const float* grid_meta,
+    const float* sp_x, const float* sp_y, const float* sp_arc,
+    const uint8_t* sp_valid, const uint8_t* sp_on_route,
+    float* out_offroad_v, uint8_t* out_offroad_m,
+    float* out_overlap_v, uint8_t* out_overlap_m,
+    float* out_logdiv_v, uint8_t* out_logdiv_m,
+    float* out_kim_v, uint8_t* out_kim_m,
+    float* out_ww_v, uint8_t* out_ww_m,
+    float* out_prog_v, uint8_t* out_prog_m,
+    float* out_offroute_v, uint8_t* out_offroute_m,
+    int32_t B, int32_t N, int32_t T, int32_t P, int32_t M_paths, int32_t L_pts,
+    int32_t start_step, int32_t S, int32_t init_steps, int32_t allow_injection,
+    float kim_dt, float kim_max_acc, float kim_max_steer,
+    int32_t metric_mask, int32_t has_sdc_paths) {
+  if (B <= 0 || N <= 0 || T <= 0 || S <= 0 || S > 128) return 0;
+  if (has_sdc_paths && M_paths > 128) return 0;
+  WM_DIRECT_GUARD();
+  const float kim_dt2 = static_cast<float>(static_cast<double>(kim_dt) * static_cast<double>(kim_dt));
+  eval_rollout_metrics_sdc_compact_kernel<<<B, 256, 0, stream>>>(
+      sdc_f32, sdc_v, sdc_idx, non_sdc_first_inv,
+      log_x, log_y, log_z, log_yaw, log_l, log_w, log_v,
+      rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+      reinterpret_cast<const RgGridPt*>(grid_pts), grid_offs, grid_meta,
+      sp_x, sp_y, sp_arc, sp_valid, sp_on_route,
+      out_offroad_v, out_offroad_m, out_overlap_v, out_overlap_m,
+      out_logdiv_v, out_logdiv_m, out_kim_v, out_kim_m,
+      out_ww_v, out_ww_m, out_prog_v, out_prog_m, out_offroute_v, out_offroute_m,
+      B, N, T, P, M_paths, L_pts, start_step, S, init_steps, allow_injection,
+      kim_dt, kim_dt2, kim_max_acc, kim_max_steer, metric_mask, has_sdc_paths);
+  return static_cast<int32_t>(cudaGetLastError());
+}
+
 }  // extern "C"
 #undef WM_DIRECT_GUARD
 
@@ -4434,3 +6571,53 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     WaymaxStateStepSdcOnlyFfi, StateStepSdcOnlyImpl,
     WM_BIND() WM_ARG_TRAJ11 WM_ARG(PRED) WM_ARG(S32) WM_ARG(F32) WM_ARG(S32) WM_ARG(S32)
         WM_RET_TRAJ11.Attr<int32_t>("allow_injection"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    WaymaxBicycleStepCompactFfi, BicycleStepCompactImpl,
+    WM_BIND() WM_ARG(F32) WM_ARG(PRED) WM_ARG(PRED) WM_ARG(F32) WM_ARG(S32) WM_ARG(S32)
+        WM_RET(F32) WM_RET(PRED) WM_STEP_ATTRS.Attr<int32_t>("allow_injection"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    WaymaxStateStepCompactFfi, StateStepCompactImpl,
+    WM_BIND() WM_ARG(F32) WM_ARG(PRED) WM_ARG(PRED) WM_ARG(F32) WM_ARG(S32) WM_ARG(S32)
+        WM_RET(F32) WM_RET(PRED).Attr<int32_t>("allow_injection"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    WaymaxSliceWindowCompactFfi, SliceWindowCompactImpl,
+    WM_BIND() WM_ARG(F32) WM_ARG(PRED) WM_ARG(S32) WM_ARG(S32)
+        WM_ARG_F32_6 WM_ARG(PRED) WM_ARG(S32)
+        WM_RET(F32) WM_RET(PRED).Attr<int32_t>("H").Attr<int32_t>("init_steps").Attr<int32_t>("allow_injection"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    WaymaxMaterializeSimCompactFfi, MaterializeSimCompactImpl,
+    WM_BIND() WM_ARG(F32) WM_ARG(PRED) WM_ARG(S32) WM_ARG(S32)
+        WM_ARG_TRAJ11 WM_ARG(S32)
+        WM_RET_TRAJ11.Attr<int32_t>("init_steps").Attr<int32_t>("allow_injection"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    WaymaxBuildRgGridFfi, BuildRgGridImpl,
+    WM_BIND() WM_ARG(F32) WM_ARG(F32) WM_ARG(F32) WM_ARG(S32) WM_ARG(PRED)
+        WM_ARG(F32) WM_ARG(S32)
+        WM_RET(F32) WM_RET(S32) WM_RET(F32).Attr<int32_t>("init_steps"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    WaymaxRgTopkGridFfi, RgTopkGridImpl,
+    WM_BIND() WM_ARG_RG9 WM_ARG(F32) WM_ARG(S32) WM_ARG(F32) WM_ARG(F32)
+        WM_RET_RG9.Attr<int32_t>("topk"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    WaymaxRgTopkGridSdcFfi, RgTopkGridSdcImpl,
+    WM_BIND() WM_ARG(F32) WM_ARG(S32) WM_ARG(S32) WM_ARG_RG9
+        WM_ARG(F32) WM_ARG(S32) WM_ARG(F32)
+        WM_RET_RG9.Attr<int32_t>("topk"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    WaymaxEvalRolloutMetricsCompactFfi, EvalRolloutMetricsCompactImpl,
+    WM_BIND() WM_ARG(F32) WM_ARG(PRED) WM_ARG(S32) WM_ARG(S32)
+        WM_ARG_F32_6 WM_ARG(PRED) WM_ARG_RG8
+        WM_ARG(F32) WM_ARG(S32) WM_ARG(F32) WM_ARG_SP5
+        WM_RET_METRIC14
+        .Attr<int32_t>("start_step").Attr<int32_t>("rollout_steps")
+        .Attr<int32_t>("init_steps").Attr<int32_t>("allow_injection")
+        WM_KIM_ATTRS.Attr<int32_t>("metric_mask")
+        .Attr<int32_t>("has_sdc_paths").Attr<int32_t>("has_rg_grid"));

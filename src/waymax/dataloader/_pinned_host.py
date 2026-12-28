@@ -427,6 +427,24 @@ def _lease_slab_view(
   return np.ndarray((nelem,), dtype=dtype, buffer=lease_buf)
 
 
+def acquire_pinned_buffer(nbytes: int) -> np.ndarray | None:
+  """Acquires a single page-aligned CUDA-pinned uint8 buffer of ``nbytes`` bytes.
+
+  Caller must ensure CUDA is already initialized on an active GPU before calling.
+  The returned ``np.ndarray`` automatically returns its pinned slot to the
+  process-wide pool when all views referencing it are garbage-collected.
+  Returns ``None`` if pinning is disabled, unavailable, or exceeds budget.
+  """
+  req = int(nbytes)
+  if req <= 0:
+    return np.empty((0,), dtype=np.uint8)
+  alloc_bytes = (req + _PAGE_ALIGN - 1) & ~(_PAGE_ALIGN - 1)
+  slot = _acquire_one_slot(alloc_bytes)
+  if slot is None:
+    return None
+  return _lease_slab_view(slot, req, np.dtype(np.uint8))
+
+
 def acquire_pinned_slabs(
     totals: tuple[int, int, int],
     dtypes: tuple[np.dtype, np.dtype, np.dtype],

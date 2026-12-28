@@ -51,6 +51,14 @@ _TARGETS = (
     ('waymax_rg_topk_sdc_cuda', 'WaymaxRgTopkSdcFfi'),
     ('waymax_bicycle_step_sdc_only_cuda', 'WaymaxBicycleStepSdcOnlyFfi'),
     ('waymax_state_step_sdc_only_cuda', 'WaymaxStateStepSdcOnlyFfi'),
+    ('waymax_bicycle_step_compact_cuda', 'WaymaxBicycleStepCompactFfi'),
+    ('waymax_state_step_compact_cuda', 'WaymaxStateStepCompactFfi'),
+    ('waymax_slice_window_compact_cuda', 'WaymaxSliceWindowCompactFfi'),
+    ('waymax_materialize_sim_compact_cuda', 'WaymaxMaterializeSimCompactFfi'),
+    ('waymax_build_rg_grid_cuda', 'WaymaxBuildRgGridFfi'),
+    ('waymax_rg_topk_grid_cuda', 'WaymaxRgTopkGridFfi'),
+    ('waymax_rg_topk_grid_sdc_cuda', 'WaymaxRgTopkGridSdcFfi'),
+    ('waymax_eval_rollout_metrics_compact_cuda', 'WaymaxEvalRolloutMetricsCompactFfi'),
 )
 
 _METRIC_NAME_TO_BIT: dict[str, int] = {
@@ -116,7 +124,7 @@ def is_available() -> bool:
 
 def _bind_direct_symbols(lib: Any) -> None:
   """Configures ctypes signatures for zero-overhead direct CUDA stream entrypoints."""
-  c_vp, c_i32, c_f32 = ctypes.c_void_p, ctypes.c_int32, ctypes.c_float
+  c_vp, c_i32, c_i64, c_f32 = ctypes.c_void_p, ctypes.c_int32, ctypes.c_int64, ctypes.c_float
   specs: tuple[tuple[str, int, tuple[Any, ...]], ...] = (
       ('WaymaxDirectBicycleStepSdc', 20, (c_i32,) * 4 + (c_f32,) * 3 + (c_i32,) * 2),
       ('WaymaxDirectStateStepSdc', 20, (c_i32,) * 5),
@@ -127,11 +135,43 @@ def _bind_direct_symbols(lib: Any) -> None:
       ('WaymaxDirectStateStepSdcOnly', 15, (c_i32,) * 5),
       ('WaymaxDirectGatherSdcXy', 4, (c_i32,) * 4),
       ('WaymaxDirectRgTopk', 19, (c_i32,) * 3),
+      ('WaymaxDirectInitCompactSdc', 13, (c_i32,) * 5),
+      ('WaymaxDirectBicycleStepCompact', 6, (c_i32,) * 5 + (c_f32,) * 3 + (c_i32,) * 2),
+      ('WaymaxDirectStateStepCompact', 6, (c_i32,) * 6),
+      ('WaymaxDirectSliceWindowCompact', 13, (c_i32,) * 7),
+      ('WaymaxDirectSliceWindowCompactToHost', 13, (c_i64,) * 2 + (c_i32,) * 7),
+      ('WaymaxDirectBuildRgGrid', 12, (c_i32,) * 5),
+      ('WaymaxDirectRgTopkGrid', 24, (c_i32,) * 5),
+      ('WaymaxDirectEvalRolloutMetricsCompact', 41, (c_i32,) * 10 + (c_f32,) * 3 + (c_i32,) * 2),
   )
   for name, n_ptrs, scalars in specs:
     fn = getattr(lib, name, None)
     if fn is not None:
       fn.argtypes = [c_i32, c_vp, *([c_vp] * n_ptrs), *scalars]
+      fn.restype = c_i32
+
+  explicit_specs: tuple[tuple[str, list[Any]], ...] = (
+      ('WaymaxDirectAllocDevice', [c_i32, c_i64, ctypes.POINTER(c_vp)]),
+      ('WaymaxDirectFreeDevice', [c_i32, c_vp]),
+      ('WaymaxDirectCreateStream', [c_i32, ctypes.POINTER(c_vp)]),
+      ('WaymaxDirectDestroyStream', [c_i32, c_vp]),
+      ('WaymaxDirectMemcpyD2HAndSync', [c_i32, c_vp, c_vp, c_vp, c_i64]),
+      (
+          'WaymaxDirectRgTopkGridToHost',
+          [
+              c_i32, c_vp,
+              *([c_vp] * 14),
+              c_i32,
+              *([c_vp] * 4),
+              c_i64, c_i64,
+              c_i32, c_i32, c_i32, c_i32, c_i32,
+          ],
+      ),
+  )
+  for name, argtypes in explicit_specs:
+    fn = getattr(lib, name, None)
+    if fn is not None:
+      fn.argtypes = argtypes
       fn.restype = c_i32
 
 
@@ -997,3 +1037,314 @@ def state_step_sdc_only_cuda(
       alias_count=11,
       allow_injection=np.int32(1 if allow_injection else 0),
   )
+
+
+def bicycle_step_compact_cuda(
+    sdc_f32: jax.Array,
+    sdc_v: jax.Array,
+    log_v: jax.Array,
+    act_data: jax.Array,
+    sdc_idx: jax.Array,
+    t_cur: jax.Array,
+    *,
+    dt: float,
+    max_accel: float,
+    max_steering: float,
+    normalize_actions: bool,
+    allow_injection: bool,
+) -> tuple[jax.Array, jax.Array]:
+  """Compact in-place SDC InvertibleBicycleModel step via CUDA FFI (2 tiny buffers)."""
+  out_specs = (
+      jax.ShapeDtypeStruct(sdc_f32.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sdc_v.shape, jnp.bool_),
+  )
+  return _call_ffi(
+      'waymax_bicycle_step_compact_cuda',
+      out_specs,
+      (sdc_f32, sdc_v, log_v, act_data, sdc_idx, jnp.asarray(t_cur)),
+      (jnp.float32, jnp.bool_, jnp.bool_, jnp.float32, jnp.int32, jnp.int32),
+      alias_count=2,
+      dt=np.float32(dt),
+      max_accel=np.float32(max_accel),
+      max_steering=np.float32(max_steering),
+      normalize_actions=np.int32(1 if normalize_actions else 0),
+      allow_injection=np.int32(1 if allow_injection else 0),
+  )
+
+
+def state_step_compact_cuda(
+    sdc_f32: jax.Array,
+    sdc_v: jax.Array,
+    log_v: jax.Array,
+    act_data: jax.Array,
+    sdc_idx: jax.Array,
+    t_cur: jax.Array,
+    *,
+    allow_injection: bool,
+) -> tuple[jax.Array, jax.Array]:
+  """Compact in-place SDC StateDynamics step via CUDA FFI (2 tiny buffers)."""
+  out_specs = (
+      jax.ShapeDtypeStruct(sdc_f32.shape, jnp.float32),
+      jax.ShapeDtypeStruct(sdc_v.shape, jnp.bool_),
+  )
+  return _call_ffi(
+      'waymax_state_step_compact_cuda',
+      out_specs,
+      (sdc_f32, sdc_v, log_v, act_data, sdc_idx, jnp.asarray(t_cur)),
+      (jnp.float32, jnp.bool_, jnp.bool_, jnp.float32, jnp.int32, jnp.int32),
+      alias_count=2,
+      allow_injection=np.int32(1 if allow_injection else 0),
+  )
+
+
+def slice_window_compact_cuda(
+    sdc_f32: jax.Array,
+    sdc_v: jax.Array,
+    sdc_idx: jax.Array,
+    non_sdc_first_inv: jax.Array,
+    log_x: jax.Array,
+    log_y: jax.Array,
+    log_yaw: jax.Array,
+    log_vx: jax.Array,
+    log_vy: jax.Array,
+    log_l: jax.Array,
+    log_v: jax.Array,
+    w_start: jax.Array,
+    *,
+    hist_len: int,
+    init_steps: int,
+    allow_injection: bool,
+) -> tuple[jax.Array, jax.Array]:
+  """Coalesced compact history-window extraction [B, 6, N, H] + [B, N, H] via CUDA FFI."""
+  batch_shape, num_objects, h = log_x.shape[:-2], log_x.shape[-2], int(hist_len)
+  out_specs = (
+      jax.ShapeDtypeStruct((*batch_shape, 6, num_objects, h), jnp.float32),
+      jax.ShapeDtypeStruct((*batch_shape, num_objects, h), jnp.bool_),
+  )
+  return _call_ffi(
+      'waymax_slice_window_compact_cuda',
+      out_specs,
+      (
+          sdc_f32, sdc_v, sdc_idx, non_sdc_first_inv,
+          log_x, log_y, log_yaw, log_vx, log_vy, log_l, log_v,
+          jnp.asarray(w_start),
+      ),
+      (jnp.float32, jnp.bool_, jnp.int32, jnp.int32)
+      + (jnp.float32,) * 6
+      + (jnp.bool_, jnp.int32),
+      H=np.int32(h),
+      init_steps=np.int32(init_steps),
+      allow_injection=np.int32(1 if allow_injection else 0),
+  )
+
+
+def materialize_sim_compact_cuda(
+    sdc_f32: jax.Array,
+    sdc_v: jax.Array,
+    sdc_idx: jax.Array,
+    non_sdc_first_inv: jax.Array,
+    log_x: jax.Array,
+    log_y: jax.Array,
+    log_z: jax.Array,
+    log_vx: jax.Array,
+    log_vy: jax.Array,
+    log_yaw: jax.Array,
+    log_v: jax.Array,
+    log_ts: jax.Array,
+    log_l: jax.Array,
+    log_w: jax.Array,
+    log_h: jax.Array,
+    t_cur: jax.Array,
+    *,
+    init_steps: int,
+    allow_injection: bool,
+) -> tuple[jax.Array, ...]:
+  """Lazily materializes full 11-array sim_trajectory from compact SDC buffers."""
+  return _call_ffi(
+      'waymax_materialize_sim_compact_cuda',
+      _specs(log_x.shape, _SIM11_DTYPES),
+      (
+          sdc_f32, sdc_v, sdc_idx, non_sdc_first_inv,
+          log_x, log_y, log_z, log_vx, log_vy, log_yaw, log_v, log_ts,
+          log_l, log_w, log_h, jnp.asarray(t_cur),
+      ),
+      (jnp.float32, jnp.bool_, jnp.int32, jnp.int32) + _SIM11_DTYPES + (jnp.int32,),
+      init_steps=np.int32(init_steps),
+      allow_injection=np.int32(1 if allow_injection else 0),
+  )
+
+
+def build_rg_grid_cuda(
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_z: jax.Array,
+    rg_types: jax.Array,
+    rg_valid: jax.Array,
+    sdc_f32: jax.Array,
+    sdc_idx: jax.Array,
+    *,
+    init_steps: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Builds exact 2-bucket 32x32+OOB+NaN spatial roadgraph grid via CUDA FFI."""
+  batch_shape, p_pts = rg_x.shape[:-1], int(rg_x.shape[-1])
+  out_specs = (
+      jax.ShapeDtypeStruct((*batch_shape, p_pts, 4), jnp.float32),
+      jax.ShapeDtypeStruct((*batch_shape, 2, 1027), jnp.int32),
+      jax.ShapeDtypeStruct((*batch_shape, 2), jnp.float32),
+  )
+  return _call_ffi(
+      'waymax_build_rg_grid_cuda',
+      out_specs,
+      (rg_x, rg_y, rg_z, rg_types, rg_valid, sdc_f32, sdc_idx),
+      (jnp.float32, jnp.float32, jnp.float32, jnp.int32, jnp.bool_, jnp.float32, jnp.int32),
+      init_steps=np.int32(init_steps),
+  )
+
+
+def rg_topk_grid_cuda(
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_z: jax.Array,
+    rg_dx: jax.Array,
+    rg_dy: jax.Array,
+    rg_dz: jax.Array,
+    rg_types: jax.Array,
+    rg_ids: jax.Array,
+    rg_valid: jax.Array,
+    grid_pts: jax.Array,
+    grid_offs: jax.Array,
+    grid_meta: jax.Array,
+    ref_xy: jax.Array,
+    *,
+    topk: int,
+) -> tuple[jax.Array, ...]:
+  """Certified-exact 2D-grid top-k roadgraph selection with custom ref_xy."""
+  return _call_ffi(
+      'waymax_rg_topk_grid_cuda',
+      _specs((*rg_x.shape[:-1], int(topk)), _RG9_DTYPES),
+      (
+          rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_dz, rg_types, rg_ids, rg_valid,
+          grid_pts, grid_offs, grid_meta, ref_xy,
+      ),
+      _RG9_DTYPES + (jnp.float32, jnp.int32, jnp.float32, jnp.float32),
+      topk=np.int32(topk),
+  )
+
+
+def rg_topk_grid_sdc_cuda(
+    sdc_f32: jax.Array,
+    sdc_idx: jax.Array,
+    t_cur: jax.Array,
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_z: jax.Array,
+    rg_dx: jax.Array,
+    rg_dy: jax.Array,
+    rg_dz: jax.Array,
+    rg_types: jax.Array,
+    rg_ids: jax.Array,
+    rg_valid: jax.Array,
+    grid_pts: jax.Array,
+    grid_offs: jax.Array,
+    grid_meta: jax.Array,
+    *,
+    topk: int,
+) -> tuple[jax.Array, ...]:
+  """Certified-exact 2D-grid top-k roadgraph selection around compact SDC position."""
+  return _call_ffi(
+      'waymax_rg_topk_grid_sdc_cuda',
+      _specs((*rg_x.shape[:-1], int(topk)), _RG9_DTYPES),
+      (
+          sdc_f32, sdc_idx, jnp.asarray(t_cur),
+          rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_dz, rg_types, rg_ids, rg_valid,
+          grid_pts, grid_offs, grid_meta,
+      ),
+      (jnp.float32, jnp.int32, jnp.int32)
+      + _RG9_DTYPES
+      + (jnp.float32, jnp.int32, jnp.float32),
+      topk=np.int32(topk),
+  )
+
+
+def eval_rollout_metrics_compact_cuda(
+    sdc_f32: jax.Array,
+    sdc_v: jax.Array,
+    sdc_idx: jax.Array,
+    non_sdc_first_inv: jax.Array,
+    log_x: jax.Array,
+    log_y: jax.Array,
+    log_z: jax.Array,
+    log_yaw: jax.Array,
+    log_l: jax.Array,
+    log_w: jax.Array,
+    log_v: jax.Array,
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_z: jax.Array,
+    rg_dx: jax.Array,
+    rg_dy: jax.Array,
+    rg_ids: jax.Array,
+    rg_types: jax.Array,
+    rg_valid: jax.Array,
+    grid_pts: jax.Array | None,
+    grid_offs: jax.Array | None,
+    grid_meta: jax.Array | None,
+    sp_x: jax.Array | None,
+    sp_y: jax.Array | None,
+    sp_arc: jax.Array | None,
+    sp_valid: jax.Array | None,
+    sp_on_route: jax.Array | None,
+    *,
+    start_step: int,
+    rollout_steps: int,
+    init_steps: int,
+    allow_injection: bool,
+    metric_mask: int,
+    kim_dt: float = 0.1,
+    kim_max_acc: float = 10.4,
+    kim_max_steer: float = 0.3,
+) -> tuple[jax.Array, ...]:
+  """Compact + 2D-grid whole-episode fused SDC metrics via CUDA FFI."""
+  batch_shape = log_x.shape[:-2]
+  has_sp, sp_args = _dummy_sp5(batch_shape, sp_x, sp_y, sp_arc, sp_valid, sp_on_route)
+  has_grid = grid_pts is not None and grid_offs is not None and grid_meta is not None
+  if has_grid:
+    g_args = (grid_pts, grid_offs, grid_meta)
+  else:
+    g_args = (
+        jnp.zeros((1,), dtype=jnp.float32),
+        jnp.zeros((1,), dtype=jnp.int32),
+        jnp.zeros((1,), dtype=jnp.float32),
+    )
+  args = (
+      sdc_f32, sdc_v, sdc_idx, non_sdc_first_inv,
+      log_x, log_y, log_z, log_yaw, log_l, log_w, log_v,
+      rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+      *g_args,
+      *sp_args,
+  )
+  dtypes = (
+      (jnp.float32, jnp.bool_, jnp.int32, jnp.int32)
+      + (jnp.float32,) * 6
+      + (jnp.bool_,)
+      + _RG8_DTYPES
+      + (jnp.float32, jnp.int32, jnp.float32)
+      + _SP5_DTYPES
+  )
+  raw = _call_ffi(
+      'waymax_eval_rollout_metrics_compact_cuda',
+      _metric14_specs((*batch_shape, rollout_steps)),
+      args,
+      dtypes,
+      start_step=np.int32(start_step),
+      rollout_steps=np.int32(rollout_steps),
+      init_steps=np.int32(init_steps),
+      allow_injection=np.int32(1 if allow_injection else 0),
+      kim_dt=np.float32(kim_dt),
+      kim_max_acc=np.float32(kim_max_acc),
+      kim_max_steer=np.float32(kim_max_steer),
+      metric_mask=np.int32(metric_mask),
+      has_sdc_paths=np.int32(1 if has_sp else 0),
+      has_rg_grid=np.int32(1 if has_grid else 0),
+  )
+  return tuple(jnp.moveaxis(o, -1, 0) for o in raw)

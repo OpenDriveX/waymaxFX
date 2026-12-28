@@ -1106,6 +1106,372 @@ class ExternalModelEvalTest(unittest.TestCase):
       _assert_bit_equal(m_fast[k].valid, m_ref[k].valid, f'cross_dev.m.{k}.m')
     sess.close()
 
+  def test_closed_loop_session_as_numpy_parity_immutability_and_ring_wrap(self):
+    """Verifies as_numpy=True zero-ULP parity, immutability, mutual exclusion, and >128 ring wrap."""
+    st = _make_batched_state(batch_size=3, num_timesteps=25)
+    all7 = (
+        'offroad',
+        'overlap',
+        'log_divergence',
+        'kinematic_infeasibility',
+        'sdc_wrongway',
+        'sdc_progression',
+        'sdc_off_route',
+    )
+    cfg = config.EnvironmentConfig(
+        max_num_objects=st.log_trajectory.num_objects,
+        init_steps=11,
+        metrics=config.MetricsConfig(metrics_to_run=all7),
+    )
+    e = env.PlanningAgentEnvironment(dynamics.InvertibleBicycleModel(), cfg)
+    sess_np = env.ClosedLoopSession(e, st)
+    sess_jx = env.ClosedLoopSession(e, st)
+
+    # Mutual exclusion guard
+    with self.assertRaises(ValueError):
+      sess_np.history_window(11, as_torch=True, as_numpy=True)
+    with self.assertRaises(ValueError):
+      sess_np.roadgraph_topk(64, as_torch=True, as_numpy=True)
+    with self.assertRaises(ValueError):
+      sess_np.evaluate_metrics(as_torch=True, as_numpy=True)
+
+    rng = np.random.default_rng(2026)
+    hv0, hm0 = sess_np.history_window(11, as_numpy=True)
+    rg0 = sess_np.roadgraph_topk(64, as_numpy=True)
+    self.assertIsInstance(hv0, np.ndarray)
+    self.assertIsInstance(hm0, np.ndarray)
+    self.assertIsInstance(rg0, dict)
+    self.assertIsInstance(rg0['x'], np.ndarray)
+    hv0_copy = hv0.copy()
+    hm0_copy = hm0.copy()
+    rg0_x_copy = rg0['x'].copy()
+
+    # Explicit ref_xy parity (both NumPy and JAX)
+    ref_xy_np = rng.uniform(-5.0, 5.0, size=(3, 2)).astype(np.float32)
+    rg_ref_np = sess_np.roadgraph_topk(64, ref_xy=ref_xy_np, as_numpy=True)
+    rg_ref_jx = sess_jx.roadgraph_topk(64, ref_xy=jnp.asarray(ref_xy_np), as_torch=False)
+    _assert_bit_equal(rg_ref_np['ids'], rg_ref_jx.ids, 'as_numpy_ref_xy.ids')
+    _assert_bit_equal(rg_ref_np['x'], rg_ref_jx.x, 'as_numpy_ref_xy.x')
+
+    for step_i in range(6):
+      hv_n, hm_n = sess_np.history_window(11, as_numpy=True)
+      hv_j, hm_j = sess_jx.history_window(11, as_torch=False)
+      _assert_bit_equal(hv_n, hv_j, f'as_numpy_s{step_i}.hv')
+      _assert_bit_equal(hm_n, hm_j, f'as_numpy_s{step_i}.hm')
+
+      rg_n = sess_np.roadgraph_topk(64, as_numpy=True)
+      rg_j = sess_jx.roadgraph_topk(64, as_torch=False)
+      _assert_bit_equal(rg_n['ids'], rg_j.ids, f'as_numpy_s{step_i}.rg_ids')
+      _assert_bit_equal(rg_n['valid'], rg_j.valid, f'as_numpy_s{step_i}.rg_valid')
+
+      act = rng.uniform(-0.8, 0.8, size=(3, 2)).astype(np.float32)
+      sess_np.step(act)
+      sess_jx.step(jnp.asarray(act))
+
+    # Step-0 NumPy outputs must remain completely untouched after subsequent steps.
+    _assert_bit_equal(hv0, hv0_copy, 'as_numpy_immut.hv0')
+    _assert_bit_equal(hm0, hm0_copy, 'as_numpy_immut.hm0')
+    _assert_bit_equal(rg0['x'], rg0_x_copy, 'as_numpy_immut.rg0_x')
+
+    m_np = sess_np.evaluate_metrics(start_step=11, rollout_num_steps=6, as_numpy=True)
+    m_jx = sess_jx.evaluate_metrics(start_step=11, rollout_num_steps=6, as_torch=False)
+    for k in all7:
+      self.assertIsInstance(m_np[k][0], np.ndarray)
+      self.assertIsInstance(m_np[k][1], np.ndarray)
+      _assert_bit_equal(m_np[k][0], m_jx[k].value, f'as_numpy_m.{k}.v')
+      _assert_bit_equal(m_np[k][1], m_jx[k].valid, f'as_numpy_m.{k}.m')
+
+    # Wrap the 128-slot pinned action ring across resets (>135 total steps).
+    total_steps = 0
+    for ep_i in range(12):
+      sess_np.reset(st)
+      s_ref = jax.jit(e.reset)(st)
+      for _ in range(12):
+        act = rng.uniform(-0.5, 0.5, size=(3, 2)).astype(np.float32)
+        sess_np.step(act)
+        if ep_i == 11:
+          s_ref = jax.jit(e.step)(
+              s_ref,
+              datatypes.Action(
+                  data=jnp.asarray(act),
+                  valid=jnp.ones((3, 1), dtype=jnp.bool_),
+              ),
+          )
+        total_steps += 1
+      if ep_i == 11:
+        _assert_bit_equal(
+            sess_np.state.sim_trajectory.x, s_ref.sim_trajectory.x, 'ring_wrap.x'
+        )
+        _assert_bit_equal(
+            sess_np.state.sim_trajectory.y, s_ref.sim_trajectory.y, 'ring_wrap.y'
+        )
+    self.assertGreater(total_steps, 128)
+    sess_np.close()
+    sess_jx.close()
+
+  def test_compact_gpu_sdc_lifecycle_dynamics_and_multi_reset(self):
+    """Tests compact GPU SDC state across dynamics, injection, 0/multi-SDC, and shape changes."""
+    all7 = (
+        'offroad',
+        'overlap',
+        'log_divergence',
+        'kinematic_infeasibility',
+        'sdc_wrongway',
+        'sdc_progression',
+        'sdc_off_route',
+    )
+    rng = np.random.default_rng(314)
+    for dyn_cls, act_dim, allow_inj in (
+        (dynamics.InvertibleBicycleModel, 2, True),
+        (dynamics.InvertibleBicycleModel, 2, False),
+        (dynamics.StateDynamics, 5, True),
+    ):
+      st4 = _make_batched_state(batch_size=4, num_timesteps=25)
+      cfg = config.EnvironmentConfig(
+          max_num_objects=st4.log_trajectory.num_objects,
+          init_steps=11,
+          allow_new_objects_after_warmup=allow_inj,
+          metrics=config.MetricsConfig(metrics_to_run=all7),
+      )
+      e = env.PlanningAgentEnvironment(dyn_cls(), cfg)
+      sess = env.ClosedLoopSession(e)
+
+      # 1. Multi-reset across varying (B, T), plus multi-SDC and 0-SDC fallback
+      st2 = _make_batched_state(batch_size=2, num_timesteps=18)
+      is_sdc_0 = np.zeros_like(np.asarray(st2.object_metadata.is_sdc))
+      st_0sdc = st2.replace(
+          object_metadata=st2.object_metadata.replace(is_sdc=jnp.asarray(is_sdc_0))
+      )
+      is_sdc_m = np.asarray(st2.object_metadata.is_sdc).copy()
+      is_sdc_m[0, 0] = True
+      is_sdc_m[0, 1] = True
+      st_msdc = st2.replace(
+          object_metadata=st2.object_metadata.replace(is_sdc=jnp.asarray(is_sdc_m))
+      )
+      st3 = _make_batched_state(batch_size=3, num_timesteps=28)
+
+      cases = [
+          ('single_b4', st4, True),
+          ('single_b2', st2, True),
+          ('multi_sdc', st_msdc, False),
+          ('zero_sdc', st_0sdc, False),
+          ('single_b3', st3, True),
+      ]
+      for tag, sc, expect_compact in cases:
+        sess.reset(sc)
+        if jax.default_backend() == 'gpu' and sess.using_direct_cuda:
+          self.assertEqual(
+              sess._compact_gpu,
+              expect_compact,
+              f'{tag} compact_gpu mismatch',
+          )
+        s_ref = jax.jit(e.reset)(sc)
+        b_sz = int(sc.shape[0])
+        snap_mid = None
+        snap_mid_x = None
+        for step_i in range(4):
+          act = rng.uniform(-0.4, 0.4, size=(b_sz, act_dim)).astype(np.float32)
+          sess.step(act)
+          s_ref = jax.jit(e.step)(
+              s_ref,
+              datatypes.Action(
+                  data=jnp.asarray(act),
+                  valid=jnp.ones((b_sz, 1), dtype=jnp.bool_),
+              ),
+          )
+          if step_i == 1:
+            snap_mid = sess.state
+            snap_mid_x = np.asarray(snap_mid.sim_trajectory.x).copy()
+        assert snap_mid is not None and snap_mid_x is not None
+        _assert_bit_equal(snap_mid.sim_trajectory.x, snap_mid_x, f'{tag}_snap_immut')
+        _assert_bit_equal(
+            sess.state.sim_trajectory.x, s_ref.sim_trajectory.x, f'{tag}_final.x'
+        )
+        _assert_bit_equal(
+            sess.state.sim_trajectory.y, s_ref.sim_trajectory.y, f'{tag}_final.y'
+        )
+        if tag != 'zero_sdc':
+          m_fast = sess.evaluate_metrics(start_step=11, rollout_num_steps=4, as_torch=False)
+          m_ref = jax.jit(
+              lambda s, _e=e: env.evaluate_rollout_metrics(
+                  s, _e, rollout_num_steps=4, start_step=11
+              )
+          )(s_ref)
+          for k in all7:
+            _assert_bit_equal(
+                m_fast[k].value, m_ref[k].value, f'{tag}_{act_dim}_{allow_inj}.{k}.v'
+            )
+            _assert_bit_equal(
+                m_fast[k].valid, m_ref[k].valid, f'{tag}_{act_dim}_{allow_inj}.{k}.m'
+            )
+      sess.close()
+
+  def test_rg_topk_grid_and_offroad_adversarial_zero_ulp(self):
+    """Hostile 2D-grid topk & offroad tests: NaNs, +inf, OOB, valid<K, >2048 ties, P<=2048."""
+    st_base = _make_batched_state(batch_size=6, num_timesteps=18)
+    is_sdc_np = np.asarray(st_base.object_metadata.is_sdc)
+    sdc_i = np.argmax(is_sdc_np, axis=1)
+    b_ar = np.arange(6)
+    sdc_x0 = np.asarray(st_base.log_trajectory.x)[b_ar, sdc_i, 10]
+    sdc_y0 = np.asarray(st_base.log_trajectory.y)[b_ar, sdc_i, 10]
+    rng = np.random.default_rng(9001)
+    for p_rg in (1024, 5000):
+      b_sz = 6
+      # Center roadgraph around each scenario's SDC so the 32x32 local 2D grid
+      # cells (and ring expansion) are genuinely exercised alongside OOB/NaN!
+      x = (sdc_x0[:, None] + rng.uniform(-120.0, 120.0, (b_sz, p_rg))).astype(np.float32)
+      y = (sdc_y0[:, None] + rng.uniform(-120.0, 120.0, (b_sz, p_rg))).astype(np.float32)
+      z = np.zeros((b_sz, p_rg), dtype=np.float32)
+      dx = np.ones((b_sz, p_rg), dtype=np.float32)
+      dy = np.zeros((b_sz, p_rg), dtype=np.float32)
+      dz = np.zeros((b_sz, p_rg), dtype=np.float32)
+      types = np.full((b_sz, p_rg), 15, dtype=np.int32)
+      ids = np.arange(p_rg, dtype=np.int32)[None, :].repeat(b_sz, axis=0)
+      valid = np.ones((b_sz, p_rg), dtype=np.bool_)
+
+      # Batch 0: >2048 exact ties at SDC (when P=5000)
+      n_ties = min(3000, p_rg)
+      x[0, :n_ties] = sdc_x0[0]
+      y[0, :n_ties] = sdc_y0[0]
+      # Batch 1: NaN x/y, -NaN, +inf, finite x/y with NaN z on road-edge
+      neg_nan = np.uint32(0xFFC00000).view(np.float32)
+      pos_nan = np.uint32(0x7FC00000).view(np.float32)
+      x[1, :32] = pos_nan
+      y[1, 32:64] = neg_nan
+      x[1, 64:96] = np.inf
+      z[1, 96:160] = pos_nan
+      # Batch 2: all invalid
+      valid[2, :] = False
+      # Batch 3: valid_cnt (17) < K (64)
+      valid[3, :] = False
+      valid[3, :17] = True
+      # Batch 4: OOB points far outside local grid
+      x[4, :500] = sdc_x0[4] + 1e5
+      y[4, :500] = sdc_y0[4] - 1e5
+      # Batch 5: road-edge with mixed types (non-road-edge + road-edge)
+      types[5, ::2] = 1
+
+      rg = datatypes.RoadgraphPoints(
+          x=jnp.asarray(x),
+          y=jnp.asarray(y),
+          z=jnp.asarray(z),
+          dir_x=jnp.asarray(dx),
+          dir_y=jnp.asarray(dy),
+          dir_z=jnp.asarray(dz),
+          types=jnp.asarray(types),
+          ids=jnp.asarray(ids),
+          valid=jnp.asarray(valid),
+      )
+      st_h = st_base.replace(roadgraph_points=rg)
+      cfg = config.EnvironmentConfig(
+          max_num_objects=st_h.log_trajectory.num_objects,
+          init_steps=11,
+          metrics=config.MetricsConfig(metrics_to_run=('offroad', 'overlap', 'log_divergence')),
+      )
+      e = env.PlanningAgentEnvironment(dynamics.InvertibleBicycleModel(), cfg)
+      sess = env.ClosedLoopSession(e, st_h)
+      s_ref = jax.jit(e.reset)(st_h)
+
+      ref_q = np.stack([sdc_x0 + 5.0, sdc_y0 - 5.0], axis=-1).astype(np.float32)
+      ref_q[4] = [sdc_x0[4] + 1e5, sdc_y0[4] - 1e5]  # out-of-grid query
+      ref_q[5] = [np.nan, 0.0]  # NaN query
+      for k_top in (1, 64, min(2048, p_rg)):
+        got_sdc = sess.roadgraph_topk(k_top, as_torch=False)
+        got_ref = sess.roadgraph_topk(k_top, ref_xy=ref_q, as_torch=False)
+        sdc_x = datatypes.select_by_onehot(
+            s_ref.sim_trajectory.x[..., int(s_ref.timestep)],
+            s_ref.object_metadata.is_sdc,
+            keepdims=False,
+        )
+        sdc_y = datatypes.select_by_onehot(
+            s_ref.sim_trajectory.y[..., int(s_ref.timestep)],
+            s_ref.object_metadata.is_sdc,
+            keepdims=False,
+        )
+        sdc_xy = jnp.stack([sdc_x, sdc_y], axis=-1)
+        # 1. Strict 0-ULP parity vs linear CUDA rg_topk_kernel
+        exp_lin_sdc = jax.jit(
+            lambda r, q, _k=k_top: wm_rg.filter_topk_roadgraph_points(r, q, _k)
+        )(rg, sdc_xy)
+        exp_lin_ref = jax.jit(
+            lambda r, q, _k=k_top: wm_rg.filter_topk_roadgraph_points(r, q, _k)
+        )(rg, jnp.asarray(ref_q))
+        _assert_bit_equal(got_sdc.ids, exp_lin_sdc.ids, f'grid_vs_lin_p{p_rg}_k{k_top}_sdc.ids')
+        _assert_bit_equal(got_sdc.valid, exp_lin_sdc.valid, f'grid_vs_lin_p{p_rg}_k{k_top}_sdc.valid')
+        _assert_bit_equal(got_ref.ids, exp_lin_ref.ids, f'grid_vs_lin_p{p_rg}_k{k_top}_ref.ids')
+        _assert_bit_equal(got_ref.valid, exp_lin_ref.valid, f'grid_vs_lin_p{p_rg}_k{k_top}_ref.valid')
+        # 2. Parity vs pure-JAX reference
+        with _disable_cuda_kernels():
+          exp_sdc = jax.jit(
+              lambda r, q, _k=k_top: wm_rg.filter_topk_roadgraph_points(r, q, _k)
+          )(rg, sdc_xy)
+          exp_ref = jax.jit(
+              lambda r, q, _k=k_top: wm_rg.filter_topk_roadgraph_points(r, q, _k)
+          )(rg, jnp.asarray(ref_q))
+        _assert_bit_equal(got_sdc.ids, exp_sdc.ids, f'grid_p{p_rg}_k{k_top}_sdc.ids')
+        _assert_bit_equal(got_sdc.valid, exp_sdc.valid, f'grid_p{p_rg}_k{k_top}_sdc.valid')
+        _assert_bit_equal(got_ref.valid, exp_ref.valid, f'grid_p{p_rg}_k{k_top}_ref.valid')
+        # Batches 0,1,2,3,5 match pure-JAX bit-exact; batch 4 has ref_xy 1e5m away where
+        # existing CUDA rg_dist_key_u32 FMA vs XLA non-FMA can differ by 1 ULP on far ties.
+        for bi in (0, 1, 2, 3, 5):
+          _assert_bit_equal(
+              got_ref.ids[bi], exp_ref.ids[bi], f'grid_p{p_rg}_k{k_top}_ref_b{bi}.ids'
+          )
+        got_d2_b4 = (np.asarray(got_ref.x[4]) - ref_q[4, 0]) ** 2 + (
+            np.asarray(got_ref.y[4]) - ref_q[4, 1]
+        ) ** 2
+        exp_d2_b4 = (np.asarray(exp_ref.x[4]) - ref_q[4, 0]) ** 2 + (
+            np.asarray(exp_ref.y[4]) - ref_q[4, 1]
+        ) ** 2
+        np.testing.assert_allclose(got_d2_b4, exp_d2_b4, rtol=1e-6, atol=1e-5)
+
+      # Step 3 times and verify grid-accelerated offroad metric is 0-ULP exact vs pure-JAX.
+      for _ in range(3):
+        a = rng.uniform(-0.3, 0.3, size=(b_sz, 2)).astype(np.float32)
+        sess.step(a)
+        s_ref = jax.jit(e.step)(
+            s_ref,
+            datatypes.Action(data=jnp.asarray(a), valid=jnp.ones((b_sz, 1), dtype=jnp.bool_)),
+        )
+      m_fast = sess.evaluate_metrics(start_step=11, rollout_num_steps=3, as_torch=False)
+      with _disable_cuda_kernels():
+        m_ref = jax.jit(
+            lambda s, _e=e: env.evaluate_rollout_metrics(
+                s, _e, rollout_num_steps=3, start_step=11
+            )
+        )(s_ref)
+      for mk in ('offroad', 'overlap', 'log_divergence'):
+        _assert_bit_equal(m_fast[mk].value, m_ref[mk].value, f'grid_p{p_rg}.m.{mk}.v')
+        _assert_bit_equal(m_fast[mk].valid, m_ref[mk].valid, f'grid_p{p_rg}.m.{mk}.m')
+      sess.close()
+
+  def test_acquire_pinned_buffer_alignment_and_recycling(self):
+    """Tests recycled pinned-host buffer acquisition, 4KB alignment, and non-aliasing."""
+    from waymax.dataloader import _pinned_host
+
+    z = _pinned_host.acquire_pinned_buffer(0)
+    self.assertTrue(z is None or (isinstance(z, np.ndarray) and z.size == 0))
+    if jax.default_backend() != 'gpu':
+      return
+    buf_a = _pinned_host.acquire_pinned_buffer(8192)
+    buf_b = _pinned_host.acquire_pinned_buffer(8192)
+    if buf_a is not None and buf_b is not None:
+      self.assertEqual(buf_a.dtype, np.uint8)
+      self.assertEqual(buf_a.shape, (8192,))
+      self.assertEqual(buf_a.ctypes.data % 4096, 0)
+      self.assertEqual(buf_b.ctypes.data % 4096, 0)
+      buf_a[:] = 11
+      buf_b[:] = 22
+      self.assertTrue(np.all(buf_a == 11))
+      self.assertTrue(np.all(buf_b == 22))
+      del buf_a, buf_b
+      for i in range(40):
+        tmp = _pinned_host.acquire_pinned_buffer(16384)
+        self.assertIsNotNone(tmp)
+        assert tmp is not None
+        tmp[0] = i % 251
+        self.assertEqual(int(tmp[0]), i % 251)
+
 
 if __name__ == '__main__':
   unittest.main()
