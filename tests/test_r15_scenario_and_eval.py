@@ -170,11 +170,19 @@ class R15ScenarioAndEvalTest(test_utils.TestCase):
         'assert waymax.config.DataFormat.SCENARIO_PROTO.value == "SCENARIO_PROTO"\n'
         'assert waymax.config.DataFormat.AUTO.value == "AUTO"\n'
     )
+    env_sub = dict(os.environ)
+    repo_root = str(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    env_sub['PYTHONPATH'] = (
+        f"{repo_root}{os.pathsep}{env_sub['PYTHONPATH']}"
+        if env_sub.get('PYTHONPATH')
+        else repo_root
+    )
     proc = subprocess.run(
         [sys.executable, '-c', code],
         capture_output=True,
         text=True,
         check=False,
+        env=env_sub,
     )
     self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
@@ -647,11 +655,19 @@ class R15ScenarioAndEvalTest(test_utils.TestCase):
         'out_i64 = jax.jit(lambda s: env.evaluate_expert_rollout(s, pe_no_kim, dyn, rollout_num_steps=5))(st_i64)\n'
         'assert np.all(np.isfinite(np.asarray(out_i64.final_sdc_x)))\n'
     )
+    env_sub = dict(os.environ)
+    repo_root = str(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    env_sub['PYTHONPATH'] = (
+        f"{repo_root}{os.pathsep}{env_sub['PYTHONPATH']}"
+        if env_sub.get('PYTHONPATH')
+        else repo_root
+    )
     proc = subprocess.run(
         [sys.executable, '-c', code],
         capture_output=True,
         text=True,
         check=False,
+        env=env_sub,
     )
     self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 

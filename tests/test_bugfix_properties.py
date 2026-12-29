@@ -15,7 +15,6 @@ shrinking.
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import functools
 import gc
 import importlib
@@ -6541,33 +6540,6 @@ def test_bug107_aligned_slab_pool_alignment_lru_limits_and_threads(sizes_kib, se
     with pytest.raises(ValueError):
       cmod.alloc_aligned_slab(bad_nbytes)
 
-  libc = ctypes.CDLL(None) if _IS_LINUX else None
-  if libc is not None and hasattr(libc, 'posix_memalign') and hasattr(libc, 'free'):
-    libc.posix_memalign.argtypes = [
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.c_size_t,
-        ctypes.c_size_t,
-    ]
-    libc.posix_memalign.restype = ctypes.c_int
-    libc.free.argtypes = [ctypes.c_void_p]
-
-  def _claim_freed(sizes: Sequence[int]) -> list[ctypes.c_void_p]:
-    ptrs: list[ctypes.c_void_p] = []
-    if libc is None or not hasattr(libc, 'posix_memalign'):
-      return ptrs
-    for nb in sizes:
-      for _ in range(8):
-        p = ctypes.c_void_p()
-        if libc.posix_memalign(ctypes.byref(p), 64, nb) == 0 and p.value:
-          ctypes.memset(p, 0, nb)
-          ptrs.append(p)
-    return ptrs
-
-  def _free_claimed(ptrs: list[ctypes.c_void_p]) -> None:
-    if libc is not None:
-      for p in ptrs:
-        libc.free(p)
-
   try:
     cmod.clear_aligned_slab_pool()
 
@@ -6603,7 +6575,6 @@ def test_bug107_aligned_slab_pool_alignment_lru_limits_and_threads(sizes_kib, se
     sa = cmod.alloc_aligned_slab(20 * kib)
     va = np.frombuffer(sa, dtype=np.uint8)
     va[:64] = nonce_a
-    addr_a = va.ctypes.data
     del va, sa
 
     sb = cmod.alloc_aligned_slab(8 * kib)
@@ -6618,7 +6589,6 @@ def test_bug107_aligned_slab_pool_alignment_lru_limits_and_threads(sizes_kib, se
     assert v_over.nbytes == 64 * kib and (v_over.ctypes.data % 64) == 0
     nonce_over = rng.integers(1, 255, size=64, dtype=np.uint8)
     v_over[:64] = nonce_over
-    addr_over = v_over.ctypes.data
     del v_over, s_over
 
     # Verify B is STILL cached after oversized alloc/release (exact addr & nonce),
@@ -6634,26 +6604,16 @@ def test_bug107_aligned_slab_pool_alignment_lru_limits_and_threads(sizes_kib, se
     vc[:64] = nonce_c
     addr_c = vc.ctypes.data
     del vc, sc
+    assert cmod.aligned_slab_pool_stats() == (2, 24 * kib, 32 * kib)
 
-    # Claim freed posix_memalign chunks directly from libc (cannot touch slabs owned by pool!).
-    claimed_bc = _claim_freed((20 * kib, 64 * kib))
-    try:
-      sb2 = cmod.alloc_aligned_slab(8 * kib)
-      sc2 = cmod.alloc_aligned_slab(16 * kib)
-      vb2 = np.frombuffer(sb2, dtype=np.uint8)
-      vc2 = np.frombuffer(sc2, dtype=np.uint8)
-      assert vb2.ctypes.data == addr_b and np.array_equal(vb2[:64], nonce_b)
-      assert vc2.ctypes.data == addr_c and np.array_equal(vc2[:64], nonce_c)
-      # A (20 KiB) was evicted & oversized 64 KiB bypassed cache -> neither can hit intact!
-      sa2 = cmod.alloc_aligned_slab(20 * kib)
-      va2 = np.frombuffer(sa2, dtype=np.uint8)
-      assert not (va2.ctypes.data == addr_a and np.array_equal(va2[:64], nonce_a))
-      so2 = cmod.alloc_aligned_slab(64 * kib)
-      vo2 = np.frombuffer(so2, dtype=np.uint8)
-      assert not (vo2.ctypes.data == addr_over and np.array_equal(vo2[:64], nonce_over))
-      del vb2, vc2, va2, vo2, sb2, sc2, sa2, so2
-    finally:
-      _free_claimed(claimed_bc)
+    sb2 = cmod.alloc_aligned_slab(8 * kib)
+    sc2 = cmod.alloc_aligned_slab(16 * kib)
+    vb2 = np.frombuffer(sb2, dtype=np.uint8)
+    vc2 = np.frombuffer(sc2, dtype=np.uint8)
+    assert vb2.ctypes.data == addr_b and np.array_equal(vb2[:64], nonce_b)
+    assert vc2.ctypes.data == addr_c and np.array_equal(vc2[:64], nonce_c)
+    assert cmod.aligned_slab_pool_stats() == (0, 0, 32 * kib)
+    del vb2, vc2, sb2, sc2
 
     # 3. Strict 16-slot cap (ALIGNED_POOL_MAX_SLOTS=16):
     #    Release 20 distinct sizes (k+1)*4096 -> MRU 16 (k=4..19) stay cached; LRU 4 (k=0..3) evicted!
@@ -6668,42 +6628,33 @@ def test_bug107_aligned_slab_pool_alignment_lru_limits_and_threads(sizes_kib, se
       v[:64] = nonce
       saved_slots.append((nb, v.ctypes.data, nonce))
       del v, s
-    claimed_lru = _claim_freed([nb for nb, _, _ in saved_slots[:4]])
-    try:
-      # Re-acquire all 16 MRU entries (k=4..19) simultaneously -> 16/16 cache hits untouched!
-      mru_held = []
-      for nb, exp_addr, exp_nonce in saved_slots[4:]:
-        s = cmod.alloc_aligned_slab(nb)
-        v = np.frombuffer(s, dtype=np.uint8)
-        assert v.ctypes.data == exp_addr and np.array_equal(v[:64], exp_nonce)
-        mru_held.append((s, v))
-      # Re-acquire LRU entries (k=0..3) -> all 4 were evicted back to libc!
-      for nb, old_addr, old_nonce in saved_slots[:4]:
-        s = cmod.alloc_aligned_slab(nb)
-        v = np.frombuffer(s, dtype=np.uint8)
-        assert not (v.ctypes.data == old_addr and np.array_equal(v[:64], old_nonce))
-        del v, s
-      mru_held.clear()
-    finally:
-      _free_claimed(claimed_lru)
+    expected_mru_bytes = sum(nb for nb, _, _ in saved_slots[4:])
+    assert cmod.aligned_slab_pool_stats() == (16, expected_mru_bytes, 16 * 1024 * kib)
+    # Re-acquire all 16 MRU entries (k=4..19) simultaneously -> 16/16 cache hits untouched!
+    mru_held = []
+    for nb, exp_addr, exp_nonce in saved_slots[4:]:
+      s = cmod.alloc_aligned_slab(nb)
+      v = np.frombuffer(s, dtype=np.uint8)
+      assert v.ctypes.data == exp_addr and np.array_equal(v[:64], exp_nonce)
+      mru_held.append((s, v))
+    assert cmod.aligned_slab_pool_stats() == (0, 0, 16 * 1024 * kib)
+    mru_held.clear()
 
     # 4. Limit = 0 evicts everything and disables caching cleanly!
     cmod.set_aligned_slab_pool_limit(0)
+    assert cmod.aligned_slab_pool_stats() == (0, 0, 0)
     s0 = cmod.alloc_aligned_slab(4096)
     v0 = np.frombuffer(s0, dtype=np.uint8)
     nonce0 = rng.integers(1, 255, size=64, dtype=np.uint8)
     v0[:64] = nonce0
-    addr0 = v0.ctypes.data
     del v0, s0
-    claimed_0 = _claim_freed((4096,))
-    try:
-      s0_again = cmod.alloc_aligned_slab(4096)
-      v0_again = np.frombuffer(s0_again, dtype=np.uint8)
-      assert (v0_again.ctypes.data % 64) == 0
-      assert not (v0_again.ctypes.data == addr0 and np.array_equal(v0_again[:64], nonce0))
-      del v0_again, s0_again
-    finally:
-      _free_claimed(claimed_0)
+    assert cmod.aligned_slab_pool_stats() == (0, 0, 0)
+    s0_again = cmod.alloc_aligned_slab(4096)
+    v0_again = np.frombuffer(s0_again, dtype=np.uint8)
+    assert (v0_again.ctypes.data % 64) == 0
+    assert cmod.aligned_slab_pool_stats() == (0, 0, 0)
+    del v0_again, s0_again
+    assert cmod.aligned_slab_pool_stats() == (0, 0, 0)
 
     # 5. Concurrent multi-threaded alloc/hold/non-aliasing/write/verify/release.
     cmod.set_aligned_slab_pool_limit(512 * kib)

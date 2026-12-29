@@ -4831,16 +4831,22 @@ static std::once_flag g_atfork_once;
 // Lock in runtime acquisition order (g_ffi_scratch.mu -> g_pool.call_mu -> g_pool.mu)
 // to prevent AB-BA deadlocks when another thread runs FFI concurrently with fork().
 static void waymax_atfork_prepare() {
+#ifdef WAYMAX_HAVE_XLA_FFI
   g_ffi_scratch.lock();
+#endif
   g_pool.atfork_prepare();
 }
 static void waymax_atfork_parent() {
   g_pool.atfork_parent();
+#ifdef WAYMAX_HAVE_XLA_FFI
   g_ffi_scratch.unlock();
+#endif
 }
 static void waymax_atfork_child() {
   g_pool.atfork_child();
+#ifdef WAYMAX_HAVE_XLA_FFI
   pthread_mutex_init(&g_ffi_scratch.mu, nullptr);
+#endif
 }
 #endif
 

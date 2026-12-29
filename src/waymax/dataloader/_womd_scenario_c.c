@@ -2596,6 +2596,19 @@ static PyObject *mod_set_aligned_slab_pool_limit(PyObject *Py_UNUSED(self), PyOb
   Py_RETURN_NONE;
 }
 
+static PyObject *mod_aligned_slab_pool_stats(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(ignored)) {
+#if WAYMAX_HAVE_POSIX
+  pthread_mutex_lock(&g_aligned_pool_mu);
+#endif
+  int cnt = g_aligned_pool_cnt;
+  unsigned long long bytes = (unsigned long long)g_aligned_pool_bytes;
+  unsigned long long max_bytes = (unsigned long long)g_aligned_pool_max_bytes;
+#if WAYMAX_HAVE_POSIX
+  pthread_mutex_unlock(&g_aligned_pool_mu);
+#endif
+  return Py_BuildValue("(iKK)", cnt, bytes, max_bytes);
+}
+
 static PyMethodDef module_methods[] = {
     {"alloc_aligned_slab", mod_alloc_aligned_slab, METH_VARARGS,
      "Allocates or reuses a 64-byte-aligned host slab supporting the buffer protocol."},
@@ -2603,6 +2616,8 @@ static PyMethodDef module_methods[] = {
      "Frees all cached 64-byte-aligned host slabs."},
     {"set_aligned_slab_pool_limit", mod_set_aligned_slab_pool_limit, METH_VARARGS,
      "Sets maximum total byte capacity of the recycled host slab pool (with LRU eviction)."},
+    {"aligned_slab_pool_stats", mod_aligned_slab_pool_stats, METH_NOARGS,
+     "Returns (slot_count, total_bytes, max_bytes) for the aligned host slab pool."},
     {NULL, NULL, 0, NULL}
 };
 
