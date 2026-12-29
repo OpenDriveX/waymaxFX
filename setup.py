@@ -56,6 +56,8 @@ if sys.platform != 'win32':
   else:
     scenario_link_args = ['-pthread']
     cpu_eval_link_args = ['-pthread']
+else:
+  cpu_eval_compile_args = ['/std:c++17', '/O2', '/fp:precise']
 
 
 def _find_nvcc() -> str | None:

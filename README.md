@@ -14,16 +14,17 @@
 </p>
 
 <p align="center">
-  <img alt="waymaxFX WOMD validation speed comparison" src="docs/assets/benchmark.png" width="680">
+  <img alt="waymaxFX WOMD validation speed comparison" src="docs/assets/benchmark.png" width="680"><br>
+  <sub>Full WOMD validation (44,097 scenarios, exclusive RTX 4090 · 0.000000 offroad/overlap/kinematic diff) · <a href="benchmarks/README.md">Full methodology, tuned baselines, external models &amp; parity &rarr; benchmarks/README.md</a></sub>
 </p>
 
 ## waymaxFX: Fast, Dual-Mode Autonomous Driving Simulator in JAX
 
 `waymaxFX` is a drop-in fork of [`waymo-research/waymax`](https://github.com/waymo-research/waymax) for large-scale JAX simulation on the Waymo Open Motion Dataset.
 
-- **Fast**: [22.6x faster end-to-end](benchmarks/README.md) (`88.7x` faster GPU simulation and metric compute)
+- **Fast**: [up to 519x faster end-to-end](benchmarks/README.md) full-split evaluation (`145x` with external PyTorch models)
 - **Drop-in compatible**: keeps `import waymax`, dataloaders, environments, dynamics, agents, metrics, and `dm-env`/`brax` wrappers unchanged
-- **Dual numerical modes**: reproduces upstream Waymax discrete outcomes in `algo_exact` (`100%` overlap and kinematic agreement, `99.998%` offroad), or reduces 80-step bicycle ODE error by 10.2x in `math_exact`
+- **Dual numerical modes**: matches upstream Waymax across all 7 built-in metrics (`0.000000` offroad, overlap, and kinematic diff) in `algo_exact`, or reduces 80-step bicycle ODE error by `10.2x` in `math_exact`
 
 See the tutorials in [docs/notebooks/](docs/notebooks/).
 
