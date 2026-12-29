@@ -1837,6 +1837,10 @@ __global__ void unpack_rg_kernel(
     const int32_t pt_cnt = fh[2];
     const int32_t fid = fh[3];
     const int32_t ftype = static_cast<int32_t>(u_rg_type[f]);
+    if (dst_base < 0 || pt_off < 0 || pt_cnt <= 0 ||
+        dst_base + pt_cnt > max_rg || pt_off + pt_cnt > rp_cnt) {
+      continue;
+    }
 
     for (int32_t k = lane; k < pt_cnt; k += 32) {
       const int64_t out_idx = dst_row + dst_base + k;

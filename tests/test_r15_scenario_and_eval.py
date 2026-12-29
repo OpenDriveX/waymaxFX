@@ -982,6 +982,60 @@ class R15ScenarioAndEvalTest(test_utils.TestCase):
     with self.assertRaises(AssertionError):
       env.evaluate_expert_rollout(st4, pe32, dyn, rollout_num_steps=5)
 
+  def test_womd_compact_slab_rg_rem1_matches_dense_and_initializes_all_headers(self):
+    """When rg_cur == max_rg - 1 (rem == 1), a skipped multi-point feature followed by
+    a 1-point feature (stop sign) must break identically in counting, compact packing,
+    and dense packing without leaving uninitialized rf_hdr entries."""
+    parts: list[bytes] = []
+    parts.append(_enc_len(5, b'rem1_repro'))
+    parts.append(_enc_len(1, b''.join(struct.pack('<d', t * 0.1) for t in range(91))))
+    parts.append(_enc_varint_field(10, 10))
+    parts.append(_enc_varint_field(6, 0))
+    t_parts = [_enc_varint_field(1, 100), _enc_varint_field(2, 1)]
+    for t in range(91):
+      t_parts.append(_enc_len(3, _enc_object_state(float(t), 0.0, 0.0, 4.5, 2.0, 1.5, 0.0, 1.0, 0.0, True)))
+    parts.append(_enc_len(2, b''.join(t_parts)))
+
+    # Feature 1: 5-point lane closest to SDC at x=10 (consumes 5 of max_rg=6 -> rem == 1)
+    ln1 = [_enc_varint_field(2, 2)] + [_enc_len(8, _enc_map_point(10.0 + float(k) * 0.1, 0.0, 0.0)) for k in range(5)]
+    parts.append(_enc_len(8, _enc_varint_field(1, 300) + _enc_len(3, b''.join(ln1))))
+    # Feature 2: 3-point lane at x=20 (needs >= 2 pts; rem == 1 -> written == 0 -> break)
+    ln2 = [_enc_varint_field(2, 2)] + [_enc_len(8, _enc_map_point(20.0 + float(k), 1.0, 0.0)) for k in range(3)]
+    parts.append(_enc_len(8, _enc_varint_field(1, 301) + _enc_len(3, b''.join(ln2))))
+    # Feature 3: 1-point stop sign at x=30 (fn=7, position fn=2; must NOT be counted after Feature 2 broke)
+    ss = _enc_len(2, _enc_map_point(30.0, 2.0, 0.0))
+    parts.append(_enc_len(8, _enc_varint_field(1, 302) + _enc_len(7, ss)))
+
+    proto_bytes = b''.join(parts)
+    with tempfile.TemporaryDirectory() as td:
+      p = os.path.join(td, 'rem1.tfrecord')
+      tfrecord.write_tfrecord(p, [proto_bytes])
+      max_rg = 6
+      rd = womd_scenario._open_scenario_reader([p], 4, max_rg, 4, 4, 16, 1, None)
+      rc = womd_scenario._open_scenario_reader([p], 4, max_rg, 4, 4, 16, 1, None)
+      try:
+        bufs = womd_scenario._alloc_dense_host_buffers(1, 4, max_rg, 4, False, 4, 16, include_sim_traj=True)
+        vc_d, _ = rd.next_batch_dense(1, bufs, False, True)
+        sf = np.full(16384, 12345.0, dtype=np.float32)
+        si = np.full(4096, -999999, dtype=np.int32)
+        su = np.full(4096, 99, dtype=np.uint8)
+        vc_c, _, _, _, _ = rc.next_batch_compact(1, sf, si, su, False, True)
+        self.assertEqual(vc_d, 1)
+        self.assertEqual(vc_c, 1)
+        rg_x_d, rg_valid_d = bufs[17], bufs[25]
+        self.assertEqual(int(rg_valid_d[0].sum()), 5)
+        sh = si[16:32]
+        f0, i0, tr_cnt, rg_fc, rg_cur = int(sh[0]), int(sh[1]), int(sh[3]), int(sh[5]), int(sh[6])
+        self.assertEqual(rg_cur, 5)
+        self.assertEqual(rg_fc, 1)
+        rf_hdr = si[i0 + tr_cnt * 2 : i0 + tr_cnt * 2 + rg_fc * 4].reshape(rg_fc, 4)
+        self.assertEqual(int((rf_hdr == -999999).sum()), 0)
+        f_rg_x = sf[f0 + tr_cnt * (6 * 91 + 3) : f0 + tr_cnt * (6 * 91 + 3) + rg_cur]
+        np.testing.assert_array_equal(f_rg_x, rg_x_d[0, :rg_cur])
+      finally:
+        rd.close()
+        rc.close()
+
 
 if __name__ == '__main__':
   unittest.main()

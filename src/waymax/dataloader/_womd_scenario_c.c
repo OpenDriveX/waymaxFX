@@ -1087,11 +1087,16 @@ static int decode_one_to_slab_direct(
   float *pts_z = ws->pts_z;
   TmpTL *tls = ws->tls;
 
-  /* Count exact roadgraph features/points and lane paths/points. */
+  /* Count exact roadgraph features/points and lane paths/points.
+   * Must match the packing loop and decode_one_to_dense stop condition identically
+   * so i_rf_hdr/u_rg_type/f_rg_* never retain uninitialized trailing slots. */
   int rg_cur = 0, rg_fc = 0;
   for (int i = 0; i < n_feats && rg_cur < max_rg; ++i) {
+    if (feats[i].pt_cnt <= 0) continue;
     int step = 1, written = rg_step_and_written(feats[i].pt_cnt, max_rg - rg_cur, &step);
-    if (written > 0) { rg_cur += written; rg_fc++; }
+    if (written == 0) break;
+    rg_cur += written;
+    rg_fc++;
   }
 
   int pp_fc = 0, pp_pc = 0;
@@ -1187,6 +1192,7 @@ static int decode_one_to_slab_direct(
 
   int out_pt = 0, out_f = 0;
   for (int i = 0; i < n_feats && out_pt < max_rg; ++i) {
+    if (feats[i].pt_cnt <= 0) continue;
     int off = feats[i].pt_off, cnt = feats[i].pt_cnt, rem = max_rg - out_pt, step = 1;
     int written = rg_step_and_written(cnt, rem, &step);
     if (written == 0) break;
@@ -1337,6 +1343,7 @@ static void decode_one_to_dense(
 
   int rg_cur = 0;
   for (int i = 0; i < pm.n_feats && rg_cur < max_rg; ++i) {
+    if (feats[i].pt_cnt <= 0) continue;
     int off = feats[i].pt_off, cnt = feats[i].pt_cnt, rem = max_rg - rg_cur, step = 1;
     int written = rg_step_and_written(cnt, rem, &step);
     if (written == 0) break;
