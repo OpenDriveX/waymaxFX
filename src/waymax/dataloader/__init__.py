@@ -27,14 +27,24 @@ from waymax.dataloader.womd_factories import (
     traffic_lights_from_womd_dict,
     trajectory_from_womd_dict,
 )
+from waymax.dataloader.womd_scenario import (
+    detect_record_format,
+    detect_tfrecord_format,
+    iter_scenario_batches,
+    resolve_scenario_paths,
+)
 from waymax.dataloader.womd_utils import simulator_state_to_womd_dict
 
 __all__ = [
+    'detect_record_format',
+    'detect_tfrecord_format',
     'get_data_generator',
+    'iter_scenario_batches',
     'object_metadata_from_womd_dict',
     'paths_from_womd_dict',
     'preprocess_serialized_womd_data',
     'preprocess_womd_example',
+    'resolve_scenario_paths',
     'roadgraph_from_womd_dict',
     'simulator_state_from_womd_dict',
     'simulator_state_generator',

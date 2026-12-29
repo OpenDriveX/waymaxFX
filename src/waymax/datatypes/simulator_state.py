@@ -120,6 +120,9 @@ class SimulatorState:
     ]
     if self.roadgraph_points is not None:
       data.append(self.roadgraph_points)
+    if self.sdc_paths is not None:
+      _wm_checks.assert_equal(self.sdc_paths.shape[:-2], self.shape)
+      data.append(self.sdc_paths)
     _wm_checks.assert_equal_shape_prefix(data, len(self.shape))
 
 
@@ -155,6 +158,8 @@ def get_control_mask(
 
   if obj_type == config.ObjectType.SDC:
     is_controlled = metadata.is_sdc
+  elif obj_type == config.ObjectType.NON_SDC:
+    is_controlled = ~metadata.is_sdc
   elif obj_type == config.ObjectType.MODELED:
     is_controlled = metadata.is_modeled
   elif obj_type == config.ObjectType.VALID:

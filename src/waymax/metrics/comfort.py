@@ -97,8 +97,16 @@ class KinematicsInfeasibilityMetric(abstract_metric.AbstractMetric):
     Returns:
       A (..., num_objects) MetricResult containing the metric result.
     """
-    actions = bicycle_model.compute_inverse(traj, timestep - 1, self._dt)
-    return self._from_actions(actions)
+    ts = jnp.asarray(timestep)
+    has_prev = ts > 0
+    safe_prev = jnp.maximum(ts - 1, 0)
+    actions = bicycle_model.compute_inverse(traj, safe_prev, self._dt)
+    res = self._from_actions(actions)
+    has_prev_obj = jnp.expand_dims(has_prev, axis=-1)
+    return abstract_metric.MetricResult.create_and_validate(
+        jnp.where(has_prev_obj, res.value, jnp.float32(0.0)),
+        res.valid & has_prev_obj,
+    )
 
   def _from_actions(
       self, actions: datatypes.Action

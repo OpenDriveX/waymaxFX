@@ -31,6 +31,7 @@ import contextlib
 import contextvars
 import enum
 import functools
+import inspect
 import os
 import weakref
 from collections.abc import Callable, Iterator
@@ -138,6 +139,83 @@ def precision_mode(mode: PrecisionMode | str) -> Iterator[PrecisionMode]:
     _MODE_CTX.reset(token)
 
 
+def _bound_signature(fun: Callable[..., Any]) -> inspect.Signature | None:
+  """Returns ``fun``'s signature with the leading bound ``self`` removed."""
+  try:
+    sig = inspect.signature(fun)
+  except (TypeError, ValueError):
+    return None
+  params = list(sig.parameters.values())
+  return sig.replace(parameters=params[1:]) if params else sig
+
+
+def _shift_bound_compiler_kwargs(
+    compiler_kwargs: dict[str, Any],
+) -> dict[str, Any]:
+  """Adjusts static/donate arg indices and names when binding ``self``."""
+  kwargs = dict(compiler_kwargs)
+  for key in ('static_argnums', 'donate_argnums'):
+    if key in kwargs and kwargs[key] is not None:
+      val = kwargs[key]
+      if isinstance(val, int):
+        if val == 0:
+          kwargs.pop(key)
+        elif val > 0:
+          kwargs[key] = val - 1
+      else:
+        shifted = tuple(i - 1 if i > 0 else i for i in val if i != 0)
+        if shifted:
+          kwargs[key] = shifted
+        else:
+          kwargs.pop(key)
+  if 'static_argnames' in kwargs and kwargs['static_argnames'] is not None:
+    names = kwargs['static_argnames']
+    if isinstance(names, str):
+      if names == 'self':
+        kwargs.pop('static_argnames')
+    else:
+      filtered = tuple(n for n in names if n != 'self')
+      if filtered:
+        kwargs['static_argnames'] = filtered
+      else:
+        kwargs.pop('static_argnames')
+  return kwargs
+
+
+class _BoundModeDispatch:
+  """Bound method proxy keeping ``instance`` alive without leaking it in cache."""
+
+  __slots__ = ('_compiled', '_instance')
+
+  def __init__(self, instance: Any, compiled: _ModeIsolatedCompiled) -> None:
+    self._instance = instance
+    self._compiled = compiled
+
+  def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    return self._compiled(*args, **kwargs)
+
+  def lower(self, *args: Any, **kwargs: Any) -> Any:
+    return self._compiled.lower(*args, **kwargs)
+
+  def clear_cache(self) -> None:
+    self._compiled.clear_cache()
+
+  @property
+  def cached_modes(self) -> tuple[PrecisionMode, ...]:
+    return self._compiled.cached_modes
+
+  def __eq__(self, other: object) -> bool:
+    if isinstance(other, _BoundModeDispatch):
+      return (
+          self._instance is other._instance
+          and self._compiled is other._compiled
+      )
+    return NotImplemented
+
+  def __getattr__(self, name: str) -> Any:
+    return getattr(self._compiled, name)
+
+
 class _ModeIsolatedCompiled:
   """Dispatcher maintaining strictly isolated JAX compiled caches per mode."""
 
@@ -163,15 +241,30 @@ class _ModeIsolatedCompiled:
     try:
       bound = self._bound_cache.get(instance)
     except TypeError:
-      bound = None
-    if bound is None:
+      bound_kwargs = _shift_bound_compiler_kwargs(self._compiler_kwargs)
       bound_fn = self._fun.__get__(instance, owner)
-      bound = _ModeIsolatedCompiled(bound_fn, self._compiler, self._compiler_kwargs)
-      try:
-        self._bound_cache[instance] = bound
-      except TypeError:
-        pass
-    return bound
+      return _ModeIsolatedCompiled(bound_fn, self._compiler, bound_kwargs)
+    if bound is None:
+      bound_kwargs = _shift_bound_compiler_kwargs(self._compiler_kwargs)
+      inst_ref = weakref.ref(instance)
+      fun = self._fun
+
+      def _weak_bound_fn(*args: Any, **kwargs: Any) -> Any:
+        inst = inst_ref()
+        if inst is None:
+          raise ReferenceError(
+              f'Bound instance for {getattr(fun, "__name__", "method")!r} '
+              'has been garbage-collected.'
+          )
+        return fun(inst, *args, **kwargs)
+
+      functools.update_wrapper(_weak_bound_fn, fun)
+      bound_sig = _bound_signature(fun)
+      if bound_sig is not None:
+        _weak_bound_fn.__signature__ = bound_sig  # type: ignore[attr-defined]
+      bound = _ModeIsolatedCompiled(_weak_bound_fn, self._compiler, bound_kwargs)
+      self._bound_cache[instance] = bound
+    return _BoundModeDispatch(instance, bound)
 
   def _get_compiled(self, mode: PrecisionMode | None = None) -> Any:
     active_mode = get_precision_mode(mode)

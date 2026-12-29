@@ -22,6 +22,8 @@
 #include <immintrin.h>
 #define WAYMAX_HAVE_X86_AVX2_DISPATCH 1
 static int g_has_avx2 = 0;
+static int g_has_avx512f = 0;
+static int g_has_bmi2 = 0;
 #else
 #define WAYMAX_HAVE_X86_AVX2_DISPATCH 0
 #endif
@@ -88,6 +90,98 @@ static inline float wrap_yaw_f32(float y) {
   return r - pi;
 }
 
+#if WAYMAX_HAVE_X86_AVX2_DISPATCH
+__attribute__((target("avx2")))
+static void wrap_yaw_f32_avx2(
+    const uint8_t * WAYMAX_RESTRICT src,
+    float * WAYMAX_RESTRICT dst,
+    Py_ssize_t n) {
+  const __m256 v_pi = _mm256_set1_ps(3.1415927410125732421875f);
+  const __m256 v_two_pi = _mm256_set1_ps(6.283185482025146484375f);
+  const __m256 v_neg_two_pi = _mm256_set1_ps(-6.283185482025146484375f);
+  const __m256 v_four_pi = _mm256_set1_ps(12.56637096405029296875f);
+  const __m256 v_zero = _mm256_setzero_ps();
+  Py_ssize_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    __m256 y = _mm256_loadu_ps((const float *)(src + i * 4));
+    __m256 a = _mm256_add_ps(y, v_pi);
+    __m256 ge0 = _mm256_cmp_ps(a, v_zero, _CMP_GE_OQ);
+    __m256 lt2pi = _mm256_cmp_ps(a, v_two_pi, _CMP_LT_OQ);
+    if (_mm256_movemask_ps(_mm256_and_ps(ge0, lt2pi)) == 0xFF) {
+      __m256 eq0 = _mm256_cmp_ps(a, v_zero, _CMP_EQ_OQ);
+      __m256 r = _mm256_andnot_ps(eq0, a);
+      _mm256_storeu_ps(dst + i, _mm256_sub_ps(r, v_pi));
+    } else {
+      /* Branchless exact fast path for (-2*pi, 4*pi): by Sterbenz's lemma
+       * fmodf(a, 2*pi) is exact as a (for -2*pi < a < 0) or a - 2*pi (for 2*pi <= a < 4*pi). */
+      __m256 gt_n2pi = _mm256_cmp_ps(a, v_neg_two_pi, _CMP_GT_OQ);
+      __m256 lt_4pi = _mm256_cmp_ps(a, v_four_pi, _CMP_LT_OQ);
+      if (_mm256_movemask_ps(_mm256_and_ps(gt_n2pi, lt_4pi)) == 0xFF) {
+        __m256 lt0 = _mm256_cmp_ps(a, v_zero, _CMP_LT_OQ);
+        __m256 ge2pi = _mm256_cmp_ps(a, v_two_pi, _CMP_GE_OQ);
+        __m256 r = _mm256_blendv_ps(a, _mm256_add_ps(a, v_two_pi), lt0);
+        r = _mm256_blendv_ps(r, _mm256_sub_ps(a, v_two_pi), ge2pi);
+        /* If r == 0 or r >= two_pi (from tiny negative a + 2*pi rounding to 2*pi), map to +0.0f. */
+        __m256 zmask = _mm256_or_ps(
+            _mm256_cmp_ps(r, v_zero, _CMP_EQ_OQ),
+            _mm256_cmp_ps(r, v_two_pi, _CMP_GE_OQ));
+        r = _mm256_andnot_ps(zmask, r);
+        _mm256_storeu_ps(dst + i, _mm256_sub_ps(r, v_pi));
+      } else {
+        for (Py_ssize_t j = 0; j < 8; j++) {
+          float fv;
+          memcpy(&fv, src + (i + j) * 4, 4);
+          dst[i + j] = wrap_yaw_f32(fv);
+        }
+      }
+    }
+  }
+  for (; i < n; i++) {
+    float fv;
+    memcpy(&fv, src + i * 4, 4);
+    dst[i] = wrap_yaw_f32(fv);
+  }
+}
+
+__attribute__((target("bmi2")))
+static Py_ssize_t decode_i32_8byte_bmi2(
+    const uint8_t * WAYMAX_RESTRICT buf,
+    Py_ssize_t *pos_io,
+    Py_ssize_t end,
+    int32_t * WAYMAX_RESTRICT out,
+    Py_ssize_t i,
+    Py_ssize_t count) {
+  Py_ssize_t p = *pos_io;
+  while (i < count && end - p >= 8) {
+    uint64_t w;
+    memcpy(&w, buf + p, 8);
+    if ((w & 0x8080808080808080ULL) != 0x0080808080808080ULL) break;
+    uint32_t v = (uint32_t)_pext_u64(w, 0x0000000F7F7F7F7FULL);
+    int32_t s;
+    memcpy(&s, &v, sizeof(s));
+    out[i++] = s;
+    p += 8;
+  }
+  *pos_io = p;
+  return i;
+}
+#endif
+
+static inline void wrap_yaw_f32_array(
+    const uint8_t *src, float *dst, Py_ssize_t n) {
+#if WAYMAX_HAVE_X86_AVX2_DISPATCH
+  if (g_has_avx2 && n >= 8) {
+    wrap_yaw_f32_avx2(src, dst, n);
+    return;
+  }
+#endif
+  for (Py_ssize_t i = 0; i < n; i++) {
+    float fv;
+    memcpy(&fv, src + i * 4, 4);
+    dst[i] = wrap_yaw_f32(fv);
+  }
+}
+
 static inline Py_ssize_t dtype_itemsize(int dt) {
   switch (dt) {
     case DT_FLOAT32: return 4;
@@ -112,6 +206,24 @@ static inline int32_t u64_to_i32(uint64_t u) {
   return s;
 }
 
+static inline int read_varint_tail(const uint8_t *buf, Py_ssize_t *pos_io,
+                                   Py_ssize_t end, uint8_t b, uint64_t *out) {
+  Py_ssize_t p = *pos_io;
+  uint64_t res = (uint64_t)(b & 0x7F);
+  int shift = 7;
+  while (p < end && shift < 64) {
+    b = buf[p++];
+    res |= ((uint64_t)(b & 0x7F)) << shift;
+    if (b < 0x80) {
+      *out = res;
+      *pos_io = p;
+      return 0;
+    }
+    shift += 7;
+  }
+  return ERR_CORRUPT;
+}
+
 static inline int read_varint(const uint8_t *buf, Py_ssize_t end,
                               Py_ssize_t *pos, uint64_t *out) {
   Py_ssize_t p = *pos;
@@ -122,20 +234,31 @@ static inline int read_varint(const uint8_t *buf, Py_ssize_t end,
     *pos = p;
     return 0;
   }
-  uint64_t res = (uint64_t)(b & 0x7F);
-  int shift = 7;
-  while (p < end && shift < 64) {
-    b = buf[p++];
-    res |= ((uint64_t)(b & 0x7F)) << shift;
-    if (b < 0x80) {
-      *out = res;
-      *pos = p;
-      return 0;
-    }
-    shift += 7;
-  }
-  return ERR_CORRUPT;
+  *pos = p;
+  return read_varint_tail(buf, pos, end, b, out);
 }
+
+static inline int is_10byte_neg1(const uint8_t *buf, Py_ssize_t p) {
+  uint64_t w;
+  memcpy(&w, buf + p, 8);
+  return (w == 0xFFFFFFFFFFFFFFFFULL && buf[p + 8] == 0x01);
+}
+
+#if WAYMAX_LITTLE_ENDIAN
+static inline int is_4x10byte_neg1(const uint8_t *buf, Py_ssize_t p) {
+  uint64_t a, b2, c, d, e;
+  memcpy(&a,  buf + p + 0,  8);
+  memcpy(&b2, buf + p + 8,  8);
+  memcpy(&c,  buf + p + 16, 8);
+  memcpy(&d,  buf + p + 24, 8);
+  memcpy(&e,  buf + p + 32, 8);
+  return (((a  ^ 0xFFFFFFFFFFFFFFFFULL) |
+           (b2 ^ 0xFFFFFFFFFFFF01FFULL) |
+           (c  ^ 0xFFFFFFFF01FFFFFFULL) |
+           (d  ^ 0xFFFF01FFFFFFFFFFULL) |
+           (e  ^ 0x01FFFFFFFFFFFFFFULL)) == 0);
+}
+#endif
 
 static inline int skip_field(const uint8_t *buf, Py_ssize_t end,
                              Py_ssize_t *pos, uint64_t wire_type) {
@@ -278,6 +401,134 @@ static void deinterleave_3_f32_avx2(
     deinterleave_3_f32_scalar(src + i * 12, d0 + i, d1 + i, d2 + i, n_triples - i);
   }
 }
+
+__attribute__((target("avx512f")))
+static void deinterleave_3_f32_avx512(
+    const uint8_t * WAYMAX_RESTRICT src,
+    float * WAYMAX_RESTRICT d0,
+    float * WAYMAX_RESTRICT d1,
+    float * WAYMAX_RESTRICT d2,
+    Py_ssize_t n_triples) {
+  const __m512i ix_01 = _mm512_setr_epi32(
+      0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 0, 0, 0, 0, 0);
+  const __m512i ix_2 = _mm512_setr_epi32(
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 17, 20, 23, 26, 29);
+  const __m512i iy_01 = _mm512_setr_epi32(
+      1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 0, 0, 0, 0, 0);
+  const __m512i iy_2 = _mm512_setr_epi32(
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 21, 24, 27, 30);
+  const __m512i iz_01 = _mm512_setr_epi32(
+      2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 0, 0, 0, 0, 0, 0);
+  const __m512i iz_2 = _mm512_setr_epi32(
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 19, 22, 25, 28, 31);
+  Py_ssize_t i = 0;
+  for (; i + 16 <= n_triples; i += 16) {
+    const float *sp = (const float *)(src + i * 12);
+    __m512 v0 = _mm512_loadu_ps(sp + 0);
+    __m512 v1 = _mm512_loadu_ps(sp + 16);
+    __m512 v2 = _mm512_loadu_ps(sp + 32);
+
+    __m512 tx = _mm512_permutex2var_ps(v0, ix_01, v1);
+    __m512 vx = _mm512_permutex2var_ps(tx, ix_2, v2);
+
+    __m512 ty = _mm512_permutex2var_ps(v0, iy_01, v1);
+    __m512 vy = _mm512_permutex2var_ps(ty, iy_2, v2);
+
+    __m512 tz = _mm512_permutex2var_ps(v0, iz_01, v1);
+    __m512 vz = _mm512_permutex2var_ps(tz, iz_2, v2);
+
+    _mm512_storeu_ps(d0 + i, vx);
+    _mm512_storeu_ps(d1 + i, vy);
+    _mm512_storeu_ps(d2 + i, vz);
+  }
+  if (i < n_triples) {
+    if (g_has_avx2 && n_triples - i >= 8) {
+      deinterleave_3_f32_avx2(src + i * 12, d0 + i, d1 + i, d2 + i, n_triples - i);
+    } else {
+      deinterleave_3_f32_scalar(src + i * 12, d0 + i, d1 + i, d2 + i, n_triples - i);
+    }
+  }
+}
+
+__attribute__((target("avx2")))
+static Py_ssize_t decode_bool_fast_avx2(
+    const uint8_t * WAYMAX_RESTRICT buf,
+    Py_ssize_t *pos_io,
+    Py_ssize_t end,
+    uint8_t * WAYMAX_RESTRICT out,
+    Py_ssize_t i,
+    Py_ssize_t count) {
+  const __m256i v_fe = _mm256_set1_epi8((char)0xFE);
+  const __m256i v_80 = _mm256_set1_epi8((char)0x80);
+  const __m256i v_01 = _mm256_set1_epi8(1);
+  Py_ssize_t p = *pos_io;
+  while (count - i >= 32 && end - p >= 32) {
+    __m256i v = _mm256_loadu_si256((const __m256i *)(buf + p));
+    if (_mm256_testz_si256(v, v_fe)) {
+      _mm256_storeu_si256((__m256i *)(out + i), v);
+      p += 32;
+      i += 32;
+      continue;
+    }
+    if (_mm256_testz_si256(v, v_80)) {
+      _mm256_storeu_si256((__m256i *)(out + i), _mm256_min_epu8(v, v_01));
+      p += 32;
+      i += 32;
+      continue;
+    }
+    break;
+  }
+  *pos_io = p;
+  return i;
+}
+
+__attribute__((target("avx2")))
+static Py_ssize_t decode_i32_fast_avx2(
+    const uint8_t * WAYMAX_RESTRICT buf,
+    Py_ssize_t *pos_io,
+    Py_ssize_t end,
+    int32_t * WAYMAX_RESTRICT out,
+    Py_ssize_t i,
+    Py_ssize_t count) {
+  const __m128i v_007f = _mm_set1_epi16(0x007F);
+  const __m128i v_3f80 = _mm_set1_epi16(0x3F80);
+  Py_ssize_t p = *pos_io;
+  while (count - i >= 8 && end - p >= 16) {
+    __m128i v16 = _mm_loadu_si128((const __m128i *)(buf + p));
+    int mask = _mm_movemask_epi8(v16);
+    if (mask == 0) {
+      if (count - i >= 16) {
+        _mm256_storeu_si256((__m256i *)(out + i), _mm256_cvtepu8_epi32(v16));
+        _mm256_storeu_si256((__m256i *)(out + i + 8), _mm256_cvtepu8_epi32(_mm_srli_si128(v16, 8)));
+        p += 16;
+        i += 16;
+        continue;
+      }
+      _mm256_storeu_si256((__m256i *)(out + i), _mm256_cvtepu8_epi32(v16));
+      p += 8;
+      i += 8;
+      continue;
+    }
+    if ((mask & 0xFF) == 0) {
+      _mm256_storeu_si256((__m256i *)(out + i), _mm256_cvtepu8_epi32(v16));
+      p += 8;
+      i += 8;
+      continue;
+    }
+    if (mask == 0x5555) {
+      __m128i lo = _mm_and_si128(v16, v_007f);
+      __m128i hi = _mm_and_si128(_mm_srli_epi16(v16, 1), v_3f80);
+      __m128i vals16 = _mm_or_si128(lo, hi);
+      _mm256_storeu_si256((__m256i *)(out + i), _mm256_cvtepu16_epi32(vals16));
+      p += 16;
+      i += 8;
+      continue;
+    }
+    break;
+  }
+  *pos_io = p;
+  return i;
+}
 #endif
 
 static inline void deinterleave_3_f32(
@@ -294,6 +545,10 @@ static inline void deinterleave_3_f32(
       ranges_disjoint(src, src_bytes, d1, dst_bytes) &&
       ranges_disjoint(src, src_bytes, d2, dst_bytes)) {
 #if WAYMAX_HAVE_X86_AVX2_DISPATCH
+    if (g_has_avx512f && n_triples >= 16) {
+      deinterleave_3_f32_avx512(src, d0, d1, d2, n_triples);
+      return;
+    }
     if (g_has_avx2 && n_triples >= 8) {
       deinterleave_3_f32_avx2(src, d0, d1, d2, n_triples);
       return;
@@ -323,6 +578,12 @@ static inline int decode_n_packed_int64(const uint8_t *buf, Py_ssize_t *pos_io,
     uint8_t *out = (uint8_t *)dst;
     Py_ssize_t i = 0;
     while (i < count) {
+#if WAYMAX_HAVE_X86_AVX2_DISPATCH
+      if (g_has_avx2 && count - i >= 32 && end - p >= 32 && buf[p] < 0x80) {
+        i = decode_bool_fast_avx2(buf, &p, end, out, i, count);
+        if (i >= count) break;
+      }
+#endif
       while (count - i >= 32 && end - p >= 32) {
         uint64_t w0, w1, w2, w3;
         memcpy(&w0, buf + p + 0, 8);
@@ -366,62 +627,23 @@ static inline int decode_n_packed_int64(const uint8_t *buf, Py_ssize_t *pos_io,
       uint8_t b = buf[p++];
       if (b < 0x80) {
         out[i++] = (b != 0) ? 1 : 0;
-      } else if (b == 0xFF && end - p >= 9) {
-        uint64_t w;
-        memcpy(&w, buf + p, 8);
-        if (w == 0xFFFFFFFFFFFFFFFFULL && buf[p + 8] == 0x01) {
-          out[i++] = 1;
-          p += 9;
+      } else if (b == 0xFF && end - p >= 9 && is_10byte_neg1(buf, p)) {
+        out[i++] = 1;
+        p += 9;
 #if WAYMAX_LITTLE_ENDIAN
-          while (count - i >= 4 && end - p >= 40) {
-            uint64_t a, b2, c, d, e;
-            memcpy(&a,  buf + p + 0,  8);
-            memcpy(&b2, buf + p + 8,  8);
-            memcpy(&c,  buf + p + 16, 8);
-            memcpy(&d,  buf + p + 24, 8);
-            memcpy(&e,  buf + p + 32, 8);
-            if (((a  ^ 0xFFFFFFFFFFFFFFFFULL) |
-                 (b2 ^ 0xFFFFFFFFFFFF01FFULL) |
-                 (c  ^ 0xFFFFFFFF01FFFFFFULL) |
-                 (d  ^ 0xFFFF01FFFFFFFFFFULL) |
-                 (e  ^ 0x01FFFFFFFFFFFFFFULL)) != 0) break;
-            out[i + 0] = 1;
-            out[i + 1] = 1;
-            out[i + 2] = 1;
-            out[i + 3] = 1;
-            i += 4;
-            p += 40;
-          }
+        while (count - i >= 4 && end - p >= 40 && is_4x10byte_neg1(buf, p)) {
+          out[i + 0] = 1; out[i + 1] = 1; out[i + 2] = 1; out[i + 3] = 1;
+          i += 4;
+          p += 40;
+        }
 #endif
-          while (i < count && end - p >= 10 && buf[p] == 0xFF) {
-            uint64_t w2;
-            memcpy(&w2, buf + p + 1, 8);
-            if (w2 != 0xFFFFFFFFFFFFFFFFULL || buf[p + 9] != 0x01) break;
-            out[i++] = 1;
-            p += 10;
-          }
-          continue;
+        while (i < count && end - p >= 10 && buf[p] == 0xFF && is_10byte_neg1(buf, p + 1)) {
+          out[i++] = 1;
+          p += 10;
         }
-        uint64_t res = (uint64_t)(b & 0x7F);
-        int shift = 7;
-        while (p < end && shift < 64) {
-          b = buf[p++];
-          res |= ((uint64_t)(b & 0x7F)) << shift;
-          if (b < 0x80) break;
-          shift += 7;
-        }
-        if (b >= 0x80) return ERR_CORRUPT;
-        out[i++] = (res != 0) ? 1 : 0;
       } else {
-        uint64_t res = (uint64_t)(b & 0x7F);
-        int shift = 7;
-        while (p < end && shift < 64) {
-          b = buf[p++];
-          res |= ((uint64_t)(b & 0x7F)) << shift;
-          if (b < 0x80) break;
-          shift += 7;
-        }
-        if (b >= 0x80) return ERR_CORRUPT;
+        uint64_t res;
+        if (read_varint_tail(buf, &p, end, b, &res) < 0) return ERR_CORRUPT;
         out[i++] = (res != 0) ? 1 : 0;
       }
     }
@@ -429,309 +651,159 @@ static inline int decode_n_packed_int64(const uint8_t *buf, Py_ssize_t *pos_io,
     return 0;
   }
 
+#define DECODE_PACKED_INT_LOOP(CTYPE, UTYPE, TO_SIGNED, AVX2_FAST, BMI2_FAST)   \
+  do {                                                                          \
+    CTYPE *out = (CTYPE *)dst;                                                  \
+    Py_ssize_t i = 0;                                                           \
+    while (i < count) {                                                         \
+      AVX2_FAST                                                                 \
+      while (count - i >= 8 && end - p >= 8) {                                  \
+        uint64_t w;                                                             \
+        memcpy(&w, buf + p, 8);                                                 \
+        if ((w & 0x8080808080808080ULL) != 0) break;                            \
+        for (int j = 0; j < 8; j++) out[i + j] = (CTYPE)buf[p + j];             \
+        p += 8;                                                                 \
+        i += 8;                                                                 \
+      }                                                                         \
+      if (i >= count) break;                                                    \
+      if (p >= end) return ERR_COUNT_MISMATCH;                                  \
+      uint8_t b = buf[p++];                                                     \
+      if (b < 0x80) {                                                           \
+        out[i++] = (CTYPE)b;                                                    \
+      } else if (p < end && buf[p] < 0x80) {                                    \
+        out[i++] = (CTYPE)((UTYPE)(b & 0x7F) | ((UTYPE)buf[p++] << 7));         \
+        if (WAYMAX_LITTLE_ENDIAN) {                                             \
+          while (count - i >= 4 && end - p >= 8) {                              \
+            uint64_t w;                                                         \
+            memcpy(&w, buf + p, 8);                                             \
+            if ((w & 0x8080808080808080ULL) != 0x0080008000800080ULL) break;    \
+            uint64_t vals = (w & 0x007F007F007F007FULL) |                       \
+                            ((w >> 1) & 0x3F803F803F803F80ULL);                 \
+            out[i + 0] = (CTYPE)(uint16_t)(vals);                               \
+            out[i + 1] = (CTYPE)(uint16_t)(vals >> 16);                         \
+            out[i + 2] = (CTYPE)(uint16_t)(vals >> 32);                         \
+            out[i + 3] = (CTYPE)(uint16_t)(vals >> 48);                         \
+            p += 8;                                                             \
+            i += 4;                                                             \
+          }                                                                     \
+        }                                                                       \
+        while (i < count && end - p >= 2 &&                                     \
+               (buf[p] & 0x80) && !(buf[p + 1] & 0x80)) {                       \
+          out[i++] = (CTYPE)((UTYPE)(buf[p] & 0x7F) |                           \
+                             ((UTYPE)buf[p + 1] << 7));                         \
+          p += 2;                                                               \
+        }                                                                       \
+      } else if (end - p >= 2 && (buf[p] & 0x80) && buf[p + 1] < 0x80) {        \
+        out[i++] = (CTYPE)((UTYPE)(b & 0x7F) | ((UTYPE)(buf[p] & 0x7F) << 7) |  \
+                           ((UTYPE)buf[p + 1] << 14));                          \
+        p += 2;                                                                 \
+        while (i < count && end - p >= 3 &&                                     \
+               (buf[p] & 0x80) && (buf[p + 1] & 0x80) && !(buf[p + 2] & 0x80)) { \
+          out[i++] = (CTYPE)((UTYPE)(buf[p] & 0x7F) |                           \
+                             ((UTYPE)(buf[p + 1] & 0x7F) << 7) |                \
+                             ((UTYPE)buf[p + 2] << 14));                        \
+          p += 3;                                                               \
+        }                                                                       \
+      } else if (b == 0xFF && end - p >= 9 && is_10byte_neg1(buf, p)) {         \
+        out[i++] = -1;                                                          \
+        p += 9;                                                                 \
+        if (WAYMAX_LITTLE_ENDIAN) {                                             \
+          while (count - i >= 4 && end - p >= 40 && is_4x10byte_neg1(buf, p)) { \
+            out[i + 0] = -1; out[i + 1] = -1; out[i + 2] = -1; out[i + 3] = -1; \
+            i += 4;                                                             \
+            p += 40;                                                            \
+          }                                                                     \
+        }                                                                       \
+        while (i < count && end - p >= 10 && buf[p] == 0xFF &&                  \
+               is_10byte_neg1(buf, p + 1)) {                                    \
+          out[i++] = -1;                                                        \
+          p += 10;                                                              \
+        }                                                                       \
+      } else {                                                                  \
+        BMI2_FAST                                                               \
+        uint64_t res;                                                           \
+        if (read_varint_tail(buf, &p, end, b, &res) < 0) return ERR_CORRUPT;    \
+        out[i++] = TO_SIGNED(res);                                              \
+      }                                                                         \
+    }                                                                           \
+    *pos_io = p;                                                                \
+    return 0;                                                                   \
+  } while (0)
+
   if (dtype_code == DT_INT32) {
-    int32_t *out = (int32_t *)dst;
-    Py_ssize_t i = 0;
-    while (i < count) {
-      while (count - i >= 8 && end - p >= 8) {
-        uint64_t w;
-        memcpy(&w, buf + p, 8);
-        if ((w & 0x8080808080808080ULL) != 0) break;
-        out[i + 0] = (int32_t)buf[p + 0];
-        out[i + 1] = (int32_t)buf[p + 1];
-        out[i + 2] = (int32_t)buf[p + 2];
-        out[i + 3] = (int32_t)buf[p + 3];
-        out[i + 4] = (int32_t)buf[p + 4];
-        out[i + 5] = (int32_t)buf[p + 5];
-        out[i + 6] = (int32_t)buf[p + 6];
-        out[i + 7] = (int32_t)buf[p + 7];
-        p += 8;
-        i += 8;
-      }
-      if (i >= count) break;
-      if (p >= end) return ERR_COUNT_MISMATCH;
-      uint8_t b = buf[p++];
-      if (b < 0x80) {
-        out[i++] = (int32_t)b;
-      } else if (p < end && buf[p] < 0x80) {
-        out[i++] = (int32_t)((uint32_t)(b & 0x7F) | ((uint32_t)buf[p++] << 7));
-#if WAYMAX_LITTLE_ENDIAN
-        while (count - i >= 4 && end - p >= 8) {
-          uint64_t w;
-          memcpy(&w, buf + p, 8);
-          if ((w & 0x8080808080808080ULL) != 0x0080008000800080ULL) break;
-          uint64_t vals = (w & 0x007F007F007F007FULL) |
-                          ((w >> 1) & 0x3F803F803F803F80ULL);
-          out[i + 0] = (int32_t)(uint16_t)(vals);
-          out[i + 1] = (int32_t)(uint16_t)(vals >> 16);
-          out[i + 2] = (int32_t)(uint16_t)(vals >> 32);
-          out[i + 3] = (int32_t)(uint16_t)(vals >> 48);
-          p += 8;
-          i += 4;
-        }
-#endif
-        while (i < count && end - p >= 2 &&
-               (buf[p] & 0x80) && !(buf[p + 1] & 0x80)) {
-          out[i++] = (int32_t)((uint32_t)(buf[p] & 0x7F) |
-                               ((uint32_t)buf[p + 1] << 7));
-          p += 2;
-        }
-      } else if (end - p >= 2 && (buf[p] & 0x80) && buf[p + 1] < 0x80) {
-        out[i++] = (int32_t)((uint32_t)(b & 0x7F) |
-                             ((uint32_t)(buf[p] & 0x7F) << 7) |
-                             ((uint32_t)buf[p + 1] << 14));
-        p += 2;
-        while (i < count && end - p >= 3 &&
-               (buf[p] & 0x80) && (buf[p + 1] & 0x80) && !(buf[p + 2] & 0x80)) {
-          out[i++] = (int32_t)((uint32_t)(buf[p] & 0x7F) |
-                               ((uint32_t)(buf[p + 1] & 0x7F) << 7) |
-                               ((uint32_t)buf[p + 2] << 14));
-          p += 3;
-        }
-      } else if (b == 0xFF && end - p >= 9) {
-        uint64_t w;
-        memcpy(&w, buf + p, 8);
-        if (w == 0xFFFFFFFFFFFFFFFFULL && buf[p + 8] == 0x01) {
-          out[i++] = -1;
-          p += 9;
-#if WAYMAX_LITTLE_ENDIAN
-          while (count - i >= 4 && end - p >= 40) {
-            uint64_t a, b2, c, d, e;
-            memcpy(&a,  buf + p + 0,  8);
-            memcpy(&b2, buf + p + 8,  8);
-            memcpy(&c,  buf + p + 16, 8);
-            memcpy(&d,  buf + p + 24, 8);
-            memcpy(&e,  buf + p + 32, 8);
-            if (((a  ^ 0xFFFFFFFFFFFFFFFFULL) |
-                 (b2 ^ 0xFFFFFFFFFFFF01FFULL) |
-                 (c  ^ 0xFFFFFFFF01FFFFFFULL) |
-                 (d  ^ 0xFFFF01FFFFFFFFFFULL) |
-                 (e  ^ 0x01FFFFFFFFFFFFFFULL)) != 0) break;
-            out[i + 0] = -1;
-            out[i + 1] = -1;
-            out[i + 2] = -1;
-            out[i + 3] = -1;
-            i += 4;
-            p += 40;
-          }
-#endif
-          while (i < count && end - p >= 10 && buf[p] == 0xFF) {
-            uint64_t w2;
-            memcpy(&w2, buf + p + 1, 8);
-            if (w2 != 0xFFFFFFFFFFFFFFFFULL || buf[p + 9] != 0x01) break;
-            out[i++] = -1;
-            p += 10;
-          }
-          continue;
-        }
-        uint64_t res = (uint64_t)(b & 0x7F);
-        int shift = 7;
-        while (p < end && shift < 64) {
-          b = buf[p++];
-          res |= ((uint64_t)(b & 0x7F)) << shift;
-          if (b < 0x80) break;
-          shift += 7;
-        }
-        if (b >= 0x80) return ERR_CORRUPT;
-        out[i++] = u64_to_i32(res);
-      } else {
-#if WAYMAX_LITTLE_ENDIAN
-        if (end - p >= 7) {
-          uint64_t w;
-          memcpy(&w, buf + p - 1, 8);
-          if ((w & 0x8080808080808080ULL) == 0x0080808080808080ULL) {
-            uint32_t v = ((uint32_t)w & 0x7FU)
-                       | (((uint32_t)(w >> 8) & 0x7FU) << 7)
-                       | (((uint32_t)(w >> 16) & 0x7FU) << 14)
-                       | (((uint32_t)(w >> 24) & 0x7FU) << 21)
-                       | (((uint32_t)(w >> 32) & 0x0FU) << 28);
-            out[i++] = u64_to_i32((uint64_t)v);
-            p += 7;
-            while (i < count && end - p >= 8) {
-              memcpy(&w, buf + p, 8);
-              if ((w & 0x8080808080808080ULL) != 0x0080808080808080ULL) break;
-              v = ((uint32_t)w & 0x7FU)
-                | (((uint32_t)(w >> 8) & 0x7FU) << 7)
-                | (((uint32_t)(w >> 16) & 0x7FU) << 14)
-                | (((uint32_t)(w >> 24) & 0x7FU) << 21)
-                | (((uint32_t)(w >> 32) & 0x0FU) << 28);
-              out[i++] = u64_to_i32((uint64_t)v);
-              p += 8;
-            }
-            continue;
-          }
-        }
-#endif
-        uint64_t res = (uint64_t)(b & 0x7F);
-        int shift = 7;
-        while (p < end && shift < 64) {
-          b = buf[p++];
-          res |= ((uint64_t)(b & 0x7F)) << shift;
-          if (b < 0x80) break;
-          shift += 7;
-        }
-        if (b >= 0x80) return ERR_CORRUPT;
-        out[i++] = u64_to_i32(res);
-      }
+#if WAYMAX_HAVE_X86_AVX2_DISPATCH
+#define I32_AVX2 \
+    if (g_has_avx2 && count - i >= 8 && end - p >= 16 && \
+        (buf[p] < 0x80 || buf[p + 1] < 0x80)) { \
+      i = decode_i32_fast_avx2(buf, &p, end, out, i, count); \
+      if (i >= count) break; \
     }
-    *pos_io = p;
-    return 0;
+#define I32_BMI2_INNER \
+    if (g_has_bmi2) { p -= 1; i = decode_i32_8byte_bmi2(buf, &p, end, out, i, count); continue; }
+#else
+#define I32_AVX2
+#define I32_BMI2_INNER
+#endif
+#if WAYMAX_LITTLE_ENDIAN
+#define I32_8B \
+    if (end - p >= 7) { \
+      uint64_t w; memcpy(&w, buf + p - 1, 8); \
+      if ((w & 0x8080808080808080ULL) == 0x0080808080808080ULL) { \
+        I32_BMI2_INNER \
+        uint32_t v = ((uint32_t)w & 0x7FU) | (((uint32_t)(w >> 8) & 0x7FU) << 7) | \
+                     (((uint32_t)(w >> 16) & 0x7FU) << 14) | (((uint32_t)(w >> 24) & 0x7FU) << 21) | \
+                     (((uint32_t)(w >> 32) & 0x0FU) << 28); \
+        out[i++] = u64_to_i32((uint64_t)v); p += 7; \
+        while (i < count && end - p >= 8) { \
+          memcpy(&w, buf + p, 8); \
+          if ((w & 0x8080808080808080ULL) != 0x0080808080808080ULL) break; \
+          v = ((uint32_t)w & 0x7FU) | (((uint32_t)(w >> 8) & 0x7FU) << 7) | \
+              (((uint32_t)(w >> 16) & 0x7FU) << 14) | (((uint32_t)(w >> 24) & 0x7FU) << 21) | \
+              (((uint32_t)(w >> 32) & 0x0FU) << 28); \
+          out[i++] = u64_to_i32((uint64_t)v); p += 8; \
+        } \
+        continue; \
+      } \
+    }
+#else
+#define I32_8B
+#endif
+    DECODE_PACKED_INT_LOOP(int32_t, uint32_t, u64_to_i32, I32_AVX2, I32_8B);
+#undef I32_AVX2
+#undef I32_BMI2_INNER
+#undef I32_8B
   }
 
   if (dtype_code == DT_INT64) {
-    int64_t *out = (int64_t *)dst;
-    Py_ssize_t i = 0;
-    while (i < count) {
-      while (count - i >= 8 && end - p >= 8) {
-        uint64_t w;
-        memcpy(&w, buf + p, 8);
-        if ((w & 0x8080808080808080ULL) != 0) break;
-        out[i + 0] = (int64_t)buf[p + 0];
-        out[i + 1] = (int64_t)buf[p + 1];
-        out[i + 2] = (int64_t)buf[p + 2];
-        out[i + 3] = (int64_t)buf[p + 3];
-        out[i + 4] = (int64_t)buf[p + 4];
-        out[i + 5] = (int64_t)buf[p + 5];
-        out[i + 6] = (int64_t)buf[p + 6];
-        out[i + 7] = (int64_t)buf[p + 7];
-        p += 8;
-        i += 8;
-      }
-      if (i >= count) break;
-      if (p >= end) return ERR_COUNT_MISMATCH;
-      uint8_t b = buf[p++];
-      if (b < 0x80) {
-        out[i++] = (int64_t)b;
-      } else if (p < end && buf[p] < 0x80) {
-        out[i++] = (int64_t)((uint64_t)(b & 0x7F) | ((uint64_t)buf[p++] << 7));
 #if WAYMAX_LITTLE_ENDIAN
-        while (count - i >= 4 && end - p >= 8) {
-          uint64_t w;
-          memcpy(&w, buf + p, 8);
-          if ((w & 0x8080808080808080ULL) != 0x0080008000800080ULL) break;
-          uint64_t vals = (w & 0x007F007F007F007FULL) |
-                          ((w >> 1) & 0x3F803F803F803F80ULL);
-          out[i + 0] = (int64_t)(uint16_t)(vals);
-          out[i + 1] = (int64_t)(uint16_t)(vals >> 16);
-          out[i + 2] = (int64_t)(uint16_t)(vals >> 32);
-          out[i + 3] = (int64_t)(uint16_t)(vals >> 48);
-          p += 8;
-          i += 4;
-        }
-#endif
-        while (i < count && end - p >= 2 &&
-               (buf[p] & 0x80) && !(buf[p + 1] & 0x80)) {
-          out[i++] = (int64_t)((uint64_t)(buf[p] & 0x7F) |
-                               ((uint64_t)buf[p + 1] << 7));
-          p += 2;
-        }
-      } else if (end - p >= 2 && (buf[p] & 0x80) && buf[p + 1] < 0x80) {
-        out[i++] = (int64_t)((uint64_t)(b & 0x7F) |
-                             ((uint64_t)(buf[p] & 0x7F) << 7) |
-                             ((uint64_t)buf[p + 1] << 14));
-        p += 2;
-        while (i < count && end - p >= 3 &&
-               (buf[p] & 0x80) && (buf[p + 1] & 0x80) && !(buf[p + 2] & 0x80)) {
-          out[i++] = (int64_t)((uint64_t)(buf[p] & 0x7F) |
-                               ((uint64_t)(buf[p + 1] & 0x7F) << 7) |
-                               ((uint64_t)buf[p + 2] << 14));
-          p += 3;
-        }
-      } else if (b == 0xFF && end - p >= 9) {
-        uint64_t w;
-        memcpy(&w, buf + p, 8);
-        if (w == 0xFFFFFFFFFFFFFFFFULL && buf[p + 8] == 0x01) {
-          out[i++] = -1;
-          p += 9;
-#if WAYMAX_LITTLE_ENDIAN
-          while (count - i >= 4 && end - p >= 40) {
-            uint64_t a, b2, c, d, e;
-            memcpy(&a,  buf + p + 0,  8);
-            memcpy(&b2, buf + p + 8,  8);
-            memcpy(&c,  buf + p + 16, 8);
-            memcpy(&d,  buf + p + 24, 8);
-            memcpy(&e,  buf + p + 32, 8);
-            if (((a  ^ 0xFFFFFFFFFFFFFFFFULL) |
-                 (b2 ^ 0xFFFFFFFFFFFF01FFULL) |
-                 (c  ^ 0xFFFFFFFF01FFFFFFULL) |
-                 (d  ^ 0xFFFF01FFFFFFFFFFULL) |
-                 (e  ^ 0x01FFFFFFFFFFFFFFULL)) != 0) break;
-            out[i + 0] = -1;
-            out[i + 1] = -1;
-            out[i + 2] = -1;
-            out[i + 3] = -1;
-            i += 4;
-            p += 40;
-          }
-#endif
-          while (i < count && end - p >= 10 && buf[p] == 0xFF) {
-            uint64_t w2;
-            memcpy(&w2, buf + p + 1, 8);
-            if (w2 != 0xFFFFFFFFFFFFFFFFULL || buf[p + 9] != 0x01) break;
-            out[i++] = -1;
-            p += 10;
-          }
-          continue;
-        }
-        uint64_t res = (uint64_t)(b & 0x7F);
-        int shift = 7;
-        while (p < end && shift < 64) {
-          b = buf[p++];
-          res |= ((uint64_t)(b & 0x7F)) << shift;
-          if (b < 0x80) break;
-          shift += 7;
-        }
-        if (b >= 0x80) return ERR_CORRUPT;
-        out[i++] = u64_to_i64(res);
-      } else {
-#if WAYMAX_LITTLE_ENDIAN
-        if (end - p >= 7) {
-          uint64_t w;
-          memcpy(&w, buf + p - 1, 8);
-          if ((w & 0x8080808080808080ULL) == 0x0080808080808080ULL) {
-            uint64_t v = (w & 0x7FULL)
-                       | (((w >> 8) & 0x7FULL) << 7)
-                       | (((w >> 16) & 0x7FULL) << 14)
-                       | (((w >> 24) & 0x7FULL) << 21)
-                       | (((w >> 32) & 0x7FULL) << 28)
-                       | (((w >> 40) & 0x7FULL) << 35)
-                       | (((w >> 48) & 0x7FULL) << 42)
-                       | (((w >> 56) & 0x7FULL) << 49);
-            out[i++] = u64_to_i64(v);
-            p += 7;
-            while (i < count && end - p >= 8) {
-              memcpy(&w, buf + p, 8);
-              if ((w & 0x8080808080808080ULL) != 0x0080808080808080ULL) break;
-              v = (w & 0x7FULL)
-                | (((w >> 8) & 0x7FULL) << 7)
-                | (((w >> 16) & 0x7FULL) << 14)
-                | (((w >> 24) & 0x7FULL) << 21)
-                | (((w >> 32) & 0x7FULL) << 28)
-                | (((w >> 40) & 0x7FULL) << 35)
-                | (((w >> 48) & 0x7FULL) << 42)
-                | (((w >> 56) & 0x7FULL) << 49);
-              out[i++] = u64_to_i64(v);
-              p += 8;
-            }
-            continue;
-          }
-        }
-#endif
-        uint64_t res = (uint64_t)(b & 0x7F);
-        int shift = 7;
-        while (p < end && shift < 64) {
-          b = buf[p++];
-          res |= ((uint64_t)(b & 0x7F)) << shift;
-          if (b < 0x80) break;
-          shift += 7;
-        }
-        if (b >= 0x80) return ERR_CORRUPT;
-        out[i++] = u64_to_i64(res);
-      }
+#define I64_8B \
+    if (end - p >= 7) { \
+      uint64_t w; memcpy(&w, buf + p - 1, 8); \
+      if ((w & 0x8080808080808080ULL) == 0x0080808080808080ULL) { \
+        uint64_t v = (w & 0x7FULL) | (((w >> 8) & 0x7FULL) << 7) | \
+                     (((w >> 16) & 0x7FULL) << 14) | (((w >> 24) & 0x7FULL) << 21) | \
+                     (((w >> 32) & 0x7FULL) << 28) | (((w >> 40) & 0x7FULL) << 35) | \
+                     (((w >> 48) & 0x7FULL) << 42) | (((w >> 56) & 0x7FULL) << 49); \
+        out[i++] = u64_to_i64(v); p += 7; \
+        while (i < count && end - p >= 8) { \
+          memcpy(&w, buf + p, 8); \
+          if ((w & 0x8080808080808080ULL) != 0x0080808080808080ULL) break; \
+          v = (w & 0x7FULL) | (((w >> 8) & 0x7FULL) << 7) | \
+              (((w >> 16) & 0x7FULL) << 14) | (((w >> 24) & 0x7FULL) << 21) | \
+              (((w >> 32) & 0x7FULL) << 28) | (((w >> 40) & 0x7FULL) << 35) | \
+              (((w >> 48) & 0x7FULL) << 42) | (((w >> 56) & 0x7FULL) << 49); \
+          out[i++] = u64_to_i64(v); p += 8; \
+        } \
+        continue; \
+      } \
     }
-    *pos_io = p;
-    return 0;
+#else
+#define I64_8B
+#endif
+    DECODE_PACKED_INT_LOOP(int64_t, uint64_t, u64_to_i64, , I64_8B);
+#undef I64_8B
   }
+#undef DECODE_PACKED_INT_LOOP
 
   for (Py_ssize_t i = 0; i < count; i++) {
     uint64_t v = 0;
@@ -763,26 +835,12 @@ static inline int verify_remaining_varints(const uint8_t *buf, Py_ssize_t p,
         p += 8;
       }
 #if WAYMAX_LITTLE_ENDIAN
-      while (end - p >= 40) {
-        uint64_t a, b2, c, d, e;
-        memcpy(&a,  buf + p + 0,  8);
-        memcpy(&b2, buf + p + 8,  8);
-        memcpy(&c,  buf + p + 16, 8);
-        memcpy(&d,  buf + p + 24, 8);
-        memcpy(&e,  buf + p + 32, 8);
-        if (((a  ^ 0xFFFFFFFFFFFFFFFFULL) |
-             (b2 ^ 0xFFFFFFFFFFFF01FFULL) |
-             (c  ^ 0xFFFFFFFF01FFFFFFULL) |
-             (d  ^ 0xFFFF01FFFFFFFFFFULL) |
-             (e  ^ 0x01FFFFFFFFFFFFFFULL)) != 0) break;
+      while (end - p >= 40 && is_4x10byte_neg1(buf, p)) {
         rem += 4;
         p += 40;
       }
 #endif
-      while (end - p >= 10 && buf[p] == 0xFF) {
-        uint64_t w2;
-        memcpy(&w2, buf + p + 1, 8);
-        if (w2 != 0xFFFFFFFFFFFFFFFFULL || buf[p + 9] != 0x01) break;
+      while (end - p >= 10 && buf[p] == 0xFF && is_10byte_neg1(buf, p + 1)) {
         rem += 1;
         p += 10;
       }
@@ -1012,6 +1070,26 @@ fail:
   return NULL;
 }
 
+static inline void store_slot_int(
+    const SchemaSlot *sl, uint8_t *dst_base, int is_contig,
+    Py_ssize_t idx, uint64_t val) {
+  if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
+    if (sl->row_len > 0) {
+      Py_ssize_t r = idx / sl->row_len, c = idx % sl->row_len;
+      if (r < sl->copy_rows) {
+        store_int_at(dst_base, sl->dtype_code, c * sl->row_stride + sl->col_offset + r, val);
+      }
+    }
+  } else if (is_contig) {
+    if (idx < sl->copy_rows * sl->row_len) store_int_at(dst_base, sl->dtype_code, idx, val);
+  } else if (sl->row_len > 0) {
+    Py_ssize_t r = idx / sl->row_len, c = idx % sl->row_len;
+    if (r < sl->copy_rows) {
+      store_int_at(dst_base, sl->dtype_code, r * sl->row_stride + sl->col_offset + c, val);
+    }
+  }
+}
+
 static inline int parse_single_record(
     const CompiledSchema *sc,
     const uint8_t *raw,
@@ -1019,9 +1097,8 @@ static inline int parse_single_record(
     uint8_t * const *out_ptrs,
     uint8_t *found_flags) {
   Py_ssize_t pos = 0;
-  Py_ssize_t remaining = sc->n_slots;
 
-  while (pos < n_raw && remaining > 0) {
+  while (pos < n_raw) {
     uint64_t tag;
     if (read_varint(raw, n_raw, &pos, &tag) < 0) return ERR_CORRUPT;
     uint64_t fnum = tag >> 3;
@@ -1032,7 +1109,7 @@ static inline int parse_single_record(
       if (flen > (uint64_t)(n_raw - pos)) return ERR_CORRUPT;
       Py_ssize_t f_end = pos + (Py_ssize_t)flen;
 
-      while (pos < f_end && remaining > 0) {
+      while (pos < f_end) {
         uint64_t etag;
         if (read_varint(raw, f_end, &pos, &etag) < 0) return ERR_CORRUPT;
         uint64_t ewire = etag & 7;
@@ -1116,137 +1193,147 @@ static inline int parse_single_record(
             } else {
               uint64_t ltag;
               if (read_varint(raw, vend, &lpos, &ltag) < 0) return ERR_CORRUPT;
+              uint64_t lfield = ltag >> 3;
               uint64_t lwire = ltag & 7;
-              if (lwire == 2) {  /* packed float32 */
+              if (lfield == 1 && lwire == 2) {  /* packed float32 */
                 uint64_t plen;
                 if (read_varint(raw, vend, &lpos, &plen) < 0) return ERR_CORRUPT;
                 if (plen > (uint64_t)(vend - lpos)) return ERR_CORRUPT;
-                if (plen != (uint64_t)total_expected * 4ULL) return ERR_COUNT_MISMATCH;
-                if (sl->flags & SLOT_FLAG_DEINTERLEAVE_3) {
-                  Py_ssize_t n_triples = (sl->copy_rows * sl->row_len) / 3;
-                  float *d0 = (float *)(out_ptrs[sl->out_idx + 0] + sl->base_elem_offset * 4);
-                  float *d1 = (float *)(out_ptrs[sl->out_idx + 1] + sl->base_elem_offset * 4);
-                  float *d2 = (float *)(out_ptrs[sl->out_idx + 2] + sl->base_elem_offset * 4);
-                  deinterleave_3_f32(raw + lpos, d0, d1, d2, n_triples);
-                } else if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
-                  Py_ssize_t rlen = sl->row_len;
-                  Py_ssize_t rstride = sl->row_stride;
-                  Py_ssize_t coff = sl->col_offset;
-                  if (sl->dtype_code == DT_FLOAT32) {
-                    float *fout = (float *)dst_base;
-                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
-                      const uint8_t *srow = raw + lpos + r * rlen * 4;
-                      for (Py_ssize_t c = 0; c < rlen; c++) {
-                        float fv;
-                        memcpy(&fv, srow + c * 4, 4);
-                        fout[c * rstride + coff + r] = fv;
-                      }
-                    }
-                  } else {
-                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
-                      const uint8_t *srow = raw + lpos + r * rlen * 4;
-                      for (Py_ssize_t c = 0; c < rlen; c++) {
-                        float fv;
-                        memcpy(&fv, srow + c * 4, 4);
-                        store_float_at(dst_base, sl->dtype_code,
-                                       c * rstride + coff + r, fv);
-                      }
-                    }
-                  }
-                } else if (is_contig) {
-                  Py_ssize_t n_copy = sl->copy_rows * sl->row_len;
-                  if (sl->dtype_code == DT_FLOAT32) {
-                    if (sl->flags & SLOT_FLAG_WRAP_YAW) {
+                if (lpos + (Py_ssize_t)plen == vend) {
+                  if (plen != (uint64_t)total_expected * 4ULL) return ERR_COUNT_MISMATCH;
+                  if (sl->flags & SLOT_FLAG_DEINTERLEAVE_3) {
+                    Py_ssize_t n_triples = (sl->copy_rows * sl->row_len) / 3;
+                    float *d0 = (float *)(out_ptrs[sl->out_idx + 0] + sl->base_elem_offset * 4);
+                    float *d1 = (float *)(out_ptrs[sl->out_idx + 1] + sl->base_elem_offset * 4);
+                    float *d2 = (float *)(out_ptrs[sl->out_idx + 2] + sl->base_elem_offset * 4);
+                    deinterleave_3_f32(raw + lpos, d0, d1, d2, n_triples);
+                  } else if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
+                    Py_ssize_t rlen = sl->row_len;
+                    Py_ssize_t rstride = sl->row_stride;
+                    Py_ssize_t coff = sl->col_offset;
+                    if (sl->dtype_code == DT_FLOAT32) {
                       float *fout = (float *)dst_base;
-                      for (Py_ssize_t i = 0; i < n_copy; i++) {
-                        float fv;
-                        memcpy(&fv, raw + lpos + i * 4, 4);
-                        fout[i] = wrap_yaw_f32(fv);
-                      }
-                    } else if (n_copy > 0) {
-                      memcpy(dst_base, raw + lpos, (size_t)n_copy * 4);
-                    }
-                  } else {
-                    for (Py_ssize_t i = 0; i < n_copy; i++) {
-                      float fv;
-                      memcpy(&fv, raw + lpos + i * 4, 4);
-                      store_float_at(dst_base, sl->dtype_code, i, fv);
-                    }
-                  }
-                } else {
-                  Py_ssize_t rlen = sl->row_len;
-                  Py_ssize_t rbytes = rlen * 4;
-                  if (sl->dtype_code == DT_FLOAT32 && (sl->flags & SLOT_FLAG_WRAP_YAW)) {
-                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
-                      const uint8_t *srow = raw + lpos + r * rbytes;
-                      float *drow = (float *)(dst_base + (r * sl->row_stride + sl->col_offset) * 4);
-                      for (Py_ssize_t c = 0; c < rlen; c++) {
-                        float fv;
-                        memcpy(&fv, srow + c * 4, 4);
-                        drow[c] = wrap_yaw_f32(fv);
-                      }
-                    }
-                  } else {
-                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
-                      const uint8_t *srow = raw + lpos + r * rbytes;
-                      uint8_t *drow = dst_base + (r * sl->row_stride + sl->col_offset) * sl->item_sz;
-                      if (sl->dtype_code == DT_FLOAT32) {
-                        if (rbytes > 0) memcpy(drow, srow, (size_t)rbytes);
-                      } else {
+                      for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                        const uint8_t *srow = raw + lpos + r * rlen * 4;
                         for (Py_ssize_t c = 0; c < rlen; c++) {
                           float fv;
                           memcpy(&fv, srow + c * 4, 4);
-                          store_float_at(drow, sl->dtype_code, c, fv);
+                          fout[c * rstride + coff + r] = fv;
+                        }
+                      }
+                    } else {
+                      for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                        const uint8_t *srow = raw + lpos + r * rlen * 4;
+                        for (Py_ssize_t c = 0; c < rlen; c++) {
+                          float fv;
+                          memcpy(&fv, srow + c * 4, 4);
+                          store_float_at(dst_base, sl->dtype_code,
+                                         c * rstride + coff + r, fv);
+                        }
+                      }
+                    }
+                  } else if (is_contig) {
+                    Py_ssize_t n_copy = sl->copy_rows * sl->row_len;
+                    if (sl->dtype_code == DT_FLOAT32) {
+                      if (sl->flags & SLOT_FLAG_WRAP_YAW) {
+                        wrap_yaw_f32_array(raw + lpos, (float *)dst_base, n_copy);
+                      } else if (n_copy > 0) {
+                        memcpy(dst_base, raw + lpos, (size_t)n_copy * 4);
+                      }
+                    } else {
+                      for (Py_ssize_t i = 0; i < n_copy; i++) {
+                        float fv;
+                        memcpy(&fv, raw + lpos + i * 4, 4);
+                        store_float_at(dst_base, sl->dtype_code, i, fv);
+                      }
+                    }
+                  } else {
+                    Py_ssize_t rlen = sl->row_len;
+                    Py_ssize_t rbytes = rlen * 4;
+                    if (sl->dtype_code == DT_FLOAT32 && (sl->flags & SLOT_FLAG_WRAP_YAW)) {
+                      for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                        const uint8_t *srow = raw + lpos + r * rbytes;
+                        float *drow = (float *)(dst_base + (r * sl->row_stride + sl->col_offset) * 4);
+                        wrap_yaw_f32_array(srow, drow, rlen);
+                      }
+                    } else {
+                      for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                        const uint8_t *srow = raw + lpos + r * rbytes;
+                        uint8_t *drow = dst_base + (r * sl->row_stride + sl->col_offset) * sl->item_sz;
+                        if (sl->dtype_code == DT_FLOAT32) {
+                          if (rbytes > 0) memcpy(drow, srow, (size_t)rbytes);
+                        } else {
+                          for (Py_ssize_t c = 0; c < rlen; c++) {
+                            float fv;
+                            memcpy(&fv, srow + c * 4, 4);
+                            store_float_at(drow, sl->dtype_code, c, fv);
+                          }
                         }
                       }
                     }
                   }
+                  parsed_ok = 1;
                 }
-                parsed_ok = 1;
-              } else if (lwire == 5) {  /* unpacked float32 */
+              }
+              if (!parsed_ok) {  /* multi-chunk packed and/or unpacked float32 */
                 lpos = vpos;
                 Py_ssize_t idx = 0;
                 while (lpos < vend) {
-                  uint64_t dummy;
-                  if (read_varint(raw, vend, &lpos, &dummy) < 0 || vend - lpos < 4) {
-                    return ERR_CORRUPT;
+                  uint64_t ctag;
+                  if (read_varint(raw, vend, &lpos, &ctag) < 0) return ERR_CORRUPT;
+                  uint64_t cfield = ctag >> 3;
+                  uint64_t cwire = ctag & 7;
+                  Py_ssize_t n_in_chunk = 0;
+                  if (cfield == 1 && cwire == 2) {
+                    uint64_t cplen;
+                    if (read_varint(raw, vend, &lpos, &cplen) < 0) return ERR_CORRUPT;
+                    if (cplen > (uint64_t)(vend - lpos) || (cplen & 3ULL) != 0) return ERR_CORRUPT;
+                    n_in_chunk = (Py_ssize_t)(cplen >> 2);
+                  } else if (cfield == 1 && cwire == 5) {
+                    if (vend - lpos < 4) return ERR_CORRUPT;
+                    n_in_chunk = 1;
+                  } else {
+                    if (skip_field(raw, vend, &lpos, cwire) < 0) return ERR_CORRUPT;
+                    continue;
                   }
-                  if (idx >= total_expected) return ERR_COUNT_MISMATCH;
-                  float fv;
-                  memcpy(&fv, raw + lpos, 4);
-                  lpos += 4;
-                  if (sl->dtype_code == DT_FLOAT32 && (sl->flags & SLOT_FLAG_WRAP_YAW)) {
-                    fv = wrap_yaw_f32(fv);
-                  }
-                  if (sl->flags & SLOT_FLAG_DEINTERLEAVE_3) {
-                    if (idx < sl->copy_rows * sl->row_len) {
-                      Py_ssize_t ch = idx % 3;
-                      Py_ssize_t ti = idx / 3;
-                      float *df = (float *)(out_ptrs[sl->out_idx + ch] + sl->base_elem_offset * 4);
-                      df[ti] = fv;
+                  for (Py_ssize_t k = 0; k < n_in_chunk; k++) {
+                    if (idx >= total_expected) return ERR_COUNT_MISMATCH;
+                    float fv;
+                    memcpy(&fv, raw + lpos, 4);
+                    lpos += 4;
+                    if (sl->dtype_code == DT_FLOAT32 && (sl->flags & SLOT_FLAG_WRAP_YAW)) {
+                      fv = wrap_yaw_f32(fv);
                     }
-                  } else if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
-                    if (sl->row_len > 0) {
+                    if (sl->flags & SLOT_FLAG_DEINTERLEAVE_3) {
+                      if (idx < sl->copy_rows * sl->row_len) {
+                        Py_ssize_t ch = idx % 3;
+                        Py_ssize_t ti = idx / 3;
+                        float *df = (float *)(out_ptrs[sl->out_idx + ch] + sl->base_elem_offset * 4);
+                        df[ti] = fv;
+                      }
+                    } else if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
+                      if (sl->row_len > 0) {
+                        Py_ssize_t r = idx / sl->row_len;
+                        Py_ssize_t c = idx % sl->row_len;
+                        if (r < sl->copy_rows) {
+                          store_float_at(dst_base, sl->dtype_code,
+                                         c * sl->row_stride + sl->col_offset + r, fv);
+                        }
+                      }
+                    } else if (is_contig) {
+                      if (idx < sl->copy_rows * sl->row_len) {
+                        store_float_at(dst_base, sl->dtype_code, idx, fv);
+                      }
+                    } else if (sl->row_len > 0) {
                       Py_ssize_t r = idx / sl->row_len;
                       Py_ssize_t c = idx % sl->row_len;
                       if (r < sl->copy_rows) {
                         store_float_at(dst_base, sl->dtype_code,
-                                       c * sl->row_stride + sl->col_offset + r, fv);
+                                       r * sl->row_stride + sl->col_offset + c, fv);
                       }
                     }
-                  } else if (is_contig) {
-                    if (idx < sl->copy_rows * sl->row_len) {
-                      store_float_at(dst_base, sl->dtype_code, idx, fv);
-                    }
-                  } else if (sl->row_len > 0) {
-                    Py_ssize_t r = idx / sl->row_len;
-                    Py_ssize_t c = idx % sl->row_len;
-                    if (r < sl->copy_rows) {
-                      store_float_at(dst_base, sl->dtype_code,
-                                     r * sl->row_stride + sl->col_offset + c, fv);
-                    }
+                    idx++;
                   }
-                  idx++;
                 }
                 if (idx != total_expected) return ERR_COUNT_MISMATCH;
                 parsed_ok = 1;
@@ -1261,79 +1348,107 @@ static inline int parse_single_record(
             } else {
               uint64_t ltag;
               if (read_varint(raw, vend, &lpos, &ltag) < 0) return ERR_CORRUPT;
+              uint64_t lfield = ltag >> 3;
               uint64_t lwire = ltag & 7;
-              if (lwire == 2) {  /* packed varint int64 */
+              if (lfield == 1 && lwire == 2) {  /* packed varint int64 */
                 uint64_t plen;
                 if (read_varint(raw, vend, &lpos, &plen) < 0) return ERR_CORRUPT;
                 if (plen > (uint64_t)(vend - lpos)) return ERR_CORRUPT;
                 Py_ssize_t pend = lpos + (Py_ssize_t)plen;
-                if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
-                  Py_ssize_t rlen = sl->row_len;
-                  Py_ssize_t rstride = sl->row_stride;
-                  Py_ssize_t coff = sl->col_offset;
-                  for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
-                    for (Py_ssize_t c = 0; c < rlen; c++) {
-                      uint64_t v = 0;
-                      if (lpos >= pend) return ERR_COUNT_MISMATCH;
-                      if (read_varint(raw, pend, &lpos, &v) < 0) return ERR_CORRUPT;
-                      store_int_at(dst_base, sl->dtype_code,
-                                   c * rstride + coff + r, v);
+                if (pend == vend) {
+                  if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
+                    Py_ssize_t rlen = sl->row_len;
+                    Py_ssize_t rstride = sl->row_stride;
+                    Py_ssize_t coff = sl->col_offset;
+#define TRANSPOSE_PACKED_ROWS(CTYPE, DCODE)                                     \
+  do {                                                                          \
+    CTYPE *tout = (CTYPE *)dst_base;                                            \
+    CTYPE row_buf[64];                                                          \
+    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {                            \
+      for (Py_ssize_t c = 0; c < rlen; ) {                                      \
+        Py_ssize_t chunk = (rlen - c > 64) ? 64 : (rlen - c);                   \
+        int rc = decode_n_packed_int64(raw, &lpos, pend, row_buf, (DCODE), chunk); \
+        if (rc < 0) return rc;                                                  \
+        for (Py_ssize_t j = 0; j < chunk; j++) {                                \
+          tout[(c + j) * rstride + coff + r] = row_buf[j];                      \
+        }                                                                       \
+        c += chunk;                                                             \
+      }                                                                         \
+    }                                                                           \
+  } while (0)
+                    if (sl->dtype_code == DT_INT32) {
+                      TRANSPOSE_PACKED_ROWS(int32_t, DT_INT32);
+                    } else if (sl->dtype_code == DT_BOOL) {
+                      TRANSPOSE_PACKED_ROWS(uint8_t, DT_BOOL);
+                    } else if (sl->dtype_code == DT_INT64) {
+                      TRANSPOSE_PACKED_ROWS(int64_t, DT_INT64);
+                    } else {
+                      for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                        for (Py_ssize_t c = 0; c < rlen; c++) {
+                          uint64_t v = 0;
+                          if (lpos >= pend) return ERR_COUNT_MISMATCH;
+                          if (read_varint(raw, pend, &lpos, &v) < 0) return ERR_CORRUPT;
+                          store_int_at(dst_base, sl->dtype_code,
+                                       c * rstride + coff + r, v);
+                        }
+                      }
                     }
-                  }
-                  int rc = verify_remaining_varints(
-                      raw, lpos, pend, (sl->src_rows - sl->copy_rows) * rlen);
-                  if (rc < 0) return rc;
-                } else if (is_contig) {
-                  Py_ssize_t n_copy = sl->copy_rows * sl->row_len;
-                  int rc = decode_n_packed_int64(
-                      raw, &lpos, pend, dst_base, sl->dtype_code, n_copy);
-                  if (rc < 0) return rc;
-                  rc = verify_remaining_varints(
-                      raw, lpos, pend, total_expected - n_copy);
-                  if (rc < 0) return rc;
-                } else {
-                  Py_ssize_t rlen = sl->row_len;
-                  for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
-                    uint8_t *drow = dst_base + (r * sl->row_stride + sl->col_offset) * sl->item_sz;
+#undef TRANSPOSE_PACKED_ROWS
+                    int rc = verify_remaining_varints(
+                        raw, lpos, pend, (sl->src_rows - sl->copy_rows) * rlen);
+                    if (rc < 0) return rc;
+                  } else if (is_contig) {
+                    Py_ssize_t n_copy = sl->copy_rows * sl->row_len;
                     int rc = decode_n_packed_int64(
-                        raw, &lpos, pend, drow, sl->dtype_code, rlen);
+                        raw, &lpos, pend, dst_base, sl->dtype_code, n_copy);
+                    if (rc < 0) return rc;
+                    rc = verify_remaining_varints(
+                        raw, lpos, pend, total_expected - n_copy);
+                    if (rc < 0) return rc;
+                  } else {
+                    Py_ssize_t rlen = sl->row_len;
+                    for (Py_ssize_t r = 0; r < sl->copy_rows; r++) {
+                      uint8_t *drow = dst_base + (r * sl->row_stride + sl->col_offset) * sl->item_sz;
+                      int rc = decode_n_packed_int64(
+                          raw, &lpos, pend, drow, sl->dtype_code, rlen);
+                      if (rc < 0) return rc;
+                    }
+                    int rc = verify_remaining_varints(
+                        raw, lpos, pend, (sl->src_rows - sl->copy_rows) * rlen);
                     if (rc < 0) return rc;
                   }
-                  int rc = verify_remaining_varints(
-                      raw, lpos, pend, (sl->src_rows - sl->copy_rows) * rlen);
-                  if (rc < 0) return rc;
+                  parsed_ok = 1;
                 }
-                parsed_ok = 1;
-              } else if (lwire == 0) {  /* unpacked varint int64 */
+              }
+              if (!parsed_ok) {  /* multi-chunk packed and/or unpacked varint int64 */
                 lpos = vpos;
                 Py_ssize_t idx = 0;
                 while (lpos < vend) {
-                  uint64_t dummy, val;
-                  if (read_varint(raw, vend, &lpos, &dummy) < 0) return ERR_CORRUPT;
-                  if (read_varint(raw, vend, &lpos, &val) < 0) return ERR_CORRUPT;
-                  if (idx >= total_expected) return ERR_COUNT_MISMATCH;
-                  if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
-                    if (sl->row_len > 0) {
-                      Py_ssize_t r = idx / sl->row_len;
-                      Py_ssize_t c = idx % sl->row_len;
-                      if (r < sl->copy_rows) {
-                        store_int_at(dst_base, sl->dtype_code,
-                                     c * sl->row_stride + sl->col_offset + r, val);
-                      }
+                  uint64_t ctag;
+                  if (read_varint(raw, vend, &lpos, &ctag) < 0) return ERR_CORRUPT;
+                  uint64_t cfield = ctag >> 3;
+                  uint64_t cwire = ctag & 7;
+                  if (cfield == 1 && cwire == 2) {
+                    uint64_t cplen;
+                    if (read_varint(raw, vend, &lpos, &cplen) < 0) return ERR_CORRUPT;
+                    if (cplen > (uint64_t)(vend - lpos)) return ERR_CORRUPT;
+                    Py_ssize_t cend = lpos + (Py_ssize_t)cplen;
+                    while (lpos < cend) {
+                      uint64_t val;
+                      if (read_varint(raw, cend, &lpos, &val) < 0) return ERR_CORRUPT;
+                      if (idx >= total_expected) return ERR_COUNT_MISMATCH;
+                      store_slot_int(sl, dst_base, is_contig, idx, val);
+                      idx++;
                     }
-                  } else if (is_contig) {
-                    if (idx < sl->copy_rows * sl->row_len) {
-                      store_int_at(dst_base, sl->dtype_code, idx, val);
-                    }
-                  } else if (sl->row_len > 0) {
-                    Py_ssize_t r = idx / sl->row_len;
-                    Py_ssize_t c = idx % sl->row_len;
-                    if (r < sl->copy_rows) {
-                      store_int_at(dst_base, sl->dtype_code,
-                                   r * sl->row_stride + sl->col_offset + c, val);
-                    }
+                  } else if (cfield == 1 && cwire == 0) {
+                    uint64_t val;
+                    if (read_varint(raw, vend, &lpos, &val) < 0) return ERR_CORRUPT;
+                    if (idx >= total_expected) return ERR_COUNT_MISMATCH;
+                    store_slot_int(sl, dst_base, is_contig, idx, val);
+                    idx++;
+                  } else {
+                    if (skip_field(raw, vend, &lpos, cwire) < 0) return ERR_CORRUPT;
                   }
-                  idx++;
                 }
                 if (idx != total_expected) return ERR_COUNT_MISMATCH;
                 parsed_ok = 1;
@@ -1346,10 +1461,7 @@ static inline int parse_single_record(
         }
 
         if (parsed_ok) {
-          if (!found_flags[slot_i]) {
-            found_flags[slot_i] = 1;
-            remaining--;
-          }
+          found_flags[slot_i] = 1;
         }
       }
     } else {
@@ -1476,18 +1588,11 @@ static PyObject *py_parse_records_into(PyObject *self, PyObject *args) {
             goto cleanup;
           }
         }
-      } else if (sl->flags & SLOT_FLAG_TRANSPOSE_2D) {
-        Py_ssize_t end_elem = sl->base_elem_offset +
-            (sl->row_len - 1) * sl->row_stride + sl->col_offset + sl->copy_rows;
-        Py_ssize_t cap_bytes = (batch_size == 0) ? dst_bufs[sl->out_idx].len
-                                                 : dst_strides[sl->out_idx];
-        if (end_elem * sl->item_sz > cap_bytes) {
-          PyErr_SetString(PyExc_ValueError, "destination buffer too small for transpose2d slot");
-          goto cleanup;
-        }
       } else {
+        Py_ssize_t outer = (sl->flags & SLOT_FLAG_TRANSPOSE_2D) ? sl->row_len : sl->copy_rows;
+        Py_ssize_t inner = (sl->flags & SLOT_FLAG_TRANSPOSE_2D) ? sl->copy_rows : sl->row_len;
         Py_ssize_t end_elem = sl->base_elem_offset +
-            (sl->copy_rows - 1) * sl->row_stride + sl->col_offset + sl->row_len;
+            (outer - 1) * sl->row_stride + sl->col_offset + inner;
         Py_ssize_t cap_bytes = (batch_size == 0) ? dst_bufs[sl->out_idx].len
                                                  : dst_strides[sl->out_idx];
         if (end_elem * sl->item_sz > cap_bytes) {
@@ -1596,6 +1701,8 @@ PyMODINIT_FUNC PyInit__proto_wire_c(void) {
 #if WAYMAX_HAVE_X86_AVX2_DISPATCH
   __builtin_cpu_init();
   g_has_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
+  g_has_avx512f = __builtin_cpu_supports("avx512f") ? 1 : 0;
+  g_has_bmi2 = __builtin_cpu_supports("bmi2") ? 1 : 0;
 #endif
   return PyModule_Create(&protowiremodule);
 }

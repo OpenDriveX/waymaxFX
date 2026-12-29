@@ -139,175 +139,66 @@ def _get_features_description_cached(
     )
 
   FixedLenFeature = tfrecord.FixedLenFeature
-
-  roadgraph_features = {
-      'roadgraph_samples/dir': FixedLenFeature(
-          [max_num_rg_points, 3], np.float32, default_value=None
-      ),
-      'roadgraph_samples/id': FixedLenFeature(
-          [max_num_rg_points, 1], np.int64, default_value=None
-      ),
-      'roadgraph_samples/type': FixedLenFeature(
-          [max_num_rg_points, 1], np.int64, default_value=None
-      ),
-      'roadgraph_samples/valid': FixedLenFeature(
-          [max_num_rg_points, 1], np.int64, default_value=None
-      ),
-      'roadgraph_samples/xyz': FixedLenFeature(
-          [max_num_rg_points, 3], np.float32, default_value=None
-      ),
+  features_description: dict[str, tfrecord.FixedLenFeature] = {
+      'roadgraph_samples/dir': FixedLenFeature([max_num_rg_points, 3], np.float32),
+      'roadgraph_samples/id': FixedLenFeature([max_num_rg_points, 1], np.int64),
+      'roadgraph_samples/type': FixedLenFeature([max_num_rg_points, 1], np.int64),
+      'roadgraph_samples/valid': FixedLenFeature([max_num_rg_points, 1], np.int64),
+      'roadgraph_samples/xyz': FixedLenFeature([max_num_rg_points, 3], np.float32),
   }
-
-  state_features = {
-      'state/id': FixedLenFeature(
-          [max_num_objects], np.float32, default_value=None
-      ),
-      'state/type': FixedLenFeature(
-          [max_num_objects], np.float32, default_value=None
-      ),
-      'state/is_sdc': FixedLenFeature(
-          [max_num_objects], np.int64, default_value=None
-      ),
-      'state/tracks_to_predict': FixedLenFeature(
-          [max_num_objects], np.int64, default_value=None
-      ),
-      'state/objects_of_interest': FixedLenFeature(
-          [max_num_objects], np.int64, default_value=None
-      ),
-  }
-  num_timesteps = {'past': 10, 'current': 1, 'future': 80}
-  for time_key in ['past', 'current', 'future']:
-    steps_to_extract = num_timesteps[time_key]
-    state_time_features = {
-        f'state/{time_key}/bbox_yaw': FixedLenFeature(
-            [max_num_objects, steps_to_extract], np.float32, default_value=None
-        ),
-        f'state/{time_key}/height': FixedLenFeature(
-            [max_num_objects, steps_to_extract], np.float32, default_value=None
-        ),
-        f'state/{time_key}/length': FixedLenFeature(
-            [max_num_objects, steps_to_extract], np.float32, default_value=None
-        ),
-        f'state/{time_key}/timestamp_micros': FixedLenFeature(
-            [max_num_objects, steps_to_extract], np.int64, default_value=None
-        ),
-        f'state/{time_key}/valid': FixedLenFeature(
-            [max_num_objects, steps_to_extract], np.int64, default_value=None
-        ),
-        f'state/{time_key}/vel_yaw': FixedLenFeature(
-            [max_num_objects, steps_to_extract], np.float32, default_value=None
-        ),
-        f'state/{time_key}/speed': FixedLenFeature(
-            [max_num_objects, steps_to_extract], np.float32, default_value=None
-        ),
-        f'state/{time_key}/velocity_x': FixedLenFeature(
-            [max_num_objects, steps_to_extract], np.float32, default_value=None
-        ),
-        f'state/{time_key}/velocity_y': FixedLenFeature(
-            [max_num_objects, steps_to_extract], np.float32, default_value=None
-        ),
-        f'state/{time_key}/width': FixedLenFeature(
-            [max_num_objects, steps_to_extract], np.float32, default_value=None
-        ),
-        f'state/{time_key}/x': FixedLenFeature(
-            [max_num_objects, steps_to_extract], np.float32, default_value=None
-        ),
-        f'state/{time_key}/y': FixedLenFeature(
-            [max_num_objects, steps_to_extract], np.float32, default_value=None
-        ),
-        f'state/{time_key}/z': FixedLenFeature(
-            [max_num_objects, steps_to_extract], np.float32, default_value=None
-        ),
-    }
-    state_features.update(state_time_features)
-
-  traffic_light_features = {
-      'traffic_light_state/current/state': FixedLenFeature(
-          [1, num_tls], np.int64, default_value=None
-      ),
-      'traffic_light_state/current/valid': FixedLenFeature(
-          [1, num_tls], np.int64, default_value=None
-      ),
-      'traffic_light_state/current/id': FixedLenFeature(
-          [1, num_tls], np.int64, default_value=None
-      ),
-      'traffic_light_state/current/x': FixedLenFeature(
-          [1, num_tls], np.float32, default_value=None
-      ),
-      'traffic_light_state/current/y': FixedLenFeature(
-          [1, num_tls], np.float32, default_value=None
-      ),
-      'traffic_light_state/current/z': FixedLenFeature(
-          [1, num_tls], np.float32, default_value=None
-      ),
-      'traffic_light_state/current/timestamp_micros': FixedLenFeature(
-          [1], np.int64, default_value=None
-      ),
-      'traffic_light_state/past/state': FixedLenFeature(
-          [10, num_tls], np.int64, default_value=None
-      ),
-      'traffic_light_state/past/valid': FixedLenFeature(
-          [10, num_tls], np.int64, default_value=None
-      ),
-      'traffic_light_state/past/id': FixedLenFeature(
-          [10, num_tls], np.int64, default_value=None
-      ),
-      'traffic_light_state/past/x': FixedLenFeature(
-          [10, num_tls], np.float32, default_value=None
-      ),
-      'traffic_light_state/past/y': FixedLenFeature(
-          [10, num_tls], np.float32, default_value=None
-      ),
-      'traffic_light_state/past/z': FixedLenFeature(
-          [10, num_tls], np.float32, default_value=None
-      ),
-      'traffic_light_state/past/timestamp_micros': FixedLenFeature(
-          [10], np.int64, default_value=None
-      ),
-      'traffic_light_state/future/state': FixedLenFeature(
-          [80, num_tls], np.int64, default_value=None
-      ),
-      'traffic_light_state/future/valid': FixedLenFeature(
-          [80, num_tls], np.int64, default_value=None
-      ),
-      'traffic_light_state/future/id': FixedLenFeature(
-          [80, num_tls], np.int64, default_value=None
-      ),
-      'traffic_light_state/future/x': FixedLenFeature(
-          [80, num_tls], np.float32, default_value=None
-      ),
-      'traffic_light_state/future/y': FixedLenFeature(
-          [80, num_tls], np.float32, default_value=None
-      ),
-      'traffic_light_state/future/z': FixedLenFeature(
-          [80, num_tls], np.float32, default_value=None
-      ),
-      'traffic_light_state/future/timestamp_micros': FixedLenFeature(
-          [80], np.int64, default_value=None
-      ),
-  }
-  features_description: dict[str, tfrecord.FixedLenFeature] = {}
-  features_description.update(roadgraph_features)
   if include_sdc_paths:
     features_description.update({
-        'path_samples/xyz': FixedLenFeature(
-            [num_paths, num_points_per_path, 3], np.float32, default_value=None
-        ),
-        'path_samples/valid': FixedLenFeature(
-            [num_paths, num_points_per_path], np.int64, default_value=None
-        ),
-        'path_samples/id': FixedLenFeature(
-            [num_paths, num_points_per_path], np.int64, default_value=None
-        ),
-        'path_samples/arc_length': FixedLenFeature(
-            [num_paths, num_points_per_path], np.float32, default_value=None
-        ),
-        'path_samples/on_route': FixedLenFeature(
-            [num_paths, 1], np.int64, default_value=None
-        ),
+        'path_samples/xyz': FixedLenFeature([num_paths, num_points_per_path, 3], np.float32),
+        'path_samples/valid': FixedLenFeature([num_paths, num_points_per_path], np.int64),
+        'path_samples/id': FixedLenFeature([num_paths, num_points_per_path], np.int64),
+        'path_samples/arc_length': FixedLenFeature([num_paths, num_points_per_path], np.float32),
+        'path_samples/on_route': FixedLenFeature([num_paths, 1], np.int64),
     })
-  features_description.update(state_features)
-  features_description.update(traffic_light_features)
+
+  for key, dt in (
+      ('id', np.float32),
+      ('type', np.float32),
+      ('is_sdc', np.int64),
+      ('tracks_to_predict', np.int64),
+      ('objects_of_interest', np.int64),
+  ):
+    features_description[f'state/{key}'] = FixedLenFeature([max_num_objects], dt)
+
+  state_time_specs = (
+      ('bbox_yaw', np.float32),
+      ('height', np.float32),
+      ('length', np.float32),
+      ('timestamp_micros', np.int64),
+      ('valid', np.int64),
+      ('vel_yaw', np.float32),
+      ('speed', np.float32),
+      ('velocity_x', np.float32),
+      ('velocity_y', np.float32),
+      ('width', np.float32),
+      ('x', np.float32),
+      ('y', np.float32),
+      ('z', np.float32),
+  )
+  tl_specs = (
+      ('state', np.int64),
+      ('valid', np.int64),
+      ('id', np.int64),
+      ('x', np.float32),
+      ('y', np.float32),
+      ('z', np.float32),
+  )
+  for time_key, n_steps in (('past', 10), ('current', 1), ('future', 80)):
+    for fname, dt in state_time_specs:
+      features_description[f'state/{time_key}/{fname}'] = FixedLenFeature(
+          [max_num_objects, n_steps], dt
+      )
+    for fname, dt in tl_specs:
+      features_description[f'traffic_light_state/{time_key}/{fname}'] = FixedLenFeature(
+          [n_steps, num_tls], dt
+      )
+    features_description[f'traffic_light_state/{time_key}/timestamp_micros'] = FixedLenFeature(
+        [n_steps], np.int64
+    )
   return tuple(features_description.items())
 
 

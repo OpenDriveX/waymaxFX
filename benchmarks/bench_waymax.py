@@ -111,7 +111,7 @@ def run_benchmark(
     }
 
 
-def main():
+def build_arg_parser() -> argparse.ArgumentParser:
   parser = argparse.ArgumentParser()
   parser.add_argument('--data', default=test_utils.ROUTE_DATA_PATH)
   parser.add_argument('--batch-size', type=int, default=16)
@@ -121,7 +121,36 @@ def main():
       type=int,
       default=test_utils.ROUTE_NUM_POINTS_PER_PATH,
   )
-  args = parser.parse_args()
+  parser.add_argument(
+      '--trackio',
+      action='store_true',
+      default=False,
+      help='Opt-in local-only Trackio evaluation summary logging (default: off).',
+  )
+  parser.add_argument(
+      '--trackio-dir',
+      type=str,
+      default=None,
+      help='Local directory for Trackio SQLite storage.',
+  )
+  parser.add_argument(
+      '--trackio-project',
+      type=str,
+      default='waymaxfx-eval',
+      help='Local Trackio project name (default: waymaxfx-eval).',
+  )
+  parser.add_argument(
+      '--trackio-run-name',
+      type=str,
+      default=None,
+      help='Optional local Trackio run name.',
+  )
+  return parser
+
+
+def main(argv: list[str] | None = None):
+  parser = build_arg_parser()
+  args = parser.parse_args(argv)
   out = {
       'algo_exact': run_benchmark(
           args.data,
@@ -139,6 +168,23 @@ def main():
       ),
   }
   print(json.dumps(out, indent=2))
+  if args.trackio:
+    from waymax.tracking import log_eval_summary_trackio
+
+    log_eval_summary_trackio(
+        out,
+        enabled=True,
+        project=args.trackio_project,
+        run_name=args.trackio_run_name,
+        trackio_dir=args.trackio_dir,
+        config={
+            'benchmark': 'bench_waymax',
+            'data': args.data,
+            'batch_size': args.batch_size,
+            'num_paths': args.num_paths,
+            'num_points_per_path': args.num_points_per_path,
+        },
+    )
 
 
 if __name__ == '__main__':

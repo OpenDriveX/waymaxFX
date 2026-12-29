@@ -46,6 +46,22 @@ class DataOperationsTest(test_utils.TestCase):
     ]
     self.assertAllClose(out, exp)
 
+  def test_update_by_slice_in_dim_batched_inputs_idx_with_scalar_updates_idx(
+      self,
+  ):
+    inputs = jnp.arange(12).reshape((2, 6))
+    updates = jnp.array([[100, 101], [200, 201]])
+    out = operations.update_by_slice_in_dim(
+        inputs,
+        updates,
+        inputs_start_idx=jnp.array([1, 3]),
+        updates_start_idx=0,
+        slice_size=2,
+        axis=-1,
+    )
+    exp = jnp.array([[0, 100, 101, 3, 4, 5], [6, 7, 8, 200, 201, 11]])
+    self.assertAllClose(out, exp)
+
   def test_update_by_mask_works_properly(self):
     inputs = {'one': jnp.arange(8), 'two': jnp.arange(9, 17)}
     updates = {

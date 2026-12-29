@@ -11,6 +11,7 @@ import jax
 import numpy as np
 from jax import numpy as jnp
 
+from waymax import _cuda_kernels as _ck
 from waymax import datatypes
 from waymax.agents.waypoint_following_agent import (
   _DEFAULT_LEAD_DISTANCE,
@@ -146,149 +147,182 @@ class IDMRoutePolicy(WaypointFollowingPolicy):
 
       num_pts = max(0, int(self.additional_headway_points))
       dist = float(self.additional_lookahead_distance)
-      spacings = jnp.linspace(0.0, dist, num=num_pts + 1, endpoint=True)
-      inf_k = jnp.int32(num_pts + 1)
-
-      xa = x[..., :, jnp.newaxis]
-      ya = y[..., :, jnp.newaxis]
-      hla = hl[..., :, jnp.newaxis]
-      hwa = hw[..., :, jnp.newaxis]
-      ca = c_yaw[..., :, jnp.newaxis]
-      sa = s_yaw[..., :, jnp.newaxis]
-      xb = x[..., jnp.newaxis, :]
-      yb = y[..., jnp.newaxis, :]
-      hlb = hl[..., jnp.newaxis, :]
-      hwb = hw[..., jnp.newaxis, :]
-      cb = c_yaw[..., jnp.newaxis, :]
-      sb = s_yaw[..., jnp.newaxis, :]
-
-      r_cc = jnp.abs(ca * cb + sa * sb)
-      r_cs = jnp.abs(ca * sb - sa * cb)
-      ra1 = hla + hlb * r_cc + hwb * r_cs
-      ra2 = hwa + hlb * r_cs + hwb * r_cc
-      rb1 = hlb + hla * r_cc + hwa * r_cs
-      rb2 = hwb + hla * r_cs + hwa * r_cc
-
-      self_mask = jnp.eye(num_obj, dtype=jnp.bool_)
-      pair_valid = (
-          valid[..., :, jnp.newaxis]
-          & valid[..., jnp.newaxis, :]
-          & ~self_mask
-          & (hla > 0.0)
-          & (hwa > 0.0)
-          & (hlb > 0.0)
-          & (hwb > 0.0)
-      )
-      sp_b = jnp.broadcast_to(speed[..., jnp.newaxis, :], pair_valid.shape)
-
-      if num_pts <= 32:
-        k_first = jnp.full(pair_valid.shape, inf_k, dtype=jnp.int32)
-        for k in range(num_pts + 1):
-          if k == 0:
-            xk = xa
-            yk = ya
-          else:
-            sk_k = spacings[k]
-            xk = ca * sk_k + xa
-            yk = sa * sk_k + ya
-          dx = xb - xk
-          dy = yb - yk
-          ov = (
-              pair_valid
-              & (jnp.abs(dx * ca + dy * sa) < ra1)
-              & (jnp.abs(-dx * sa + dy * ca) < ra2)
-              & (jnp.abs(dx * cb + dy * sb) < rb1)
-              & (jnp.abs(-dx * sb + dy * cb) < rb2)
+      if (
+          num_obj <= 256
+          and all(
+              a.dtype == jnp.float32
+              for a in (
+                  x,
+                  y,
+                  obj_curr_traj.length,
+                  obj_curr_traj.width,
+                  yaw,
+                  speed,
+              )
           )
-          k_first = jnp.where((k_first == inf_k) & ov, jnp.int32(k), k_first)
-
-        # Single associative reduction over partner axis j computing both:
-        #   - k_min_dist: earliest colliding step across all valid partners
-        #   - (k_min_vel, lv_raw): earliest step with finite-speed collision and
-        #     the minimum finite partner speed at that step (matches upstream
-        #     _compute_lead_velocity even when an earlier partner has +inf speed).
-        sp_fin = jnp.isfinite(sp_b)
-        k_vel = jnp.where(sp_fin, k_first, inf_k)
-        v_cand = jnp.where(sp_fin & (k_first < inf_k), sp_b, jnp.inf)
-
-        def _combine_lead(a, b):
-          kd_a, kv_a, v_a = a
-          kd_b, kv_b, v_b = b
-          kd = jax.lax.min(kd_a, kd_b)
-          kv = jax.lax.min(kv_a, kv_b)
-          v = jnp.where(
-              kv_a < kv_b,
-              v_a,
-              jnp.where(kv_b < kv_a, v_b, jax.lax.min(v_a, v_b)),
+          and _ck.can_use_cuda_ffi(
+              x, y, obj_curr_traj.length, obj_curr_traj.width, yaw, speed
           )
-          return kd, kv, v
-
-        k_min_dist, k_min_vel, lead_vel_raw = jax.lax.reduce(
-            (k_first, k_vel, v_cand),
-            (inf_k, inf_k, jnp.float32(jnp.inf)),
-            _combine_lead,
-            (x.ndim,),
-        )
-        lead_vel = jnp.where(
-            (k_min_vel < inf_k) & jnp.isfinite(lead_vel_raw),
-            lead_vel_raw,
-            _DEFAULT_LEAD_VELOCITY,
+      ):
+        lead_dist, lead_vel = _ck.idm_lead_cuda(
+            x,
+            y,
+            obj_curr_traj.length[..., 0],
+            obj_curr_traj.width[..., 0],
+            yaw,
+            speed,
+            valid,
+            num_pts=num_pts,
+            lookahead_dist=dist,
         )
       else:
-        # Large-M fallback using lax.scan over k to keep compile times bounded
-        # while maintaining zero 4D allocations and exact FP32 SAT parity.
-        init_k = jnp.full(x.shape, inf_k, dtype=jnp.int32)
-        init_v = jnp.full(x.shape, jnp.inf, dtype=jnp.float32)
+        spacings = jnp.linspace(0.0, dist, num=num_pts + 1, endpoint=True)
+        inf_k = jnp.int32(num_pts + 1)
 
-        def _scan_k(carry, ks):
-          best_k, best_v = carry
-          k_idx, sk_k = ks
-          xk = jnp.where(k_idx == 0, xa, ca * sk_k + xa)
-          yk = jnp.where(k_idx == 0, ya, sa * sk_k + ya)
-          dx = xb - xk
-          dy = yb - yk
-          ov = (
+        xa = x[..., :, jnp.newaxis]
+        ya = y[..., :, jnp.newaxis]
+        hla = hl[..., :, jnp.newaxis]
+        hwa = hw[..., :, jnp.newaxis]
+        ca = c_yaw[..., :, jnp.newaxis]
+        sa = s_yaw[..., :, jnp.newaxis]
+        xb = x[..., jnp.newaxis, :]
+        yb = y[..., jnp.newaxis, :]
+        hlb = hl[..., jnp.newaxis, :]
+        hwb = hw[..., jnp.newaxis, :]
+        cb = c_yaw[..., jnp.newaxis, :]
+        sb = s_yaw[..., jnp.newaxis, :]
+
+        r_cc = jnp.abs(ca * cb + sa * sb)
+        r_cs = jnp.abs(ca * sb - sa * cb)
+        ra1 = hla + hlb * r_cc + hwb * r_cs
+        ra2 = hwa + hlb * r_cs + hwb * r_cc
+        rb1 = hlb + hla * r_cc + hwa * r_cs
+        rb2 = hwb + hla * r_cs + hwa * r_cc
+
+        self_mask = jnp.eye(num_obj, dtype=jnp.bool_)
+        pair_valid = (
+            valid[..., :, jnp.newaxis]
+            & valid[..., jnp.newaxis, :]
+            & ~self_mask
+            & (hla > 0.0)
+            & (hwa > 0.0)
+            & (hlb > 0.0)
+            & (hwb > 0.0)
+        )
+        sp_b = jnp.broadcast_to(speed[..., jnp.newaxis, :], pair_valid.shape)
+
+        def _step_sat(xk: jax.Array, yk: jax.Array) -> jax.Array:
+          dx, dy = xb - xk, yb - yk
+          return (
               pair_valid
               & (jnp.abs(dx * ca + dy * sa) < ra1)
               & (jnp.abs(-dx * sa + dy * ca) < ra2)
               & (jnp.abs(dx * cb + dy * sb) < rb1)
               & (jnp.abs(-dx * sb + dy * cb) < rb2)
           )
-          vel_k = jnp.where(ov, sp_b, jnp.inf)
-          any_k, min_v_k = jax.lax.reduce(
-              (ov, vel_k),
-              (jnp.bool_(False), jnp.float32(jnp.inf)),
-              lambda a, b: (
-                  jax.lax.bitwise_or(a[0], b[0]),
-                  jax.lax.min(a[1], b[1]),
-              ),
-              (x.ndim,),
-          )
-          best_k = jnp.where((best_k == inf_k) & any_k, k_idx, best_k)
-          best_v = jnp.where(
-              (~jnp.isfinite(best_v)) & jnp.isfinite(min_v_k), min_v_k, best_v
-          )
-          return (best_k, best_v), None
 
-        (k_min_dist, lead_vel_raw), _ = jax.lax.scan(
-            _scan_k,
-            (init_k, init_v),
-            (jnp.arange(num_pts + 1, dtype=jnp.int32), spacings),
-        )
-        lead_vel = jnp.where(
-            jnp.isfinite(lead_vel_raw), lead_vel_raw, _DEFAULT_LEAD_VELOCITY
-        )
+        if num_pts <= 32:
+          k_first = jnp.full(pair_valid.shape, inf_k, dtype=jnp.int32)
+          for k in range(num_pts + 1):
+            xk, yk = (xa, ya) if k == 0 else (ca * spacings[k] + xa, sa * spacings[k] + ya)
+            k_first = jnp.where((k_first == inf_k) & _step_sat(xk, yk), jnp.int32(k), k_first)
 
-      has_coll = k_min_dist < inf_k
-      k_safe = jnp.minimum(k_min_dist, jnp.int32(num_pts))
-      sk = spacings[k_safe]
-      fx = jnp.where(k_safe == 0, x, c_yaw * sk + x)
-      fy = jnp.where(k_safe == 0, y, s_yaw * sk + y)
-      dx_d = x - fx
-      dy_d = y - fy
-      lead_dist = jnp.where(
-          has_coll, jnp.sqrt(dx_d * dx_d + dy_d * dy_d), _DEFAULT_LEAD_DISTANCE
-      )
+          sp_fin = jnp.isfinite(speed)[..., jnp.newaxis, :]
+          k_vel = jnp.where(sp_fin, k_first, inf_k)
+          packed_k = (k_first << jnp.int32(8)) | k_vel
+          v_cand = jnp.broadcast_to(
+              jnp.where(sp_fin, speed[..., jnp.newaxis, :], jnp.inf),
+              pair_valid.shape,
+          )
+
+          def _combine_lead(a, b):
+            pa, v_a = a
+            pb, v_b = b
+            kd = jax.lax.min(pa >> jnp.int32(8), pb >> jnp.int32(8))
+            kv_a, kv_b = pa & jnp.int32(0xFF), pb & jnp.int32(0xFF)
+            kv = jax.lax.min(kv_a, kv_b)
+            v = jnp.where(
+                kv_a < kv_b, v_a, jnp.where(kv_b < kv_a, v_b, jax.lax.min(v_a, v_b))
+            )
+            return (kd << jnp.int32(8)) | kv, v
+
+          if _ck._has_ad_tracer((v_cand,)):
+            k_min_dist = jnp.min(k_first, axis=-1)
+            k_min_vel = jnp.min(k_vel, axis=-1)
+            lead_vel_raw = jnp.min(
+                jnp.where(
+                    k_vel == k_min_vel[..., jnp.newaxis],
+                    v_cand,
+                    jnp.asarray(jnp.inf, dtype=v_cand.dtype),
+                ),
+                axis=-1,
+            )
+          else:
+            init_packed = (inf_k << jnp.int32(8)) | inf_k
+            packed_res, lead_vel_raw = jax.lax.reduce(
+                (packed_k, v_cand),
+                (init_packed, jnp.asarray(jnp.inf, dtype=v_cand.dtype)),
+                _combine_lead,
+                (x.ndim,),
+            )
+            k_min_dist = packed_res >> jnp.int32(8)
+            k_min_vel = packed_res & jnp.int32(0xFF)
+          lead_vel = jnp.where(
+              (k_min_vel < inf_k) & jnp.isfinite(lead_vel_raw),
+              lead_vel_raw,
+              _DEFAULT_LEAD_VELOCITY,
+          )
+        else:
+          init_k = jnp.full(x.shape, inf_k, dtype=jnp.int32)
+          init_v = jnp.full(x.shape, jnp.inf, dtype=sp_b.dtype)
+
+          def _scan_k(carry, ks):
+            best_k, best_v = carry
+            k_idx, sk_k = ks
+            xk = jnp.where(k_idx == 0, xa, ca * sk_k + xa)
+            yk = jnp.where(k_idx == 0, ya, sa * sk_k + ya)
+            ov = _step_sat(xk, yk)
+            vel_k = jnp.where(ov & jnp.isfinite(sp_b), sp_b, jnp.inf)
+            if _ck._has_ad_tracer((vel_k,)):
+              any_k = jnp.any(ov, axis=-1)
+              min_v_k = jnp.min(vel_k, axis=-1)
+            else:
+              any_k, min_v_k = jax.lax.reduce(
+                  (ov, vel_k),
+                  (jnp.bool_(False), jnp.asarray(jnp.inf, dtype=vel_k.dtype)),
+                  lambda a, b: (
+                      jax.lax.bitwise_or(a[0], b[0]),
+                      jax.lax.min(a[1], b[1]),
+                  ),
+                  (x.ndim,),
+              )
+            best_k = jnp.where((best_k == inf_k) & any_k, k_idx, best_k)
+            best_v = jnp.where(
+                (~jnp.isfinite(best_v)) & jnp.isfinite(min_v_k), min_v_k, best_v
+            )
+            return (best_k, best_v), None
+
+          (k_min_dist, lead_vel_raw), _ = jax.lax.scan(
+              _scan_k,
+              (init_k, init_v),
+              (jnp.arange(num_pts + 1, dtype=jnp.int32), spacings),
+          )
+          lead_vel = jnp.where(
+              jnp.isfinite(lead_vel_raw), lead_vel_raw, _DEFAULT_LEAD_VELOCITY
+          )
+
+        has_coll = k_min_dist < inf_k
+        k_safe = jnp.minimum(k_min_dist, jnp.int32(num_pts))
+        sk = spacings[k_safe]
+        fx = jnp.where(k_safe == 0, x, c_yaw * sk + x)
+        fy = jnp.where(k_safe == 0, y, s_yaw * sk + y)
+        dx_d = x - fx
+        dy_d = y - fy
+        lead_dist = jnp.where(
+            has_coll,
+            jnp.sqrt(dx_d * dx_d + dy_d * dy_d),
+            _DEFAULT_LEAD_DISTANCE,
+        )
     else:
       # 1. Find the closest waypoint and slice the future from that waypoint.
       traj = _find_reference_traj_from_log_traj(

@@ -73,7 +73,9 @@ def generate_sharded_filenames(path: str) -> Sequence[str]:
   total number of shards. These files are collectively referred to by a
   sharded path filename@YYYYY.
   """
-  base_name, num_shards = path.split('@')
+  if '@' not in os.path.basename(path):
+    return [path]
+  base_name, num_shards = path.rsplit('@', 1)
   num_shards = int(num_shards)
   shard_width = max(5, int(math.log10(num_shards) + 1))
   format_str = base_name + '-%0' + str(shard_width) + 'd-of-%05d'
@@ -81,7 +83,7 @@ def generate_sharded_filenames(path: str) -> Sequence[str]:
 
 
 def tf_examples_dataset(
-    path: str,
+    path: str | Sequence[str],
     data_format: _config.DataFormat,
     preprocess_fn: Callable[[bytes], dict[str, np.ndarray]],
     shuffle_seed: int | None = None,
@@ -105,10 +107,15 @@ def tf_examples_dataset(
         'tf_data_service_address is not supported in zero-TensorFlow waymaxFX.'
     )
 
-  files_to_load = [path]
-  if '@' in os.path.basename(path):
-    files_to_load = list(generate_sharded_filenames(path))
-  if shuffle_seed:
+  if isinstance(path, (str, os.PathLike)):
+    raw_path = os.fspath(path)
+    if '@' in os.path.basename(raw_path):
+      files_to_load = list(generate_sharded_filenames(raw_path))
+    else:
+      files_to_load = [raw_path]
+  else:
+    files_to_load = [os.fspath(p) for p in path]
+  if shuffle_seed is not None:
     rng = random.Random(shuffle_seed)
     rng.shuffle(files_to_load)
 
@@ -192,6 +199,27 @@ def get_data_generator[T](
       scenario_host_bytes=scenario_host_bytes,
       use_cache=True,
   )
+  # When streaming large pinned host slabs to a discrete CUDA GPU, bound the
+  # host-side decoded queue so total in-flight slab triples stay within the
+  # pinned memory budget (avoiding repeated cudaHostRegister cold-pin storms
+  # and unpinned >40 MiB fallbacks at large batch sizes like B=256/512 while
+  # keeping full double/triple-buffered CPU-decode / PCIe-DMA overlap).
+  effective_dataset_prefetch = resolved_prefetch
+  if (
+      postprocess_fn is not None
+      and getattr(postprocess_fn, '_direct_assembler', False)
+      and not config.distributed
+      and batch_dims
+      and _pinned_host.is_cuda_gpu_active(jax.devices())
+  ):
+    est_batch_bytes = math.prod(batch_dims) * scenario_host_bytes
+    pin_budget = _pinned_host._compute_budget_bytes()
+    if pin_budget > 0 and est_batch_bytes > 64 * 1024 * 1024:
+      max_triples = max(2, int(pin_budget // est_batch_bytes))
+      # 1 triple in H2D + 1 decoding in producer -> queue holds at most max_triples - 2
+      effective_dataset_prefetch = max(
+          1, min(resolved_prefetch, max_triples - 2, 2)
+      )
 
   dataset = tf_examples_dataset(
       path=config.path,
@@ -207,7 +235,7 @@ def get_data_generator[T](
       tf_data_service_address=config.tf_data_service_address,
       batch_by_scenario=config.batch_by_scenario,
       num_workers=eff_num_workers,
-      prefetch_size=resolved_prefetch,
+      prefetch_size=effective_dataset_prefetch,
   )
 
   if postprocess_fn is None:
@@ -258,7 +286,10 @@ def get_data_generator[T](
         return postprocess_jit(ex), None
 
     use_async_postprocess = bool(getattr(postprocess_fn, '_mode_invariant', False))
-    is_discrete_accelerator = jax.devices()[0].platform in ('gpu', 'tpu')
+    active_devices = jax.devices()
+    is_discrete_accelerator = (
+        bool(active_devices) and active_devices[0].platform in ('gpu', 'tpu')
+    )
     if not use_async_postprocess or not is_discrete_accelerator:
       # On CPU and unified-memory non-GPU/TPU backends (e.g. Metal):
       # (1) zero-copy arrays directly alias their host buffers, so host buffer

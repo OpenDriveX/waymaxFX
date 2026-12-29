@@ -19,6 +19,7 @@ from collections.abc import Callable
 import jax
 from jax import numpy as jnp
 
+from waymax import _cuda_kernels as _ck
 from waymax import datatypes
 from waymax.agents import sim_agent
 from waymax.utils import checks as _wm_checks
@@ -253,6 +254,27 @@ def _project_to_a_trajectory(
   # and avoids nested vmap overhead.
   qx = xy[..., 0]  # (..., 1)
   qy = xy[..., 1]  # (..., 1)
+  if (
+      all(
+          a.dtype == jnp.float32
+          for a in (qx, qy, traj.x, traj.y, traj.yaw)
+      )
+      and _ck.can_use_cuda_ffi(qx, qy, traj.x, traj.y, traj.yaw)
+  ):
+    px, py, pyaw, preached = _ck.project_traj_cuda(
+        qx[..., 0],
+        qy[..., 0],
+        traj.x,
+        traj.y,
+        traj.yaw,
+        traj.valid,
+        extrapolate_traj=extrapolate_traj,
+    )
+    return (
+        jnp.stack([px[..., jnp.newaxis], py[..., jnp.newaxis]], axis=-1),
+        pyaw[..., jnp.newaxis],
+        preached[..., jnp.newaxis],
+    )
   dx = traj.x - qx
   dy = traj.y - qy
   sq_dist = jnp.where(traj.valid, dx * dx + dy * dy, jnp.inf)

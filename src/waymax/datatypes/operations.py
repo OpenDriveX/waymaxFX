@@ -154,8 +154,15 @@ def update_by_slice_in_dim(
   # TODO(b/246965197) add proper boundary runtime check, `dynamic_slice_in_dim`
   # does not do a boundary check.
 
-  if updates_start_idx is None:
+  if updates_start_idx is None or slice_size is None:
     updates_start_idx = inputs_start_idx
+  else:
+    in_shape = jnp.shape(inputs_start_idx)
+    upd_shape = jnp.shape(updates_start_idx)
+    if in_shape != upd_shape:
+      inputs_start_idx, updates_start_idx = jnp.broadcast_arrays(
+          jnp.asarray(inputs_start_idx), jnp.asarray(updates_start_idx)
+      )
 
   def _update(source, update, inputs_start_idx, updates_start_idx):
     if slice_size is not None:
@@ -276,9 +283,9 @@ def masked_mean(
   Returns:
     Array representing the mean of the array of all valid values.
   """
-  num_valid = jnp.sum(valid.astype(jnp.float32), axis=axis)
-  masked_sum = jnp.sum(x, where=valid, axis=axis)
-  mean = masked_sum / num_valid
+  num_valid = jnp.sum(valid.astype(jnp.float32), axis=axis, keepdims=True)
+  masked_sum = jnp.sum(x, where=valid, axis=axis, keepdims=True)
+  mean = masked_sum / jnp.where(num_valid == 0, 1.0, num_valid)
   mean = jnp.where(num_valid == 0, invalid_value, mean)
   # Broadcast back to the original shape.
-  return jnp.broadcast_to(mean[..., None], x.shape)
+  return jnp.broadcast_to(mean, x.shape)

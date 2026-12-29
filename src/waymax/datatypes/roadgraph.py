@@ -16,8 +16,10 @@
 import enum
 
 import jax
+import numpy as np
 from jax import numpy as jnp
 
+from waymax import _cuda_kernels as _ck
 from waymax.datatypes import array, operations
 from waymax.datatypes import dataclass as _wm_dc
 from waymax.utils import checks as _wm_checks
@@ -193,12 +195,47 @@ def _topk_smallest_indices(
   fuses directly into a fast device selection kernel across all practical ``k``.
   """
   if topk < _SORT_TOPK_THRESHOLD or jax.default_backend() != 'cpu':
-    # Canonicalize -NaN to +NaN so negating valid_distances places all NaNs last,
-    # matching sort_key_val ordering on the CPU sort path.
+    if valid_distances.dtype == jnp.float32:
+      # Map IEEE-754 float32 to a descending int32 key with -0.0 canonicalized
+      # to +0.0 and ALL NaNs mapped strictly below -inf (INT32_MIN) so
+      # jax.lax.top_k places every NaN strictly last and breaks -0.0/+0.0 ties
+      # stably by ascending index, matching sort_key_val & CUDA rg_topk_kernel.
+      bits = jax.lax.bitcast_convert_type(valid_distances, jnp.int32)
+      sign_bit = jnp.asarray(np.int32(-2147483648))
+      bits = jnp.where(bits == sign_bit, jnp.int32(0), bits)
+      ord_asc = jnp.where(
+          bits < 0, jnp.bitwise_xor(bits, jnp.int32(0x7FFFFFFF)), bits
+      )
+      desc_key = jnp.where(jnp.isnan(valid_distances), sign_bit, -ord_asc)
+      _, top_idx = jax.lax.top_k(desc_key, topk)
+      return top_idx
+    if valid_distances.dtype == jnp.float64:
+      bits = jax.lax.bitcast_convert_type(valid_distances, jnp.int64)
+      sign_bit = jnp.asarray(np.int64(-9223372036854775808))
+      bits = jnp.where(bits == sign_bit, jnp.int64(0), bits)
+      ord_asc = jnp.where(
+          bits < 0,
+          jnp.bitwise_xor(bits, jnp.asarray(np.int64(0x7FFFFFFFFFFFFFFF))),
+          bits,
+      )
+      desc_key = jnp.where(jnp.isnan(valid_distances), sign_bit, -ord_asc)
+      _, top_idx = jax.lax.top_k(desc_key, topk)
+      return top_idx
+    if valid_distances.dtype in (jnp.float16, jnp.bfloat16):
+      bits = jax.lax.bitcast_convert_type(valid_distances, jnp.int16)
+      sign_bit = jnp.asarray(np.int16(-32768))
+      bits = jnp.where(bits == sign_bit, jnp.int16(0), bits)
+      ord_asc = jnp.where(
+          bits < 0, jnp.bitwise_xor(bits, jnp.int16(0x7FFF)), bits
+      )
+      desc_key = jnp.where(jnp.isnan(valid_distances), sign_bit, -ord_asc)
+      _, top_idx = jax.lax.top_k(desc_key, topk)
+      return top_idx
+    # Fallback for other dtypes.
     canon_dist = jnp.where(
         jnp.isnan(valid_distances),
         jnp.asarray(jnp.nan, dtype=valid_distances.dtype),
-        valid_distances,
+        valid_distances + jnp.asarray(0.0, dtype=valid_distances.dtype),
     )
     _, top_idx = jax.lax.top_k(-canon_dist, topk)
     return top_idx
@@ -239,6 +276,53 @@ def filter_topk_roadgraph_points(
   if topk > roadgraph.num_points:
     raise NotImplementedError('Not enough points in roadgraph.')
   elif topk < roadgraph.num_points:
+    if (
+        1 <= topk <= 2048
+        and roadgraph.num_points > 0
+        and roadgraph.x.dtype == jnp.float32
+        and roadgraph.y.dtype == jnp.float32
+        and roadgraph.z.dtype == jnp.float32
+        and roadgraph.dir_x.dtype == jnp.float32
+        and roadgraph.dir_y.dtype == jnp.float32
+        and roadgraph.dir_z.dtype == jnp.float32
+        and roadgraph.types.dtype == jnp.int32
+        and roadgraph.ids.dtype == jnp.int32
+        and roadgraph.valid.dtype == jnp.bool_
+        and reference_points.dtype == jnp.float32
+        and _ck.can_use_cuda_ffi(
+            roadgraph.x,
+            roadgraph.y,
+            roadgraph.z,
+            roadgraph.dir_x,
+            roadgraph.dir_y,
+            roadgraph.dir_z,
+            reference_points,
+        )
+    ):
+      outs = _ck.rg_topk_cuda(
+          roadgraph.x,
+          roadgraph.y,
+          roadgraph.z,
+          roadgraph.dir_x,
+          roadgraph.dir_y,
+          roadgraph.dir_z,
+          roadgraph.types,
+          roadgraph.ids,
+          roadgraph.valid,
+          reference_points,
+          topk=topk,
+      )
+      return RoadgraphPoints(
+          x=outs[0],
+          y=outs[1],
+          z=outs[2],
+          dir_x=outs[3],
+          dir_y=outs[4],
+          dir_z=outs[5],
+          types=outs[6],
+          ids=outs[7],
+          valid=outs[8],
+      )
     # Squared distance preserves exact top_k ordering without 30,000 sqrt ops.
     sq_distances = _squared_l2_2d(reference_points, roadgraph.x, roadgraph.y)
     valid_distances = jnp.where(roadgraph.valid, sq_distances, jnp.inf)

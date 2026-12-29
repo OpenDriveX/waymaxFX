@@ -115,6 +115,42 @@ def register_actor_core[ActorCore: WaymaxActorCore](
   return actor_core_cls
 
 
+@register_actor_core
+class _FactoryActorCore(WaymaxActorCore):
+  """A generic WaymaxActorCore instance backed by pure functions."""
+
+  def __init__(
+      self,
+      init_fn: Callable[[jax.Array, datatypes.SimulatorState], ActorState],
+      select_action_fn: Callable[
+          [Params, datatypes.SimulatorState, ActorState, jax.Array],
+          WaymaxActorOutput,
+      ],
+      name: str,
+  ) -> None:
+    self._init_fn = init_fn
+    self._select_action_fn = select_action_fn
+    self._name = name
+
+  def init(
+      self, rng: jax.Array, state: datatypes.SimulatorState
+  ) -> ActorState:
+    return self._init_fn(rng, state)
+
+  def select_action(
+      self,
+      params: Params,
+      state: datatypes.SimulatorState,
+      actor_state: ActorState,
+      rng: jax.Array,
+  ) -> WaymaxActorOutput:
+    return self._select_action_fn(params, state, actor_state, rng)
+
+  @property
+  def name(self) -> str:
+    return self._name
+
+
 def actor_core_factory(
     init: Callable[[jax.Array, datatypes.SimulatorState], ActorState],
     select_action: Callable[
@@ -144,30 +180,7 @@ def actor_core_factory(
   Returns:
     An actor core instance defined by init and select_action.
   """
-
-  @register_actor_core
-  class ActorCoreInstance(WaymaxActorCore):
-    """A generic WaymaxActorCore instance."""
-
-    def init(
-        self, rng: jax.Array, state: datatypes.SimulatorState
-    ) -> ActorState:
-      return init(rng, state)
-
-    def select_action(
-        self,
-        params: Params,
-        state: datatypes.SimulatorState,
-        actor_state: ActorState,
-        rng: jax.Array,
-    ) -> WaymaxActorOutput:
-      return select_action(params, state, actor_state, rng)
-
-    @property
-    def name(self) -> str:
-      return name
-
-  return ActorCoreInstance()
+  return _FactoryActorCore(init, select_action, name)
 
 
 def merge_actions(

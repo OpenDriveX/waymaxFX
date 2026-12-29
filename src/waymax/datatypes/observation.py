@@ -111,7 +111,7 @@ class Observation:
     Returns:
       A Observation with shape (..., 1).
     """
-    axis = len(self.shape) - 2
+    axis = len(self.shape) - 1
     return operations.dynamic_slice(
         inputs=self, start_index=idx, slice_size=1, axis=axis
     )
@@ -143,6 +143,21 @@ class Observation:
       _wm_checks.assert_rank(self.sdc_paths, rank + 2)
 
 
+def _apply_obs_pose(
+    observation: Observation, pose: ObjectPose2D, dst_pose: ObjectPose2D
+) -> Observation:
+  obs = observation.replace(
+      trajectory=transform_trajectory(observation.trajectory, pose),
+      roadgraph_static_points=transform_roadgraph_points(
+          observation.roadgraph_static_points, pose
+      ),
+      traffic_lights=transform_traffic_lights(observation.traffic_lights, pose),
+      pose2d=dst_pose,
+  )
+  obs.validate()
+  return obs
+
+
 def transform_observation(
     observation: Observation, pose2d: ObjectPose2D
 ) -> Observation:
@@ -156,46 +171,39 @@ def transform_observation(
     Transformed observation in local coordinates per-observation defined by the
     pose.
   """
-  # TODO(b/251216922) Potentially removes pose2d and lets user handle it.
   _wm_checks.assert_equal_shape([observation, pose2d])
-
-  # Chain two rigid transformation using pose information.
-  pose = combine_two_object_pose_2d(
-      src_pose=observation.pose2d, dst_pose=pose2d
-  )
-  transf_traj = transform_trajectory(observation.trajectory, pose)
-  transf_rg = transform_roadgraph_points(
-      observation.roadgraph_static_points, pose
-  )
-  transf_tls = transform_traffic_lights(observation.traffic_lights, pose)
-
-  obs = observation.replace(
-      trajectory=transf_traj,
-      roadgraph_static_points=transf_rg,
-      traffic_lights=transf_tls,
-      pose2d=pose2d,
-  )
-  obs.validate()
-  return obs
+  pose = combine_two_object_pose_2d(src_pose=observation.pose2d, dst_pose=pose2d)
+  return _apply_obs_pose(observation, pose, pose2d)
 
 
 def _transform_global_observation_direct(
     observation: Observation, pose2d: ObjectPose2D
 ) -> Observation:
   """Transforms an observation already in GLOBAL coordinates directly by pose2d."""
-  transf_traj = transform_trajectory(observation.trajectory, pose2d)
-  transf_rg = transform_roadgraph_points(
-      observation.roadgraph_static_points, pose2d
+  return _apply_obs_pose(observation, pose2d, pose2d)
+
+
+def _zero_pose2d(shape: tuple[int, ...]) -> ObjectPose2D:
+  return ObjectPose2D.from_center_and_yaw(
+      xy=jnp.zeros(shape + (2,)),
+      yaw=jnp.zeros(shape),
+      valid=jnp.ones(shape, dtype=jnp.bool_),
   )
-  transf_tls = transform_traffic_lights(observation.traffic_lights, pose2d)
-  obs = observation.replace(
-      trajectory=transf_traj,
-      roadgraph_static_points=transf_rg,
-      traffic_lights=transf_tls,
-      pose2d=pose2d,
+
+
+def _dummy_sdc_paths(shape: tuple[int, ...]) -> route.Paths:
+  z = jnp.zeros(shape)
+  return route.Paths(
+      x=z, y=z, z=z,
+      ids=jnp.zeros(shape, dtype=jnp.int32),
+      valid=jnp.zeros(shape, dtype=jnp.bool_),
+      arc_length=z,
+      on_route=jnp.zeros(shape, dtype=jnp.bool_),
   )
-  obs.validate()
-  return obs
+
+
+def _slice_obs_time(x: operations.PyTree, timestep: jax.Array, obs_num_steps: int) -> operations.PyTree:
+  return operations.dynamic_slice(x, timestep - obs_num_steps + 1, obs_num_steps, axis=-1)
 
 
 @jax.named_scope('global_observation_from_state')
@@ -217,50 +225,18 @@ def global_observation_from_state(
     global coordinates is tiled for num_obj when num_obj is larger than 1.
   """
 
-  def slice_by_time(x: operations.PyTree) -> operations.PyTree:
-    return operations.dynamic_slice(
-        x, state.timestep - obs_num_steps + 1, obs_num_steps, axis=-1
-    )
-
-  # Shape: (..., num_obj, num_timesteps) -> (..., num_obj, num_timesteps=obs_T).
-  global_traj = slice_by_time(state.sim_trajectory)
-
-  # Shape: (..., num_points).
+  global_traj = _slice_obs_time(state.sim_trajectory, state.timestep, obs_num_steps)
   global_rg = state.roadgraph_points
-
-  # [..., num_tls, T] --> [..., num_tls, obs_T]
-  # Shape: (..., num_traffic_lights, num_timesteps) ->
-  # (..., num_traffic_lights, num_timesteps=obs_T).
-  global_tls = slice_by_time(state.log_traffic_light)
+  global_tls = _slice_obs_time(state.log_traffic_light, state.timestep, obs_num_steps)
   metadata = state.object_metadata
-
-  # Global observation has zero poses.
-  pose2d_shape = state.shape
-  pose2d = ObjectPose2D.from_center_and_yaw(
-      xy=jnp.zeros(shape=pose2d_shape + (2,)),
-      yaw=jnp.zeros(shape=pose2d_shape),
-      valid=jnp.ones(shape=pose2d_shape, dtype=jnp.bool_),
-  )
-
-  # Agent-agnostic observation does not have SDC paths by default.
-  sdc_paths_shape = state.shape + (1, 1)
-  sdc_paths = route.Paths(
-      x=jnp.zeros(shape=sdc_paths_shape),
-      y=jnp.zeros(shape=sdc_paths_shape),
-      z=jnp.zeros(shape=sdc_paths_shape),
-      ids=jnp.zeros(shape=sdc_paths_shape, dtype=jnp.int32),
-      valid=jnp.zeros(shape=sdc_paths_shape, dtype=jnp.bool_),
-      arc_length=jnp.zeros(shape=sdc_paths_shape),
-      on_route=jnp.zeros(shape=sdc_paths_shape, dtype=jnp.bool_),
-  )
 
   global_obs = Observation(
       trajectory=global_traj,
-      pose2d=pose2d,
+      pose2d=_zero_pose2d(state.shape),
       metadata=metadata,
       roadgraph_static_points=global_rg,
       traffic_lights=global_tls,
-      sdc_paths=sdc_paths,
+      sdc_paths=_dummy_sdc_paths(state.shape + (1, 1)),
       is_ego=jnp.zeros(metadata.shape, dtype=jnp.bool_),  # Placeholder
   )
 
@@ -311,36 +287,15 @@ def observation_from_state(
       state.roadgraph_points, obj_xy, roadgraph_top_k
   )
 
-  def slice_by_time(x: operations.PyTree) -> operations.PyTree:
-    return operations.dynamic_slice(
-        x, state.timestep - obs_num_steps + 1, obs_num_steps, axis=-1
-    )
-
   obj_dim_idx = len(state.shape)
   global_traj = _tree_expand_and_repeat(
-      slice_by_time(state.sim_trajectory), num_obj, obj_dim_idx
+      _slice_obs_time(state.sim_trajectory, state.timestep, obs_num_steps), num_obj, obj_dim_idx
   )
   global_tls = _tree_expand_and_repeat(
-      slice_by_time(state.log_traffic_light), num_obj, obj_dim_idx
+      _slice_obs_time(state.log_traffic_light, state.timestep, obs_num_steps), num_obj, obj_dim_idx
   )
   metadata = _tree_expand_and_repeat(state.object_metadata, num_obj, obj_dim_idx)
   pose2d_shape = state.shape + (num_obj,)
-  global_pose2d = ObjectPose2D.from_center_and_yaw(
-      xy=jnp.zeros(shape=pose2d_shape + (2,)),
-      yaw=jnp.zeros(shape=pose2d_shape),
-      valid=jnp.ones(shape=pose2d_shape, dtype=jnp.bool_),
-  )
-  sdc_paths_shape = state.shape + (num_obj, 1, 1)
-  sdc_paths = route.Paths(
-      x=jnp.zeros(shape=sdc_paths_shape),
-      y=jnp.zeros(shape=sdc_paths_shape),
-      z=jnp.zeros(shape=sdc_paths_shape),
-      ids=jnp.zeros(shape=sdc_paths_shape, dtype=jnp.int32),
-      valid=jnp.zeros(shape=sdc_paths_shape, dtype=jnp.bool_),
-      arc_length=jnp.zeros(shape=sdc_paths_shape),
-      on_route=jnp.zeros(shape=sdc_paths_shape, dtype=jnp.bool_),
-  )
-  # Preserve exact upstream is_ego mask in algo_exact; see bug list for upstream diag(arange)==1 bug.
   target_shape = state.shape + (num_obj, num_obj)
   is_ego = jax.lax.broadcast_in_dim(
       jnp.diag(jnp.arange(num_obj)) == 1,
@@ -349,11 +304,11 @@ def observation_from_state(
   )
   global_obs_filter = Observation(
       trajectory=global_traj,
-      pose2d=global_pose2d,
+      pose2d=_zero_pose2d(pose2d_shape),
       metadata=metadata,
       roadgraph_static_points=filtered_rg,
       traffic_lights=global_tls,
-      sdc_paths=sdc_paths,
+      sdc_paths=_dummy_sdc_paths(state.shape + (num_obj, 1, 1)),
       is_ego=is_ego,
   )
 
@@ -435,40 +390,23 @@ def sdc_observation_from_state(
       lambda x: jnp.expand_dims(x, axis=obj_dim_idx), filtered_rg_1
   )
 
-  def slice_by_time(x: operations.PyTree) -> operations.PyTree:
-    return operations.dynamic_slice(
-        x, state.timestep - obs_num_steps + 1, obs_num_steps, axis=-1
-    )
-
   global_traj = jax.tree.map(
       lambda x: jnp.expand_dims(x, axis=obj_dim_idx),
-      slice_by_time(state.sim_trajectory),
+      _slice_obs_time(state.sim_trajectory, state.timestep, obs_num_steps),
   )
   global_tls = jax.tree.map(
       lambda x: jnp.expand_dims(x, axis=obj_dim_idx),
-      slice_by_time(state.log_traffic_light),
+      _slice_obs_time(state.log_traffic_light, state.timestep, obs_num_steps),
   )
   metadata = jax.tree.map(
-      lambda x: jnp.expand_dims(x, axis=obj_dim_idx),
-      state.object_metadata,
+      lambda x: jnp.expand_dims(x, axis=obj_dim_idx), state.object_metadata
   )
   is_ego = state.object_metadata.is_sdc[..., jnp.newaxis, :]
-
-  if state.sdc_paths is not None:
-    sdc_paths = jax.tree.map(
-        lambda x: jnp.expand_dims(x, axis=obj_dim_idx), state.sdc_paths
-    )
-  else:
-    sdc_paths_shape = state.shape + (1, 1, 1)
-    sdc_paths = route.Paths(
-        x=jnp.zeros(shape=sdc_paths_shape),
-        y=jnp.zeros(shape=sdc_paths_shape),
-        z=jnp.zeros(shape=sdc_paths_shape),
-        ids=jnp.zeros(shape=sdc_paths_shape, dtype=jnp.int32),
-        valid=jnp.zeros(shape=sdc_paths_shape, dtype=jnp.bool_),
-        arc_length=jnp.zeros(shape=sdc_paths_shape),
-        on_route=jnp.zeros(shape=sdc_paths_shape, dtype=jnp.bool_),
-    )
+  sdc_paths = (
+      jax.tree.map(lambda x: jnp.expand_dims(x, axis=obj_dim_idx), state.sdc_paths)
+      if state.sdc_paths is not None
+      else _dummy_sdc_paths(state.shape + (1, 1, 1))
+  )
 
   if coordinate_frame in (
       config.CoordinateFrame.OBJECT,
@@ -478,35 +416,21 @@ def sdc_observation_from_state(
         xy=sdc_xy, yaw=sdc_yaw, valid=sdc_valid
     )
     _wm_checks.assert_equal(pose2d.shape, state.shape + (1,))
-    global_obs_filter = Observation(
-        trajectory=global_traj,
-        pose2d=pose2d,
-        metadata=metadata,
-        roadgraph_static_points=filtered_rg,
-        traffic_lights=global_tls,
-        sdc_paths=sdc_paths,
-        is_ego=is_ego,
-    )
-    return _transform_global_observation_direct(global_obs_filter, pose2d)
   elif coordinate_frame == config.CoordinateFrame.GLOBAL:
-    pose2d_shape = state.shape + (1,)
-    global_pose2d = ObjectPose2D.from_center_and_yaw(
-        xy=jnp.zeros(shape=pose2d_shape + (2,)),
-        yaw=jnp.zeros(shape=pose2d_shape),
-        valid=jnp.ones(shape=pose2d_shape, dtype=jnp.bool_),
-    )
-    global_obs_filter = Observation(
-        trajectory=global_traj,
-        pose2d=global_pose2d,
-        metadata=metadata,
-        roadgraph_static_points=filtered_rg,
-        traffic_lights=global_tls,
-        sdc_paths=sdc_paths,
-        is_ego=is_ego,
-    )
+    pose2d = _zero_pose2d(state.shape + (1,))
+  else:
+    raise NotImplementedError(f'Coordinate frame {coordinate_frame} not supported.')
+
+  global_obs_filter = Observation(
+      trajectory=global_traj,
+      pose2d=pose2d,
+      metadata=metadata,
+      roadgraph_static_points=filtered_rg,
+      traffic_lights=global_tls,
+      sdc_paths=sdc_paths,
+      is_ego=is_ego,
+  )
+  if coordinate_frame == config.CoordinateFrame.GLOBAL:
     global_obs_filter.validate()
     return global_obs_filter
-  else:
-    raise NotImplementedError(
-        f'Coordinate frame {coordinate_frame} not supported.'
-    )
+  return _transform_global_observation_direct(global_obs_filter, pose2d)

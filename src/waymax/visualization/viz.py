@@ -22,6 +22,7 @@ import numpy as np
 
 from waymax import config as waymax_config
 from waymax import datatypes
+from waymax import mode as _mode
 from waymax.env.wrappers import brax_wrapper
 from waymax.utils import geometry
 from waymax.visualization import color, utils
@@ -30,12 +31,13 @@ from waymax.visualization import color, utils
 # Please refer to color.py for definition and color associcated.
 _RoadGraphShown = (1, 2, 3, 15, 16, 17, 18, 19)
 _RoadGraphDefaultColor = (0.9, 0.9, 0.9)
+_OVERLAP_FN = _mode.mode_aware_jit(geometry.compute_pairwise_overlaps)
 
 
 def _plot_bounding_boxes(
     ax: matplotlib.axes.Axes,
     traj_5dof: np.ndarray,
-    time_idx: int,
+    time_idx: int | None,
     is_controlled: np.ndarray,
     valid: np.ndarray,
     add_label: bool = False,
@@ -46,6 +48,22 @@ def _plot_bounding_boxes(
   # valid: (A, T)
   valid_controlled = is_controlled[:, np.newaxis] & valid
   valid_context = ~is_controlled[:, np.newaxis] & valid
+
+  if time_idx is None:
+    traj_5dof[:, :, 2:4] /= 10
+    utils.plot_numpy_bounding_boxes(
+        ax=ax,
+        bboxes=traj_5dof[valid_controlled],
+        color=color.COLOR_DICT['controlled'],
+        label='controlled' if add_label else None,
+    )
+    utils.plot_numpy_bounding_boxes(
+        ax=ax,
+        bboxes=traj_5dof[valid_context],
+        color=color.COLOR_DICT['context'],
+        label='context' if add_label else None,
+    )
+    return
 
   num_obj = traj_5dof.shape[0]
   time_indices = np.tile(
@@ -77,8 +95,7 @@ def _plot_bounding_boxes(
 
   # Shows current overlap
   # (A, A)
-  overlap_fn = jax.jit(geometry.compute_pairwise_overlaps)
-  overlap_mask_matrix = overlap_fn(traj_5dof[:, time_idx])
+  overlap_mask_matrix = _OVERLAP_FN(traj_5dof[:, time_idx])
   # Remove overlap against invalid objects.
   overlap_mask_matrix = np.where(
       valid[None, :, time_idx], overlap_mask_matrix, False
@@ -296,7 +313,7 @@ def plot_simulator_state_matplotlib(
     xy = current_xy[state.object_metadata.is_sdc]
   else:
     xy = current_xy[viz_config.center_agent_idx]
-  origin_x, origin_y = xy[0, :2]
+  origin_x, origin_y = np.reshape(xy, (-1, 2))[0, :2]
   ax.axis((
       origin_x - viz_config.back_x,
       origin_x + viz_config.front_x,
@@ -405,7 +422,7 @@ def plot_observation(
     xy = current_xy[obs.metadata.is_sdc]
   else:
     xy = current_xy[viz_config.center_agent_idx]
-  origin_x, origin_y = xy[0, :2]
+  origin_x, origin_y = np.reshape(xy, (-1, 2))[0, :2]
   ax.axis((
       origin_x - viz_config.back_x,
       origin_x + viz_config.front_x,
@@ -472,7 +489,8 @@ def plot_single_agent_brax_timestep(
   )
 
   # Plots paths.
-  _plot_path_points(ax, state.sdc_paths)
+  if state.sdc_paths is not None:
+    _plot_path_points(ax, state.sdc_paths)
 
   # 3. Gets np img, centered on selected agent's current location.
   # [A, 2]
@@ -481,7 +499,7 @@ def plot_single_agent_brax_timestep(
     xy = current_xy[state.object_metadata.is_sdc]
   else:
     xy = current_xy[viz_config.center_agent_idx]
-  origin_x, origin_y = xy[0, :2]
+  origin_x, origin_y = np.reshape(xy, (-1, 2))[0, :2]
   ax.axis((
       origin_x - viz_config.back_x,
       origin_x + viz_config.front_x,

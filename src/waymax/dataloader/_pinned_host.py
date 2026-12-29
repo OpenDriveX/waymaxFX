@@ -390,11 +390,19 @@ def _acquire_one_slot(nbytes: int) -> _PinnedSlot | None:
     off = (-raw.ctypes.data) & (_PAGE_ALIGN - 1)
     u8 = raw[off : off + nbytes]
     ptr = int(u8.ctypes.data)
+    # Use cudaHostRegisterPortable (0x01) for multi-GPU DMA compatibility,
+    # falling back to cudaHostRegisterDefault (0x00) if rejected by driver.
     rc = int(
         cudart.cudaHostRegister(
-            ctypes.c_void_p(ptr), ctypes.c_size_t(nbytes), ctypes.c_uint(0)
+            ctypes.c_void_p(ptr), ctypes.c_size_t(nbytes), ctypes.c_uint(1)
         )
     )
+    if rc != 0:
+      rc = int(
+          cudart.cudaHostRegister(
+              ctypes.c_void_p(ptr), ctypes.c_size_t(nbytes), ctypes.c_uint(0)
+          )
+      )
   except BaseException:
     with _LOCK:
       _LIVE_BYTES = max(0, _LIVE_BYTES - nbytes)
@@ -425,6 +433,24 @@ def _lease_slab_view(
   fin = weakref.finalize(lease_buf, _return_slot, slot)
   fin.atexit = False
   return np.ndarray((nelem,), dtype=dtype, buffer=lease_buf)
+
+
+def acquire_pinned_buffer(nbytes: int) -> np.ndarray | None:
+  """Acquires a single page-aligned CUDA-pinned uint8 buffer of ``nbytes`` bytes.
+
+  Caller must ensure CUDA is already initialized on an active GPU before calling.
+  The returned ``np.ndarray`` automatically returns its pinned slot to the
+  process-wide pool when all views referencing it are garbage-collected.
+  Returns ``None`` if pinning is disabled, unavailable, or exceeds budget.
+  """
+  req = int(nbytes)
+  if req <= 0:
+    return np.empty((0,), dtype=np.uint8)
+  alloc_bytes = (req + _PAGE_ALIGN - 1) & ~(_PAGE_ALIGN - 1)
+  slot = _acquire_one_slot(alloc_bytes)
+  if slot is None:
+    return None
+  return _lease_slab_view(slot, req, np.dtype(np.uint8))
 
 
 def acquire_pinned_slabs(

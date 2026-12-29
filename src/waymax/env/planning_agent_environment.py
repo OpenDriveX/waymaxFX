@@ -20,11 +20,14 @@ import jax
 import jax.numpy as jnp
 from dm_env import specs
 
+from waymax import _cpu_kernels as _cpuk
+from waymax import _cuda_kernels as _ck
 from waymax import config as _config
 from waymax import datatypes, metrics, rewards
 from waymax import dynamics as _dynamics
 from waymax import mode as _mode
 from waymax.agents import actor_core
+from waymax.dynamics import abstract_dynamics as _abstract_dynamics
 from waymax.env import abstract_environment
 from waymax.env import typedefs as types
 from waymax.env.planning_agent_types import (
@@ -39,6 +42,173 @@ from waymax.metrics import overlap as _overlap_metrics
 from waymax.metrics import roadgraph as _roadgraph_metrics
 from waymax.metrics import route as _route_metrics
 from waymax.utils import checks as _wm_checks
+
+_STD_ALL7_ORDER = (
+    'offroad',
+    'overlap',
+    'log_divergence',
+    'kinematic_infeasibility',
+    'sdc_wrongway',
+    'sdc_progression',
+    'sdc_off_route',
+)
+_STANDARD_ALL7_METRICS = frozenset(_STD_ALL7_ORDER)
+_DEFAULT_FAIL = (False, 0, (), 0.1, 10.4, 0.3)
+
+
+def _precision_ctx(prec: str | None):
+  return _mode.precision_mode(
+      _mode.get_precision_mode() if prec is None else prec
+  )
+
+
+def _sim11_args(t: datatypes.Trajectory) -> tuple[jax.Array, ...]:
+  return (
+      t.x, t.y, t.z, t.vel_x, t.vel_y, t.yaw,
+      t.valid, t.timestamp_micros, t.length, t.width, t.height,
+  )
+
+
+def _traj_from_11(u11: tuple[jax.Array, ...]) -> datatypes.Trajectory:
+  return datatypes.Trajectory(
+      x=u11[0], y=u11[1], z=u11[2], vel_x=u11[3], vel_y=u11[4], yaw=u11[5],
+      valid=u11[6], timestamp_micros=u11[7], length=u11[8], width=u11[9], height=u11[10],
+  )
+
+
+def _fused_metric_f32_arrays(
+    state: datatypes.SimulatorState, need_route: bool
+) -> list[jax.Array]:
+  sim_t, log_t, rg = state.sim_trajectory, state.log_trajectory, state.roadgraph_points
+  arrs = [
+      sim_t.x, sim_t.y, sim_t.z, sim_t.vel_x, sim_t.vel_y, sim_t.yaw,
+      sim_t.length, sim_t.width, log_t.x, log_t.y,
+      rg.x, rg.y, rg.z, rg.dir_x, rg.dir_y,  # type: ignore[union-attr]
+  ]
+  if need_route and state.sdc_paths is not None:
+    arrs.extend((state.sdc_paths.x, state.sdc_paths.y, state.sdc_paths.arc_length))
+  return arrs
+
+
+def _check_fused_sdc_eligibility(
+    metrics_to_run: Sequence[str],
+    state: datatypes.SimulatorState,
+    *,
+    platform: str,
+    require_all7: bool = False,
+) -> tuple[bool, int, tuple[str, ...], float, float, float]:
+  """Checks eligibility for fused SDC metrics (CUDA ``algo_exact`` or CPU FFI)."""
+  if (
+      (platform == 'cuda' and _mode.is_math_exact())
+      or state.sim_trajectory.num_objects <= 0
+      or state.sim_trajectory.num_timesteps < 1
+      or state.timestep.shape not in ((), state.shape)
+  ):
+    return _DEFAULT_FAIL
+
+  custom_names: list[str] = []
+  mask = 0
+  reg = _metric_factory._METRICS_REGISTRY
+  for name in metrics_to_run:
+    bit = _ck._METRIC_NAME_TO_BIT.get(name)
+    if bit is not None:
+      mask |= bit
+    else:
+      custom_names.append(name)
+
+  if (require_all7 and (mask != 0x7F or custom_names)) or mask == 0:
+    return _DEFAULT_FAIL
+
+  need_kim, need_offroad, need_route = bool(mask & 0x08), bool(mask & 0x01), bool(mask & _ck._ROUTE_METRIC_MASK)
+  rg = state.roadgraph_points
+  if rg is None or (need_offroad and rg.num_points <= 0):
+    return _DEFAULT_FAIL
+  if need_kim and state.sim_trajectory.num_timesteps < 2:
+    return _DEFAULT_FAIL
+  if need_route:
+    sp = state.sdc_paths
+    if (
+        sp is None
+        or sp.num_paths <= 0
+        or sp.num_points_per_path <= 0
+        or (platform == 'cuda' and sp.num_paths > 128)
+        or (platform == 'cpu' and sp.ids.dtype != jnp.int32)
+    ):
+      return _DEFAULT_FAIL
+
+  f32_arrays = _fused_metric_f32_arrays(state, need_route)
+  if any(a.dtype != jnp.float32 for a in f32_arrays) or rg.ids.dtype != jnp.int32 or rg.types.dtype != jnp.int32:
+    return _DEFAULT_FAIL
+
+  expected_types = (
+      (0x01, 'offroad', _roadgraph_metrics.OffroadMetric),
+      (0x02, 'overlap', _overlap_metrics.OverlapMetric),
+      (0x04, 'log_divergence', _imitation_metrics.LogDivergenceMetric),
+      (0x20, 'sdc_progression', _route_metrics.ProgressionMetric),
+  )
+  if any((mask & b) and type(reg.get(k)) is not cls for b, k, cls in expected_types):
+    return _DEFAULT_FAIL
+
+  kim_dt, kim_max_acc, kim_max_steer = 0.1, 10.4, 0.3
+  if mask & 0x08:
+    m_km = reg.get('kinematic_infeasibility')
+    if type(m_km) is not _comfort_metrics.KinematicsInfeasibilityMetric:
+      return _DEFAULT_FAIL
+    kim_dt, kim_max_acc, kim_max_steer = float(m_km._dt), float(m_km._max_acc), float(m_km._max_steering)
+  if mask & 0x10:
+    m_ww = reg.get('sdc_wrongway')
+    if type(m_ww) is not _roadgraph_metrics.WrongWayMetric or m_ww.WRONG_WAY_THRES != 3.5:
+      return _DEFAULT_FAIL
+  if mask & 0x40:
+    m_of = reg.get('sdc_off_route')
+    if (
+        type(m_of) is not _route_metrics.OffRouteMetric
+        or m_of.MAX_DISTANCE_TO_ROUTE_PATH != 5
+        or m_of.MAX_RELATIVE_DISTANCE_TO_OFF_ROUTE_PATH != 2
+    ):
+      return _DEFAULT_FAIL
+
+  can_fn = _ck.can_use_cuda_ffi if platform == 'cuda' else _cpuk.can_use_cpu_ffi
+  if not can_fn(*f32_arrays):
+    return _DEFAULT_FAIL
+  return True, mask, tuple(custom_names), kim_dt, kim_max_acc, kim_max_steer
+
+
+def _check_fused_sdc_cuda_eligibility(
+    metrics_to_run: Sequence[str],
+    state: datatypes.SimulatorState,
+    *,
+    require_all7: bool = False,
+) -> tuple[bool, int, tuple[str, ...], float, float, float]:
+  """Checks eligibility for fused SDC CUDA metrics (all-7 or arbitrary subset)."""
+  return _check_fused_sdc_eligibility(
+      metrics_to_run, state, platform='cuda', require_all7=require_all7
+  )
+
+
+def _check_fused_sdc_cpu_eligibility(
+    metrics_to_run: Sequence[str],
+    state: datatypes.SimulatorState,
+    *,
+    require_all7: bool = False,
+) -> tuple[bool, int, tuple[str, ...], float, float, float]:
+  """Checks eligibility for fused SDC CPU FFI metrics (algo_exact & math_exact)."""
+  return _check_fused_sdc_eligibility(
+      metrics_to_run, state, platform='cpu', require_all7=require_all7
+  )
+
+
+def _can_use_fused_all7_sdc_cuda(
+    metrics_to_run: Sequence[str],
+    state: PlanningAgentSimulatorState,
+) -> tuple[bool, float, float, float]:
+  """Returns (eligible, kim_dt, kim_max_acc, kim_max_steer) for fused all-7 CUDA."""
+  ok, _, _, kim_dt, kim_max_acc, kim_max_steer = (
+      _check_fused_sdc_cuda_eligibility(
+          metrics_to_run, state, require_all7=True
+      )
+  )
+  return ok, kim_dt, kim_max_acc, kim_max_steer
 
 
 class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
@@ -112,16 +282,37 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
         self.config.max_num_objects, state.log_trajectory.num_objects
     )
 
-    # Fills with invalid values (i.e. -1.) and False.
-    sim_traj_uninitialized = datatypes.fill_invalid_trajectory(
-        state.log_trajectory
+    log_t = state.log_trajectory
+    f32_reset = (
+        log_t.x, log_t.y, log_t.z, log_t.vel_x, log_t.vel_y,
+        log_t.yaw, log_t.length, log_t.width, log_t.height,
     )
-    state_uninitialized = state.replace(
-        timestep=jnp.array(-1), sim_trajectory=sim_traj_uninitialized
+    use_fused_reset = (
+        0 <= self.config.init_steps <= log_t.num_timesteps
+        and log_t.num_timesteps > 0
+        and all(a.dtype == jnp.float32 for a in f32_reset)
+        and log_t.timestamp_micros.dtype == jnp.int32
+        and _ck.can_use_cuda_ffi(*f32_reset, log_t.valid, log_t.timestamp_micros)
     )
-    state = datatypes.update_state_by_log(
-        state_uninitialized, self.config.init_steps
-    )
+    if use_fused_reset:
+      s11 = _ck.reset_sim_traj_cuda(
+          *_sim11_args(log_t), init_steps=self.config.init_steps, zero_fill=False
+      )
+      state = state.replace(
+          timestep=jnp.array(self.config.init_steps - 1, dtype=jnp.int32),
+          sim_trajectory=_traj_from_11(s11),
+      )
+    else:
+      # Fills with invalid values (i.e. -1.) and False.
+      sim_traj_uninitialized = datatypes.fill_invalid_trajectory(
+          state.log_trajectory
+      )
+      state_uninitialized = state.replace(
+          timestep=jnp.array(-1), sim_trajectory=sim_traj_uninitialized
+      )
+      state = datatypes.update_state_by_log(
+          state_uninitialized, self.config.init_steps
+      )
     state = PlanningAgentSimulatorState(**state)
     if rng is not None:
       keys = jax.random.split(rng, len(self._sim_agent_actors))
@@ -156,12 +347,7 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
   @jax.named_scope('PlanningAgentEnvironment.metrics')
   def metrics(self, state: PlanningAgentSimulatorState) -> types.Metrics:
     """Computes the metrics for the single agent wrapper (SDC-specialized)."""
-    ctx = (
-        _mode.precision_mode(self.config.precision_mode)
-        if self.config.precision_mode is not None
-        else _mode.precision_mode(_mode.get_precision_mode())
-    )
-    with ctx:
+    with _precision_ctx(self.config.precision_mode):
       return self._compute_metrics_impl(state)
 
   def _compute_metrics_impl(
@@ -171,6 +357,43 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
   ) -> types.Metrics:
     if metrics_to_run is None:
       metrics_to_run = self.config.metrics.metrics_to_run
+    use_fused_sub, metric_mask, custom_names, kim_dt, kim_max_acc, kim_max_steer = (
+        _check_fused_sdc_cuda_eligibility(
+            metrics_to_run, state, require_all7=False
+        )
+    )
+    if use_fused_sub and (metric_mask == 0x7F or metric_mask.bit_count() >= 2):
+      sim_t, log_t, rg = state.sim_trajectory, state.log_trajectory, state.roadgraph_points
+      sp = state.sdc_paths if (metric_mask & _ck._ROUTE_METRIC_MASK) else None
+      base_args = (
+          sim_t.x, sim_t.y, sim_t.z, sim_t.vel_x, sim_t.vel_y, sim_t.yaw,
+          sim_t.length, sim_t.width, sim_t.valid, log_t.x, log_t.y, log_t.valid,
+          state.object_metadata.is_sdc, state.timestep,
+          rg.x, rg.y, rg.z, rg.dir_x, rg.dir_y, rg.ids, rg.types, rg.valid,  # type: ignore[union-attr]
+      )
+      if metric_mask == 0x7F and not custom_names and sp is not None:
+        m14 = _ck.metrics_all7_sdc_algo_cuda(
+            *base_args, sp.x, sp.y, sp.arc_length, sp.valid, sp.on_route,
+            kim_dt=kim_dt, kim_max_acc=kim_max_acc, kim_max_steer=kim_max_steer,
+            init_steps=self.config.init_steps,
+        )
+      else:
+        sp5 = (None, None, None, None, None) if sp is None else (
+            sp.x, sp.y, sp.arc_length, sp.valid, sp.on_route
+        )
+        m14 = _ck.metrics_sdc_subset_algo_cuda(
+            *base_args, *sp5, metric_mask=metric_mask,
+            kim_dt=kim_dt, kim_max_acc=kim_max_acc, kim_max_steer=kim_max_steer,
+            init_steps=self.config.init_steps,
+        )
+      out_dict = {
+          name: metrics.MetricResult.create_and_validate(m14[2 * i], m14[2 * i + 1])
+          for i, name in enumerate(_STD_ALL7_ORDER)
+          if metric_mask & (1 << i)
+      }
+      if custom_names:
+        out_dict.update(metrics.run_metrics(state, _config.MetricsConfig(metrics_to_run=custom_names)))
+      return out_dict
     metric_dict: dict[str, metrics.MetricResult] = {}
     remaining_names: list[str] = []
     is_sdc = state.object_metadata.is_sdc
@@ -208,19 +431,28 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
     # Lazily cached single scan of sdc_paths shared across active default route
     # metrics (sdc_wrongway, sdc_progression, sdc_off_route).
     sdc_paths_min_sq: jax.Array | None = None
+    sdc_paths_curr_pidx: jax.Array | None = None
+    need_curr_pidx = 'sdc_progression' in metrics_to_run
 
-    def _get_sdc_paths_min_sq() -> jax.Array:
-      nonlocal sdc_paths_min_sq
+    def _get_sdc_paths_min_sq() -> tuple[jax.Array, jax.Array | None]:
+      nonlocal sdc_paths_min_sq, sdc_paths_curr_pidx
       if sdc_paths_min_sq is None:
         if state.sdc_paths is None:
           raise ValueError(
               'SimulatorState.sdc_paths required to compute route metrics.'
           )
         sdc_x, sdc_y, _ = _get_sdc_cur_xy_valid()
-        sdc_paths_min_sq = _route_metrics._compute_sdc_paths_min_sq(
-            sdc_x, sdc_y, state.sdc_paths
-        )
-      return sdc_paths_min_sq
+        if need_curr_pidx:
+          sdc_paths_min_sq, sdc_paths_curr_pidx = (
+              _route_metrics._compute_sdc_paths_min_sq_and_idx(
+                  sdc_x, sdc_y, state.sdc_paths
+              )
+          )
+        else:
+          sdc_paths_min_sq = _route_metrics._compute_sdc_paths_min_sq(
+              sdc_x, sdc_y, state.sdc_paths
+          )
+      return sdc_paths_min_sq, sdc_paths_curr_pidx
 
     for metric_name in metrics_to_run:
       if metric_name == 'offroad':
@@ -248,7 +480,7 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
           )
           dx = sdc_x - log_x[..., 0]
           dy = sdc_y - log_y[..., 0]
-          val = jnp.sqrt(dx * dx + dy * dy)
+          val = jnp.linalg.vector_norm(jnp.stack((dx, dy), axis=-1), axis=-1)
           metric_dict['log_divergence'] = (
               metrics.MetricResult.create_and_validate(val, sdc_v & log_v[..., 0])
           )
@@ -278,9 +510,8 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
       elif metric_name == 'sdc_wrongway':
         m_obj = _metric_factory._METRICS_REGISTRY.get('sdc_wrongway')
         if isinstance(m_obj, _roadgraph_metrics.WrongWayMetric):
-          metric_dict['sdc_wrongway'] = m_obj._compute_from_min_sq(
-              _get_sdc_paths_min_sq()
-          )
+          min_sq, _ = _get_sdc_paths_min_sq()
+          metric_dict['sdc_wrongway'] = m_obj._compute_from_min_sq(min_sq)
           continue
       elif metric_name == 'sdc_progression':
         m_obj = _metric_factory._METRICS_REGISTRY.get('sdc_progression')
@@ -289,26 +520,29 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
           log_t = state.log_trajectory
           log_x_row = _gather_sdc_traj_field(log_t.x)
           log_y_row = _gather_sdc_traj_field(log_t.y)
+          min_sq, curr_pidx = _get_sdc_paths_min_sq()
           metric_dict['sdc_progression'] = m_obj._compute_from_min_sq(
               state,
               sdc_x,
               sdc_y,
               sdc_v,
-              _get_sdc_paths_min_sq(),
+              min_sq,
               sdc_start_end_xy=(
                   log_x_row[..., 0],
                   log_y_row[..., 0],
                   log_x_row[..., -1],
                   log_y_row[..., -1],
               ),
+              curr_pidx_per_path=curr_pidx,
           )
           continue
       elif metric_name == 'sdc_off_route':
         m_obj = _metric_factory._METRICS_REGISTRY.get('sdc_off_route')
         if isinstance(m_obj, _route_metrics.OffRouteMetric):
           _, _, sdc_v = _get_sdc_cur_xy_valid()
+          min_sq, _ = _get_sdc_paths_min_sq()
           metric_dict['sdc_off_route'] = m_obj._compute_from_min_sq(
-              state.sdc_paths, sdc_v, _get_sdc_paths_min_sq()
+              state.sdc_paths, sdc_v, min_sq
           )
           continue
       remaining_names.append(metric_name)
@@ -396,23 +630,41 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
           )
           if all(k in sdc_safe for k in reward_cfg):
             if not reward_cfg:
-              return jnp.zeros(state.shape, dtype=jnp.bool_)
-            metric_vals: dict[str, metrics.MetricResult] = {}
-            missing: list[str] = []
-            for k in reward_cfg:
-              if raw_metrics is not None and k in raw_metrics:
-                metric_vals[k] = raw_metrics[k]
-              else:
-                missing.append(k)
-            if missing:
-              metric_vals.update(
-                  self._compute_metrics_impl(state, metrics_to_run=tuple(missing))
+              return jnp.zeros(state.shape, dtype=jnp.float32)
+
+            def _fast_sdc_reward():
+              metric_vals: dict[str, metrics.MetricResult] = {}
+              missing: list[str] = []
+              for k in reward_cfg:
+                if raw_metrics is not None and k in raw_metrics:
+                  metric_vals[k] = raw_metrics[k]
+                else:
+                  missing.append(k)
+              if missing:
+                metric_vals.update(
+                    self._compute_metrics_impl(state, metrics_to_run=tuple(missing))
+                )
+              has_sdc = jnp.any(state.object_metadata.is_sdc, axis=-1)
+              reward = jnp.zeros(state.shape, dtype=jnp.float32)
+              for name, weight in reward_cfg.items():
+                reward = reward + (metric_vals[name].masked_value() * has_sdc) * weight
+              return reward
+
+            def _multi_sdc_reward():
+              agent_mask = datatypes.get_control_mask(
+                  state.object_metadata, self.config.controlled_object
               )
-            has_sdc = jnp.any(state.object_metadata.is_sdc, axis=-1)
-            reward = jnp.zeros(state.shape, dtype=jnp.float32)
-            for name, weight in reward_cfg.items():
-              reward = reward + (metric_vals[name].masked_value() * has_sdc) * weight
-            return reward
+              multi_agent_reward = self._reward_function.compute(
+                  state, action, agent_mask
+              )
+              return datatypes.select_by_onehot(
+                  multi_agent_reward, state.object_metadata.is_sdc, keepdims=False
+              )
+
+            has_multi_sdc = jnp.any(
+                jnp.sum(state.object_metadata.is_sdc.astype(jnp.int32), axis=-1) > 1
+            )
+            return jax.lax.cond(has_multi_sdc, _multi_sdc_reward, _fast_sdc_reward)
 
         # Shape: (..., num_objects).
         agent_mask = datatypes.get_control_mask(
@@ -441,12 +693,7 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
       rng: jax.Array | None = None,
   ) -> PlanningAgentSimulatorState:
     """Advances simulation by one timestep using the dynamics model."""
-    ctx = (
-        _mode.precision_mode(self.config.precision_mode)
-        if self.config.precision_mode is not None
-        else _mode.precision_mode(_mode.get_precision_mode())
-    )
-    with ctx:
+    with _precision_ctx(self.config.precision_mode):
       return self._step_impl(state, action, rng)
 
   def _step_impl(
@@ -464,13 +711,69 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
 
     planning_agent_controlled = state.object_metadata.is_sdc
 
-    # Fast path when no reactive sim agents are present:
-    # skip O(N^2) _initialized_overlap and compute built-in pointwise dynamics
-    # only on the single SDC when at most one SDC is active (falling back to
-    # full-object compute_update for multi-SDC masks or custom DynamicsModel).
+    # Fast path when no reactive sim agents are present.
     if not self._sim_agent_actors:
-      cur_traj = state.current_sim_trajectory
       wrapped_dyn = self._planning_agent_dynamics.wrapped_dynamics
+      is_default_pae = (
+          type(self._planning_agent_dynamics) is PlanningAgentDynamics
+          and 'compute_update' not in self._planning_agent_dynamics.__dict__
+          and 'compute_update' not in wrapped_dyn.__dict__
+      )
+      sim_t, log_t = state.sim_trajectory, state.log_trajectory
+      f32_step_arrays = (
+          sim_t.x, sim_t.y, sim_t.z, sim_t.vel_x, sim_t.vel_y, sim_t.yaw,
+          sim_t.length, sim_t.width, sim_t.height,
+          log_t.x, log_t.y, log_t.vel_x, log_t.vel_y, log_t.yaw, action.data,
+      )
+      fused_common = (
+          is_default_pae
+          and sim_t.num_objects > 0
+          and sim_t.num_timesteps > 0
+          and state.timestep.shape in ((), state.shape)
+          and all(a.dtype == jnp.float32 for a in f32_step_arrays)
+          and sim_t.timestamp_micros.dtype == jnp.int32
+          and log_t.timestamp_micros.dtype == jnp.int32
+          and sim_t.valid.dtype == jnp.bool_
+          and log_t.valid.dtype == jnp.bool_
+          and planning_agent_controlled.dtype == jnp.bool_
+      )
+      step_args = (
+          *_sim11_args(sim_t),
+          log_t.x, log_t.y, log_t.vel_x, log_t.vel_y, log_t.yaw, log_t.valid, log_t.timestamp_micros,
+          action.data, planning_agent_controlled, state.timestep,
+      )
+      allow_inj = bool(self.config.allow_new_objects_after_warmup)
+      if (
+          fused_common
+          and type(wrapped_dyn) is _dynamics.InvertibleBicycleModel
+          and not _mode.is_math_exact()
+          and action.data.shape == (*state.shape, 2)
+          and _ck.can_use_cuda_ffi(*f32_step_arrays)
+      ):
+        u11 = _ck.bicycle_step_sdc_inplace_cuda(
+            *step_args,
+            dt=float(wrapped_dyn._dt),
+            max_accel=float(wrapped_dyn._max_accel),
+            max_steering=float(wrapped_dyn._max_steering),
+            normalize_actions=bool(wrapped_dyn._normalize_actions),
+            allow_injection=allow_inj,
+        )
+        return state.replace(
+            sim_trajectory=_traj_from_11(u11), timestep=state.timestep + 1, sim_agent_actor_states=[],
+        )
+
+      if (
+          fused_common
+          and type(wrapped_dyn) is _dynamics.StateDynamics
+          and action.data.shape == (*state.shape, 5)
+          and _ck.can_use_cuda_ffi(*f32_step_arrays)
+      ):
+        u11 = _ck.state_step_sdc_inplace_cuda(*step_args, allow_injection=allow_inj)
+        return state.replace(
+            sim_trajectory=_traj_from_11(u11), timestep=state.timestep + 1, sim_agent_actor_states=[],
+        )
+
+      cur_traj = state.current_sim_trajectory
       is_builtin_pointwise = (
           type(self._planning_agent_dynamics) is PlanningAgentDynamics
           and 'compute_update' not in self._planning_agent_dynamics.__dict__
@@ -483,40 +786,26 @@ class PlanningAgentEnvironment(abstract_environment.AbstractEnvironment):
           )
           and 'compute_update' not in wrapped_dyn.__dict__
       )
-
-      def _full_update() -> datatypes.Action:
-        return self._planning_agent_dynamics.compute_update(
-            action, cur_traj
-        ).as_action()
-
       if is_builtin_pointwise:
-
-        def _sdc_only_update() -> datatypes.Action:
-          sdc_cur_traj = datatypes.select_by_onehot(
-              cur_traj, planning_agent_controlled, keepdims=True
-          )
-          sdc_action = datatypes.Action(
-              data=action.data[..., jnp.newaxis, :],
-              valid=action.valid[..., jnp.newaxis, :],
-          )
-          sdc_update = wrapped_dyn.compute_update(sdc_action, sdc_cur_traj)
-          bcast_shape = cur_traj.shape
-          return jax.tree.map(
-              lambda x: jnp.broadcast_to(x, bcast_shape), sdc_update
-          ).as_action()
-
-        single_sdc = jnp.all(
-            jnp.sum(planning_agent_controlled, axis=-1) <= 1
+        tiled_action = datatypes.Action(
+            data=jnp.broadcast_to(
+                action.data[..., jnp.newaxis, :],
+                cur_traj.shape[:-1] + (action.data.shape[-1],),
+            ),
+            valid=jnp.broadcast_to(
+                action.valid[..., jnp.newaxis, :],
+                cur_traj.shape[:-1] + (action.valid.shape[-1],),
+            ),
         )
-        planning_agent_action = jax.lax.cond(
-            single_sdc, _sdc_only_update, _full_update
-        )
+        traj_update = wrapped_dyn.compute_update(tiled_action, cur_traj)
       else:
-        planning_agent_action = _full_update()
-
-      new_traj = self._state_dynamics.forward(  # pytype: disable=wrong-arg-types
-          action=planning_agent_action,
-          trajectory=state.sim_trajectory,
+        traj_update = self._planning_agent_dynamics.compute_update(
+            action, cur_traj
+        )
+      traj_update.validate()
+      new_traj = _abstract_dynamics.apply_trajectory_update_to_state(
+          trajectory_update=traj_update,
+          sim_trajectory=state.sim_trajectory,
           reference_trajectory=state.log_trajectory,
           is_controlled=planning_agent_controlled,
           timestep=state.timestep,
